@@ -382,11 +382,18 @@ def test_fusion_overlay_registration_preview_returns_complete_backend_composite(
     )
 
     assert result.meta.fusion_composite is None
+    assert result.meta.slice_info.current == group.fusion_axial_index
     assert result.extra_image_bytes == {}
     primary = Image.open(io.BytesIO(result.image_bytes)).convert("RGB")
     assert primary.width > 1
     assert primary.height > 1
     assert np.ptp(np.asarray(primary)) > 0
+
+    view.view_type = "FusionPETCoronalMip"
+    view.fusion_pane_role = FUSION_PANE_PET_CORONAL_MIP
+    mip = service._render_fusion_view(view)
+    assert mip.meta.slice_info.current == 0
+    assert mip.meta.slice_info.total == 1
 
 
 def test_fusion_registration_preview_rerenders_complete_backend_composite(monkeypatch) -> None:

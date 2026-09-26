@@ -61,6 +61,15 @@ def _normalized_pixel_spacing(value: object) -> np.ndarray | None:
 
 
 def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> SeriesVolumeCompatibility:
+    mr_error = next((item.mr_image_error for item in instances if item.mr_image_error), None)
+    if mr_error:
+        return SeriesVolumeCompatibility(False, "unsupported-mr-pixels", mr_error)
+    if any(item.mr_localizer for item in instances):
+        return SeriesVolumeCompatibility(False, "mr-localizer", "MR localizer images cannot be reconstructed as a volume.")
+    signatures = {item.mr_volume_signature for item in instances if item.mr_volume_signature is not None}
+    if len(signatures) > 1:
+        return SeriesVolumeCompatibility(False, "mixed-mr-acquisition",
+            "MR slices have different echo, timing, diffusion, component, or reference-space metadata. Select a homogeneous acquisition before MPR or 3D.")
     if any((instance.number_of_frames or 1) > 1 for instance in instances):
         return SeriesVolumeCompatibility(
             supported=False,
@@ -190,16 +199,19 @@ def build_series_view_capabilities(series: SeriesRecord) -> dict[str, SeriesView
         else None
     )
     volume_capability = get_series_volume_compatibility(series).to_view_capability()
+    mr_error = next((item.mr_image_error for item in series.instances if item.mr_image_error), None)
+    stack_reason = multiframe_reason or mr_error
+    stack_code = "multiframe-unsupported" if multiframe_reason else "unsupported-mr-pixels" if mr_error else None
     return {
         "stack": SeriesViewCapability(
-            supported=multiframe_reason is None,
-            blockedCode="multiframe-unsupported" if multiframe_reason else None,
-            blockedReason=multiframe_reason,
+            supported=stack_reason is None,
+            blockedCode=stack_code,
+            blockedReason=stack_reason,
         ),
         "montage": SeriesViewCapability(
-            supported=multiframe_reason is None,
-            blockedCode="multiframe-unsupported" if multiframe_reason else None,
-            blockedReason=multiframe_reason,
+            supported=stack_reason is None,
+            blockedCode=stack_code,
+            blockedReason=stack_reason,
         ),
         "mpr": volume_capability.model_copy(),
         "3d": volume_capability.model_copy(),

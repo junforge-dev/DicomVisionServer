@@ -152,6 +152,7 @@ class ViewerMprMixin:
                 plane_state=plane_state,
                 plane_pose=target_plane_pose,
                 cursor=payload_pose_context.cursor,
+                resampled=True,
             )
         )
         if slice_corner_info is not None and pet_display is not None:
@@ -850,16 +851,26 @@ class ViewerMprMixin:
             return False
         if payload.mpr_segmentation_config is None:
             return False
+        if payload.coordinate_space == "patient-lps":
+            sampling_revision = payload.expected_mpr_sampling_revision
+            stale = (
+                sampling_revision != view.view_group.mpr_sampling_revision
+                if sampling_revision is not None
+                else payload.expected_mpr_revision is None or payload.expected_mpr_revision != self._get_mpr_revision(view.view_group)
+            )
+            if stale:
+                raise HTTPException(status_code=409, detail="Segmentation edit uses stale sampling geometry")
         previous_regions = {
             str(region.id): region
             for region in view.view_group.mpr_segmentation.threshold_regions
         }
         next_state = self._normalize_mpr_segmentation_state(payload.mpr_segmentation_config)
-        self._normalize_changed_mpr_segmentation_regions_to_model_space(
-            next_state,
-            previous_regions,
-            view.view_group,
-        )
+        if payload.coordinate_space != "patient-lps":
+            self._normalize_changed_mpr_segmentation_regions_to_model_space(
+                next_state,
+                previous_regions,
+                view.view_group,
+            )
         if refresh_stats:
             self._refresh_mpr_segmentation_stats_for_view(view, next_state, series=series)
         view.view_group.mpr_segmentation = next_state

@@ -27,6 +27,28 @@ def test_duplicate_view_bind_is_idempotent() -> None:
     assert hub._sid_views["sid-1"] == {"view-1"}
 
 
+def test_numeric_and_legacy_binary_frames_cannot_interleave_on_one_connection() -> None:
+    async def run():
+        sequence = []
+
+        class SlowBinaryServer:
+            async def emit(self, event, payload, to=None):
+                sequence.append((event, "header"))
+                await asyncio.sleep(0)
+                sequence.append((event, "binary"))
+
+        hub, server = ViewSocketHub(), SlowBinaryServer()
+        hub.attach_server(server)
+        frame = SimpleNamespace(header=SimpleNamespace(model_dump=lambda **_: {}), pixels=b"numeric")
+        await asyncio.gather(hub.emit_numeric_slice("sid", frame), hub.emit_image_update(server, "sid", ({}, b"webp")))
+        return sequence
+
+    assert asyncio.run(run()) == [
+        ("slice_result", "header"), ("slice_result", "binary"),
+        ("image_update", "header"), ("image_update", "binary"),
+    ]
+
+
 def test_disconnect_then_reconnect_moves_view_subscription_to_new_sid() -> None:
     hub = ViewSocketHub()
     hub.bind_sid_workspace("sid-before-reconnect", "workspace-a")

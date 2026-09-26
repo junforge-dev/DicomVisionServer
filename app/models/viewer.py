@@ -34,6 +34,9 @@ class InstanceRecord:
     has_window_width: bool = False
     has_window_center: bool = False
     number_of_frames: int | None = None
+    mr_volume_signature: tuple[str, ...] | None = None
+    mr_image_error: str | None = None
+    mr_localizer: bool = False
 
 
 @dataclass(frozen=True)
@@ -499,6 +502,7 @@ class ViewGroupRecord:
     mpr_crosshair_mode: str = "orthogonal"
     mpr_independent_plane_normals: dict[str, Vec3] = field(default_factory=dict)
     mpr_revision: int = 0
+    mpr_sampling_revision: int = 0
     rotation_drag: MprRotationDragRecord | None = None
     mpr_reference_center: tuple[float, float, float] | None = None
     mpr_use_display_basis_for_cursor_offsets: bool = False
@@ -530,6 +534,7 @@ class ViewRecord:
     width: int | None = None
     height: int | None = None
     current_index: int = 0
+    numeric_navigation_generation: int = 0
     transform: ViewTransformState = field(default_factory=ViewTransformState)
     window: WindowState = field(default_factory=WindowState)
     drag: DragState = field(default_factory=DragState)

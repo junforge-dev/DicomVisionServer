@@ -1,6 +1,6 @@
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, FiniteFloat, field_validator
 
 from app.schemas.dicom import CornerInfoPayload
 
@@ -192,11 +192,21 @@ class ViewExportPointPayload(BaseModel):
     y: float = Field(ge=0.0, le=1.0)
 
 
+class ExportMeasurementQuantity(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    value: FiniteFloat
+    unit: str = Field(max_length=64)
+
+
 class ViewExportMeasurementOverlayPayload(BaseModel):
     measurement_id: str = Field(alias="measurementId")
     tool_type: str = Field(alias="toolType")
     points: list[ViewExportPointPayload]
     label_lines: list[str] = Field(alias="labelLines", default_factory=list)
+    graphic_points: list[tuple[FiniteFloat, FiniteFloat]] | None = Field(default=None, alias="graphicPoints", max_length=10001)
+    patient_points: list[tuple[FiniteFloat, FiniteFloat, FiniteFloat]] | None = Field(default=None, alias="patientPoints", max_length=10001)
+    frame_of_reference_uid: str | None = Field(default=None, alias="frameOfReferenceUid")
+    quantities: list[ExportMeasurementQuantity] | None = Field(default=None, max_length=32)
 
     model_config = {"populate_by_name": True}
 
@@ -208,6 +218,7 @@ class ViewExportAnnotationOverlayPayload(BaseModel):
     text: str = ""
     color: str = "#ffd166"
     size: str = "md"
+    graphic_points: list[tuple[FiniteFloat, FiniteFloat]] | None = Field(default=None, alias="graphicPoints", max_length=10001)
 
     model_config = {"populate_by_name": True}
 
@@ -220,9 +231,69 @@ class ViewExportOverlaysPayload(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class NumericExportMeasurement(BaseModel):
+    measurement_id: str = Field(alias="measurementId", min_length=1, max_length=128)
+    tool_type: str = Field(alias="toolType", max_length=64)
+    layer: Literal["image", "ct", "pet"]
+    pixel_points: list[tuple[FiniteFloat, FiniteFloat]] = Field(alias="pixelPoints", min_length=1, max_length=10001)
+    label_lines: list[str] = Field(alias="labelLines", max_length=32)
+    quantities: list[ExportMeasurementQuantity] = Field(default_factory=list, max_length=32)
+    model_config = {"populate_by_name": True}
+
+
+class NumericExportAnnotation(BaseModel):
+    annotation_id: str = Field(alias="annotationId", min_length=1, max_length=128)
+    tool_type: str = Field(alias="toolType", max_length=64)
+    text: str = Field(default="", max_length=4096)
+    color: str = Field(default="#ffd166", max_length=32)
+    size: str = Field(default="md", max_length=16)
+    pixel_points: list[tuple[FiniteFloat, FiniteFloat]] = Field(alias="pixelPoints", min_length=1, max_length=10001)
+    model_config = {"populate_by_name": True}
+
+
+class NumericExportLayerDisplay(BaseModel):
+    width: FiniteFloat = Field(gt=0)
+    center: FiniteFloat
+    scale: FiniteFloat = Field(gt=0)
+    offset: FiniteFloat
+    preset: str
+    invert: bool
+
+
+class NumericExportTransform(BaseModel):
+    zoom: FiniteFloat = Field(gt=0)
+    pan: tuple[FiniteFloat, FiniteFloat]
+    rotation: FiniteFloat
+    flip_x: bool = Field(alias="flipX")
+    flip_y: bool = Field(alias="flipY")
+
+
+class NumericExportDisplay(BaseModel):
+    layers: dict[str, NumericExportLayerDisplay]
+    transform: NumericExportTransform
+
+
+class NumericViewExportSnapshot(BaseModel):
+    protocol: Literal["slice-v1"] = "slice-v1"
+    frame_id: str = Field(alias="frameId", min_length=1, max_length=128)
+    data_version: str = Field(alias="dataVersion", min_length=1, max_length=4096)
+    slice_index: int | None = Field(default=None, alias="sliceIndex", ge=0)
+    expected_mpr_revision: int | None = Field(default=None, alias="expectedMprRevision", ge=0)
+    width: int = Field(ge=1, le=8192)
+    height: int = Field(ge=1, le=8192)
+    image_png: str | None = Field(default=None, alias="imagePng", min_length=1, max_length=24 * 1024 * 1024)
+    measurements: list[NumericExportMeasurement] = Field(default_factory=list, max_length=1000)
+    annotations: list[NumericExportAnnotation] = Field(default_factory=list, max_length=1000)
+    display: NumericExportDisplay | None = None
+    screen_to_pixel: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat] | None = Field(default=None, alias="screenToPixel")
+
+    model_config = {"populate_by_name": True}
+
+
 class ViewExportRequest(BaseModel):
     view_id: str = Field(alias="viewId", description="Server-side view ID to render for export.")
     export_format: ExportFormat = Field(alias="exportFormat", description="Export container format: png, dicom, dicom-sr, or dicom-gsps.")
+    client_snapshot: NumericViewExportSnapshot | None = Field(default=None, alias="clientSnapshot")
     overlays: ViewExportOverlaysPayload = Field(
         default_factory=ViewExportOverlaysPayload,
         description="Frontend overlay geometry to burn into the exported image.",
@@ -788,10 +859,27 @@ class AnnotationOverlayPayload(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class NumericSliceContext(BaseModel):
+    frame_id: str = Field(alias="frameId", min_length=1)
+    data_version: str = Field(alias="dataVersion", min_length=1)
+    slice_index: int = Field(alias="sliceIndex", ge=0)
+    navigation_generation: int = Field(alias="navigationGeneration", ge=0)
+
+    model_config = {"populate_by_name": True}
+
+
 class ViewOperationRequest(BaseModel):
     view_id: str = Field(alias="viewId", description="Server-side view ID that receives the interaction.")
     op_type: ViewOperationType = Field(alias="opType", description="Interaction type such as scroll, window, crosshair, or measurement.")
     image_format: ImageFormat = Field(default="webp", alias="imageFormat")
+    coordinate_space: Literal["canvas", "patient-lps"] = Field(default="canvas", alias="coordinateSpace")
+    expected_mpr_revision: int | None = Field(default=None, ge=0, alias="expectedMprRevision")
+    expected_mpr_sampling_revision: int | None = Field(default=None, ge=0, alias="expectedMprSamplingRevision")
+    patient_point: tuple[float, float, float] | None = Field(default=None, alias="patientPoint")
+    patient_anchor: tuple[float, float, float] | None = Field(default=None, alias="patientAnchor")
+    patient_pivot: tuple[float, float, float] | None = Field(default=None, alias="patientPivot")
+    expected_fusion_revision: int | None = Field(default=None, ge=0, alias="expectedFusionRevision")
+    numeric_slice_context: NumericSliceContext | None = Field(default=None, alias="numericSliceContext")
     measurement_id: str | None = Field(default=None, alias="measurementId")
     annotation_id: str | None = Field(default=None, alias="annotationId")
     viewport_key: str | None = Field(default=None, alias="viewportKey")

@@ -66,7 +66,7 @@ def test_gsps_export_writes_presentation_state_with_graphics_and_text() -> None:
     measurement_item = next(item for item in dataset.GraphicAnnotationSequence if item.GraphicLayer == "MEASURE")
     graphic_object = measurement_item.GraphicObjectSequence[0]
     assert graphic_object.GraphicType == "POLYLINE"
-    assert list(graphic_object.GraphicData) == pytest.approx([1.0, 1.0, 256.0, 512.0])
+    assert list(graphic_object.GraphicData) == pytest.approx([0.5, 0.5, 255.5, 511.5])
     assert measurement_item.TextObjectSequence[0].UnformattedTextValue == "210.2 mm"
 
     annotation_item = next(item for item in dataset.GraphicAnnotationSequence if item.GraphicLayer == "ANNOT")

@@ -612,10 +612,16 @@ class ViewerPresentationMixin:
         cursor: MprCursorState | None = None,
         show_physical_location: bool = True,
         show_image_index: bool = True,
+        physical_position: np.ndarray | None = None,
+        physical_normal: np.ndarray | None = None,
+        resampled: bool = False,
     ) -> CornerInfoOverlay:
         zoom = self._format_number(view.zoom, precision=2, suffix="x")
-        physical_location = (
-            self._build_physical_location_label(
+        physical_location = None
+        if show_physical_location and physical_position is not None:
+            physical_location = self._format_plane_physical_location(physical_position, physical_normal)
+        elif show_physical_location:
+            physical_location = self._build_physical_location_label(
                 view,
                 series,
                 dataset,
@@ -625,9 +631,6 @@ class ViewerPresentationMixin:
                 plane_pose=plane_pose,
                 cursor=cursor,
             )
-            if show_physical_location
-            else None
-        )
         viewport_location = self._join_non_empty("  ", viewport_label, physical_location)
         image_index = f"Im: {current_index + 1}/{total_slices}" if show_image_index and total_slices > 0 else None
         window_level = self._build_window_label(view.window_width, view.window_center)
@@ -644,11 +647,11 @@ class ViewerPresentationMixin:
                 "imageIndex": self._corner_info_tag(image_index),
                 "windowLevel": self._corner_info_tag(window_level),
                 "zoom": self._corner_info_tag(f"Zoom:{zoom}" if zoom else None),
-                "sliceLocation": self._labeled_corner_info_tag("Slice loc", slice_location) if show_image_index else tuple(),
-                "instanceNumber": self._labeled_corner_info_tag("Instance", instance_number) if show_image_index else tuple(),
-                "sopInstanceUid": self._labeled_corner_info_tag("SOP UID", sop_uid) if show_image_index else tuple(),
-                "imagePositionPatient": self._labeled_corner_info_tag("IPP", image_position) if show_image_index else tuple(),
-                "imageOrientationPatient": self._labeled_corner_info_tag("IOP", image_orientation) if show_image_index else tuple(),
+                "sliceLocation": self._labeled_corner_info_tag("Reference slice loc" if resampled else "Slice loc", slice_location) if show_image_index else tuple(),
+                "instanceNumber": self._labeled_corner_info_tag("Reference instance" if resampled else "Instance", instance_number) if show_image_index else tuple(),
+                "sopInstanceUid": self._labeled_corner_info_tag("Reference SOP UID" if resampled else "SOP UID", sop_uid) if show_image_index else tuple(),
+                "imagePositionPatient": self._labeled_corner_info_tag("Reference IPP" if resampled else "IPP", image_position) if show_image_index else tuple(),
+                "imageOrientationPatient": self._labeled_corner_info_tag("Reference IOP" if resampled else "IOP", image_orientation) if show_image_index else tuple(),
                 "pixelSpacing": self._labeled_corner_info_tag("Pixel", pixel_spacing),
                 "rowsColumns": self._labeled_corner_info_tag("Matrix", matrix),
             }
@@ -740,11 +743,15 @@ class ViewerPresentationMixin:
             label = label.removeprefix("oblique ").strip()
         if self._is_mpr_view_type(view.view_type):
             transform = self._get_series_patient_transform(series)
-            if plane_pose is not None and cursor is not None and plane_pose.is_oblique:
-                return self._format_mpr_plane_pose_physical_location(
-                    cursor,
-                    plane_pose,
-                    transform,
+            if plane_pose is not None:
+                if transform is None:
+                    return None
+                rotation, pivot = self._resolve_mpr_measurement_model_transform(
+                    view, fallback_pivot_world=plane_pose.cursor_center_world,
+                )
+                return self._format_plane_physical_location(
+                    pivot + rotation.T @ (np.asarray(plane_pose.center_world) - pivot),
+                    rotation.T @ np.asarray(plane_pose.normal_world),
                 )
             if cursor is not None:
                 try:
@@ -764,11 +771,30 @@ class ViewerPresentationMixin:
         position = self._get_dataset_position(dataset)
         if position is None:
             return None
+        if label.startswith("stack"):
+            orientation = self._get_dataset_orientation(dataset)
+            if orientation is None:
+                return None
+            return self._format_plane_physical_location(position, np.cross(orientation[:3], orientation[3:]))
         return self._format_standard_physical_location(label, position)
+
+    def _format_plane_physical_location(self, position, normal) -> str | None:
+        point = np.asarray(position, dtype=np.float64)
+        direction = np.asarray(normal, dtype=np.float64)
+        if point.shape != (3,) or direction.shape != (3,) or not np.all(np.isfinite(point)) or not np.all(np.isfinite(direction)):
+            return None
+        length = float(np.linalg.norm(direction))
+        if length <= 1e-12:
+            return None
+        direction = np.abs(direction / length)
+        axis = int(np.argmax(direction))
+        if direction[axis] >= 1.0 - 1e-6:
+            return self._format_standard_physical_location(("sag", "cor", "ax")[axis], point)
+        return self._format_standard_physical_location("patient", point)
 
     def _format_standard_physical_location(self, label: str, patient_point: np.ndarray) -> str | None:
         if label.startswith("stack") or label.startswith("ax"):
-            return self._format_oriented_mm(float(patient_point[2]), positive="I", negative="S")
+            return self._format_oriented_mm(float(patient_point[2]), positive="S", negative="I")
         if label.startswith("cor"):
             return self._format_oriented_mm(float(patient_point[1]), positive="P", negative="A")
         if label.startswith("sag"):

@@ -11,6 +11,7 @@ from app.core.logging import get_logger
 from app.models.viewer import ViewRecord
 from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
+from app.services.slice_service import sample_view
 from app.services.volume_rendering.vtk_threading import should_run_3d_view_on_main_thread
 from app.services.webrtc_3d_transport import webrtc_3d_transport_manager
 
@@ -55,6 +56,8 @@ class ViewSocketHub:
         self._view_sids: dict[str, set[str]] = defaultdict(set)
         self._sid_views: dict[str, set[str]] = defaultdict(set)
         self._sid_workspaces: dict[str, str] = {}
+        self._numeric_bindings: set[tuple[str, str]] = set()
+        self._binary_emit_locks: dict[str, asyncio.Lock] = {}
         self._render_locks: dict[str, asyncio.Lock] = {}
         self._pending_render_requests: dict[str, dict[str, RenderRequest]] = {}
         self._preview_worker_tasks: dict[str, asyncio.Task[None]] = {}
@@ -92,7 +95,29 @@ class ViewSocketHub:
     def get_view_sids(self, view_id: str, target_sids: tuple[str, ...] | None = None) -> tuple[str, ...]:
         return self._resolve_target_sids(view_id, target_sids)
 
+    def set_slice_transport(self, sid: str, view_id: str, enabled: bool) -> None:
+        if enabled:
+            self._numeric_bindings.add((sid, view_id))
+        else:
+            self._numeric_bindings.discard((sid, view_id))
+
+    def has_slice_clients(self, view_id: str) -> bool:
+        return any(bound_view == view_id for _, bound_view in self._numeric_bindings)
+
+    async def emit_numeric_slice(self, sid: str, frame) -> None:
+        # Socket.IO binary headers and attachments must not interleave with a
+        # concurrent numeric or legacy image response on this connection.
+        async with self._binary_emit_locks.setdefault(sid, asyncio.Lock()):
+            if self._server is not None:
+                await self._server.emit("slice_result", (frame.header.model_dump(by_alias=True), frame.pixels), to=sid)
+
+    async def emit_image_update(self, server, sid: str, message) -> None:
+        async with self._binary_emit_locks.setdefault(sid, asyncio.Lock()):
+            await server.emit("image_update", message, to=sid)
+
     def unbind_sid(self, sid: str) -> None:
+        self._numeric_bindings = {item for item in self._numeric_bindings if item[0] != sid}
+        self._binary_emit_locks.pop(sid, None)
         self._sid_workspaces.pop(sid, None)
         view_ids = self._sid_views.pop(sid, set())
         for view_id in view_ids:
@@ -104,6 +129,7 @@ class ViewSocketHub:
                 self._view_sids.pop(view_id, None)
 
     def unbind_view(self, view_id: str) -> None:
+        self._numeric_bindings = {item for item in self._numeric_bindings if item[1] != view_id}
         webrtc_3d_transport_manager.schedule_close_view(view_id)
         sids = self._view_sids.pop(view_id, set())
         for sid in sids:
@@ -766,6 +792,27 @@ class ViewSocketHub:
             self._record_dropped_preview(view_id, request)
             return False
 
+        numeric_sids = tuple(sid for sid in sids if (sid, view_id) in self._numeric_bindings)
+        if numeric_sids:
+            snapshot = request.view_snapshot or viewer_service.snapshot_view_by_id_for_render(view_id)
+            if not viewer_service._is_3d_view_type(snapshot.view_type):
+                frame = await asyncio.to_thread(sample_view, viewer_service, snapshot)
+                if self.is_view_closed(view_id) or self._should_suppress_preview_emit(view_id, request, preemption_token):
+                    return False
+                frame.header.metadata.update({
+                    "renderRevision": request.render_revision,
+                    "interactionId": request.interaction_id,
+                    "mprRevision": request.mpr_revision if request.mpr_revision is not None else frame.header.metadata.get("mprRevision"),
+                    "mprBatchId": request.mpr_batch_id,
+                    "mprBatchViewportKeys": list(request.mpr_batch_viewport_keys),
+                    "mprBatchFinal": request.mpr_batch_final,
+                })
+                for sid in numeric_sids:
+                    await self.emit_numeric_slice(sid, frame)
+                sids = tuple(sid for sid in sids if sid not in numeric_sids)
+                if not sids:
+                    return True
+
         should_emit_progress = not request.fast_preview
         if should_emit_progress:
             await self._emit_progress_message(view_id, sids, {"phase": "queued", "progressPercent": 2})
@@ -817,7 +864,7 @@ class ViewSocketHub:
         message = (payload, result.image_bytes, extra_image_bytes) if extra_image_bytes else (payload, result.image_bytes)
         emit_started_at = perf_counter()
         for sid in webp_sids:
-            await self._server.emit("image_update", message, to=sid)
+            await self.emit_image_update(self._server, sid, message)
         if webrtc_final_sids:
             final_payload = {**payload, "imageTransport": "webp-final"}
             final_message = (
@@ -826,7 +873,7 @@ class ViewSocketHub:
                 else (final_payload, result.image_bytes)
             )
             for sid in webrtc_final_sids:
-                await self._server.emit("image_update", final_message, to=sid)
+                await self.emit_image_update(self._server, sid, final_message)
                 # The settled still hides the video decoder. Make the next
                 # interactive frame independent from the previous VR/surface
                 # or clip state before the client reveals video again.

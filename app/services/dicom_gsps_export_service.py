@@ -56,6 +56,7 @@ def build_gsps_dicom_bytes(
     file_meta.MediaStorageSOPInstanceUID = generate_uid()
     file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
     file_meta.ImplementationClassUID = PYDICOM_IMPLEMENTATION_UID
+    file_meta.ImplementationVersionName = "DV_GSPS_2"
 
     dataset = Dataset()
     dataset.file_meta = file_meta
@@ -147,11 +148,15 @@ def _build_measurement_annotation_item(
     text_objects = []
     for measurement in measurements:
         graphic_object = _build_graphic_object(measurement.tool_type, measurement.points, reference_size)
+        if measurement.graphic_points:
+            graphic_object = _explicit_graphic_object(measurement.graphic_points)
         if graphic_object is not None:
             graphic_objects.append(graphic_object)
 
         label = "\n".join(line for line in measurement.label_lines if line.strip()).strip()
         anchor = _resolve_text_anchor(measurement.points, reference_size)
+        if measurement.graphic_points:
+            anchor = measurement.graphic_points[-1]
         if label and anchor is not None:
             text_objects.append(_build_text_object(label, anchor))
 
@@ -172,10 +177,14 @@ def _build_free_annotation_item(
     text_objects = []
     for annotation in annotations:
         graphic_object = _build_graphic_object(annotation.tool_type, annotation.points, reference_size)
+        if annotation.graphic_points:
+            graphic_object = _explicit_graphic_object(annotation.graphic_points)
         if graphic_object is not None:
             graphic_objects.append(graphic_object)
 
         anchor = _resolve_text_anchor(annotation.points, reference_size)
+        if annotation.graphic_points:
+            anchor = annotation.graphic_points[-1]
         text = annotation.text.strip()
         if text and anchor is not None:
             text_objects.append(_build_text_object(text, anchor))
@@ -205,6 +214,17 @@ def _build_graphic_annotation_item(
         item.GraphicObjectSequence = Sequence(graphic_objects)
     if text_objects:
         item.TextObjectSequence = Sequence(text_objects)
+    return item
+
+
+def _explicit_graphic_object(points) -> Dataset:
+    item = Dataset()
+    item.GraphicAnnotationUnits = "PIXEL"
+    item.GraphicDimensions = 2
+    item.NumberOfGraphicPoints = len(points)
+    item.GraphicData = [v for point in points for v in point]
+    item.GraphicType = "POINT" if len(points) == 1 else "POLYLINE"
+    item.GraphicFilled = "N"
     return item
 
 
@@ -283,8 +303,8 @@ def _normalized_point_to_pixel(point: ViewExportPointPayload, columns: int, rows
     if not np.isfinite(x) or not np.isfinite(y):
         return None
 
-    x = 1.0 + min(max(x, 0.0), 1.0) * max(float(columns - 1), 0.0)
-    y = 1.0 + min(max(y, 0.0), 1.0) * max(float(rows - 1), 0.0)
+    x = 0.5 + min(max(x, 0.0), 1.0) * max(float(columns - 1), 0.0)
+    y = 0.5 + min(max(y, 0.0), 1.0) * max(float(rows - 1), 0.0)
     return x, y
 
 

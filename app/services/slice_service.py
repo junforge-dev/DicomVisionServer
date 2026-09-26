@@ -1,0 +1,423 @@
+"""Unwindowed planes and source-patient geometry for local display clients."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from copy import deepcopy
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import numpy as np
+from fastapi import HTTPException
+
+from app.schemas.slice import SliceFrameHeader, SliceGeometry, SliceLayer, SliceRequest
+from app.services.mpr import reslice_plane
+from app.services.mr_display import without_padding as _without_padding, scalar_unit
+from app.services.mpr.planes import plane_image_point_to_world
+from app.services.series_registry import series_registry
+from app.services.viewer_fusion import (
+    FUSION_PANE_CT_AXIAL, FUSION_PANE_PET_AXIAL, FUSION_PANE_OVERLAY_AXIAL,
+    FUSION_PANE_PET_CORONAL_MIP, build_fusion_axial_display_plane,
+    transform_pet_sampling_plane, _mip_source_projection,
+)
+
+if TYPE_CHECKING:
+    from app.models.viewer import ViewRecord
+    from app.services.viewer_service import ViewerService
+
+
+@dataclass(frozen=True)
+class NumericSlice:
+    header: SliceFrameHeader
+    pixels: bytes
+
+    def http_bytes(self) -> bytes:
+        metadata = self.header.model_dump_json(by_alias=True).encode("utf-8")
+        return struct.pack("<I", len(metadata)) + metadata + self.pixels
+
+
+def _matrix_payload(matrix: np.ndarray):
+    return tuple(tuple(float(value) for value in row) for row in matrix)
+
+
+def plane_matrix(plane) -> np.ndarray:
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[:3, 0] = plane.col_world * plane.pixel_spacing_col_mm
+    matrix[:3, 1] = plane.row_world * plane.pixel_spacing_row_mm
+    matrix[:3, 2] = plane.normal_world
+    matrix[:3, 3] = plane_image_point_to_world(plane, (0, 0))
+    return matrix
+
+
+def source_patient_transform(service: ViewerService, view: ViewRecord, plane) -> np.ndarray:
+    rotation, pivot = service._resolve_mpr_measurement_model_transform(
+        view, fallback_pivot_world=plane.cursor_center_world,
+    )
+    inverse = np.eye(4, dtype=np.float64)
+    inverse[:3, :3] = rotation.T
+    inverse[:3, 3] = pivot - rotation.T @ pivot
+    return inverse
+
+
+def stack_geometry(dataset, shape: tuple[int, ...]) -> SliceGeometry:
+    height, width = shape[:2]
+    spacing = None
+    matrix = None
+    try:
+        row_spacing, col_spacing = (float(value) for value in dataset.PixelSpacing)
+        if not np.all(np.isfinite([row_spacing, col_spacing])) or min(row_spacing, col_spacing) <= 0:
+            raise ValueError("Invalid spacing")
+        spacing = (col_spacing, row_spacing)
+        iop = np.asarray(dataset.ImageOrientationPatient, dtype=np.float64)
+        origin = np.asarray(dataset.ImagePositionPatient, dtype=np.float64)
+        if iop.shape != (6,) or origin.shape != (3,) or not np.all(np.isfinite(np.r_[iop, origin])):
+            raise ValueError("Invalid patient geometry")
+        col, row = iop[:3], iop[3:]
+        if not np.isclose(np.linalg.norm(col), 1, atol=1e-4) or not np.isclose(np.linalg.norm(row), 1, atol=1e-4):
+            raise ValueError("Invalid patient axes")
+        if abs(float(np.dot(col, row))) > 1e-4:
+            raise ValueError("Nonorthogonal patient axes")
+        matrix = np.eye(4, dtype=np.float64)
+        matrix[:3, 0] = col * col_spacing
+        matrix[:3, 1] = row * row_spacing
+        matrix[:3, 2] = np.cross(col, row)
+        matrix[:3, 3] = origin
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return SliceGeometry(
+        width=width, height=height, spacing=spacing,
+        pixelToPatient=_matrix_payload(matrix) if matrix is not None else None,
+        patientToPixel=_matrix_payload(np.linalg.inv(matrix)) if matrix is not None else None,
+        frameOfReferenceUid=str(getattr(dataset, "FrameOfReferenceUID", "")) or None,
+    )
+
+
+def _geometry_from_plane(plane, dataset, source_transform=None) -> SliceGeometry:
+    matrix = plane_matrix(plane)
+    if source_transform is not None:
+        matrix = source_transform @ matrix
+    height, width = plane.output_shape
+    return SliceGeometry(
+        width=width, height=height,
+        spacing=(plane.pixel_spacing_col_mm, plane.pixel_spacing_row_mm),
+        pixelToPatient=_matrix_payload(matrix),
+        patientToPixel=_matrix_payload(np.linalg.inv(matrix)),
+        frameOfReferenceUid=str(getattr(dataset, "FrameOfReferenceUID", "")) or None,
+    )
+
+
+def _base_metadata(service, view, series, dataset, current, total, *, geometry=None, viewport_label=None, projection=False):
+    matrix = np.asarray(geometry.pixel_to_patient, dtype=np.float64) if geometry is not None and geometry.pixel_to_patient is not None else None
+    corner = service._build_slice_corner_info_overlay(
+        view, series, dataset, current_index=current, total_slices=total,
+        viewport_label=viewport_label or str(view.view_type),
+        physical_position=(matrix @ [(geometry.width - 1) / 2, (geometry.height - 1) / 2, 0, 1])[:3] if matrix is not None else None,
+        physical_normal=np.cross(matrix[:3, 0], matrix[:3, 1]) if matrix is not None else None,
+        show_physical_location=not projection and (geometry is None or matrix is not None),
+        show_image_index=not projection,
+        resampled=geometry is not None,
+    )
+    return {
+        "viewId": view.view_id,
+        "seriesId": view.series_id,
+        "studyInstanceUid": str(getattr(dataset, "StudyInstanceUID", "")) or None,
+        "seriesInstanceUid": str(getattr(dataset, "SeriesInstanceUID", "")) or None,
+        "viewGroupId": view.view_group.group_id if view.view_group else None,
+        "viewType": view.view_type,
+        "slice_info": {"current": current, "total": total},
+        "numericNavigationGeneration": view.numeric_navigation_generation,
+        "window_info": {"ww": view.window_width, "wl": view.window_center},
+        "color": {"pseudocolorPreset": view.pseudocolor_preset},
+        "cornerInfo": service._serialize_corner_info_overlay(corner).model_dump(by_alias=True),
+        "sourceSopInstanceUid": (str(getattr(dataset, "SOPInstanceUID", "")) or None) if geometry is None else None,
+        "sourceFrameNumber": 1 if geometry is None else None,
+        "referenceSopInstanceUid": (str(getattr(dataset, "SOPInstanceUID", "")) or None) if geometry is not None else None,
+        "modality": str(getattr(series, "modality", "")),
+        "windowFunction": "LINEAR_EXACT",
+    }
+
+
+def _numeric_volume(service, series):
+    volume = np.asarray(service._get_series_volume(series), dtype=np.float32)
+    entries = [service._get_indexed_instance_and_cache(series, index)[1] for index in range(len(series.instances))]
+    if not any(hasattr(item.dataset, "PixelPaddingValue") for item in entries):
+        return volume
+    return service._build_standardized_volume([
+        (_without_padding(item.source_pixels, item.dataset),
+         service._get_dataset_orientation(item.dataset), service._get_dataset_position(item.dataset))
+        for item in entries
+    ])
+
+
+def _pet_metadata(service, series, volume, view, *, native=False):
+    # Metadata mappings are relative to these source modality values, not to
+    # the currently selected display unit. Never ship windowed PET samples.
+    display = service._build_fusion_pet_display_volume(
+        series, volume, "source", source_kind="native" if native else "standardized",
+    )
+    info = service._build_pet_info(
+        series, display, window_width=view.window_width, window_center=view.window_center,
+        pseudocolor_preset=view.pseudocolor_preset, control_window_max=view.pet_control_window_max,
+    ).model_dump(by_alias=True)
+    info["petUnit"] = view.pet_unit
+    option = next((item for item in info["unitOptions"] if item["unit"] == view.pet_unit), None)
+    if option:
+        info["petUnitLabel"] = option["label"]
+        info["autoWindowMin"] = option["autoWindowMin"]
+        info["autoWindowMax"] = option["autoWindowMax"]
+        info["mappingProvenance"] = option["provenance"]
+        if view.pet_control_window_max is None:
+            info["controlWindowMax"] = max(
+                float(option["controlWindowMax"] or 1e-6),
+                float(info["petWindowMax"] or 1e-6),
+            )
+        info["rangeIsAutoSuggestion"] = (
+            info["petWindowMax"] is not None and option["autoWindowMax"] is not None
+            and abs(info["petWindowMax"] - option["autoWindowMax"]) <= 1e-6
+        )
+    info["baseUnit"] = "source"
+    return info
+
+
+def _canonicalize_overlay(overlay, inverse):
+    if overlay is None:
+        return None
+    payload = overlay.model_dump(by_alias=True)
+    for region in payload.get("regions", []):
+        for points in [region.get("guideWorldPoints", []), *region.get("contourWorldPoints", [])]:
+            for point in points:
+                transformed = inverse @ [point["x"], point["y"], point["z"], 1]
+                point.update(x=float(transformed[0]), y=float(transformed[1]), z=float(transformed[2]))
+        box = region.get("displayBox")
+        if box:
+            box["centerWorld"] = (inverse @ [*box["centerWorld"], 1])[:3].tolist()
+            for key in ("rowWorld", "colWorld", "normalWorld"):
+                box[key] = (inverse[:3, :3] @ box[key]).tolist()
+    return payload
+
+
+def _sample_mpr(service, view, series):
+    volume = _numeric_volume(service, series)
+    viewport = service._resolve_mpr_viewport(view)
+    context = service._build_mpr_pose_context(view, volume.shape, series=series)
+    plane = context.poses[viewport]
+    inverse = source_patient_transform(service, view, plane)
+    sampling_geometry = service._build_mpr_model_sampling_geometry(view, context.geometry, pivot_world=context.cursor.center_world)
+    mip = service._build_reslice_mip_config(view.mpr_mip, viewport)
+    pixels = reslice_plane(volume, sampling_geometry, plane, mip, boundary_mode="constant", boundary_cval=np.nan, ignore_invalid=True)
+    _, cached = service._get_reference_instance_and_cache(series)
+    dataset = cached.dataset if cached is not None else None
+    geometry = _geometry_from_plane(plane, dataset, inverse)
+    if service._get_series_patient_transform(series) is None:
+        geometry.pixel_to_patient = None
+        geometry.patient_to_pixel = None
+        geometry.spacing = None
+        geometry.frame_of_reference_uid = None
+    current, total = service._get_mpr_viewport_index_info(view, volume.shape, viewport, cursor=context.cursor, geometry=context.geometry)
+    metadata = _base_metadata(service, view, series, dataset, current, total, geometry=geometry)
+    state = service._build_mpr_state_update_payload_from_context(view, volume_shape=volume.shape, pose_context=context)
+    metadata.update(state or {})
+    metadata["mprSamplingRevision"] = view.view_group.mpr_sampling_revision
+    pixel_view = deepcopy(view)
+    pixel_view.width, pixel_view.height = plane.output_shape[1], plane.output_shape[0]
+    crosshair = service._build_mpr_crosshair_overlay(
+        pixel_view, volume.shape, plane.output_shape, SimpleNamespace(matrix=np.eye(3)), pose_context=context,
+    )
+    pixel_to_patient = inverse @ plane_matrix(plane)
+    center = (pixel_to_patient @ [crosshair.center_x, crosshair.center_y, 0, 1])[:3]
+    crosshair_world = {"center": center.tolist()}
+    for name in ("horizontal", "vertical"):
+        angle = getattr(crosshair, f"{name}_angle_rad")
+        angle = float(angle if angle is not None else (0 if name == "horizontal" else np.pi / 2))
+        direction = plane.col_world * np.cos(angle) + plane.row_world * np.sin(angle)
+        crosshair_world[name] = (inverse[:3, :3] @ direction).tolist()
+        dx, dy = getattr(crosshair, f"{name}_slab_offset_x"), getattr(crosshair, f"{name}_slab_offset_y")
+        crosshair_world[name + "Slab"] = None if dx is None or dy is None else (pixel_to_patient[:3, :3] @ [dx, dy, 0]).tolist()
+    metadata["crosshairPatient"] = crosshair_world if geometry.pixel_to_patient is not None else None
+    metadata.pop("mpr_crosshair", None)
+    # Presentation matrices belong to the client. All published world points
+    # use the same unrotated patient frame as persisted segmentation boxes.
+    canonical_plane = metadata.get("mprPlane")
+    if canonical_plane:
+        for key in ("centerWorld", "cursorCenterWorld"):
+            canonical_plane[key] = (inverse @ [*canonical_plane[key], 1])[:3].tolist()
+        for key in ("rowWorld", "colWorld", "normalWorld"):
+            canonical_plane[key] = (inverse[:3, :3] @ canonical_plane[key]).tolist()
+        canonical_plane["imageToCanvasMatrix"] = None
+    metadata["mprMipConfig"] = service._serialize_mpr_mip_config(view.mpr_mip).model_dump(by_alias=True)
+    metadata["projection"] = {"algorithm": mip.algorithm if mip.enabled else "slice", "thickness": mip.thickness if mip.enabled else 0}
+    if service._is_pet_series(series):
+        metadata["petInfo"] = _pet_metadata(service, series, volume, view)
+        mapping, _, _, _ = service._resolve_pet_display_mapping(series, view.pet_unit)
+        segmentation_pixels = pixels * np.float32(mapping.scale) + np.float32(mapping.offset)
+    else:
+        segmentation_pixels = pixels
+    rotation, pivot = service._resolve_mpr_measurement_model_transform(view, fallback_pivot_world=plane.cursor_center_world)
+    overlay = service._build_mpr_segmentation_overlay_payload(
+        segmentation_pixels, view.mpr_segmentation, viewport, plane,
+        include_samples=False, model_rotation_world=rotation,
+        model_rotation_pivot_world=pivot, guide_authoritative=True,
+    )
+    metadata["mprSegmentationOverlay"] = _canonicalize_overlay(overlay, inverse)
+    return geometry, [("image", pixels, dataset)], metadata
+
+
+def _sample_fusion(service, view):
+    group, ct_series, pet_series = service._resolve_fusion_group_series(view)
+    role = service._resolve_fusion_pane_role(view)
+    ct_volume = _numeric_volume(service, ct_series)
+    pet_volume = _numeric_volume(service, pet_series)
+    ct_geometry = service._get_series_volume_geometry(ct_series, ct_volume.shape)
+    pet_geometry = service._get_series_volume_geometry(pet_series, pet_volume.shape)
+    _, ct_cached = service._get_reference_instance_and_cache(ct_series)
+    _, pet_cached = service._get_reference_instance_and_cache(pet_series)
+    dataset = pet_cached.dataset if role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_PET_CORONAL_MIP} else ct_cached.dataset
+    index = min(max(0, group.fusion_axial_index), ct_volume.shape[0] - 1)
+    plane = build_fusion_axial_display_plane(
+        ct_geometry=ct_geometry, ct_shape=ct_volume.shape, pet_geometry=pet_geometry,
+        pet_shape=pet_volume.shape, axial_index=index, registration=group.fusion_registration,
+    )
+    pet_plane = transform_pet_sampling_plane(plane, group.fusion_registration)
+    if role == FUSION_PANE_PET_CORONAL_MIP:
+        pixels = np.flipud(np.fmax.reduce(pet_volume, axis=1)).astype(np.float32)
+        projection = _mip_source_projection(pet_geometry, pet_volume.shape, has_patient_geometry=True, reference_world=plane.cursor_center_world)
+        matrix = np.eye(4, dtype=np.float64)
+        matrix[:3, 0], matrix[:3, 1] = projection.source_to_world_x, projection.source_to_world_y
+        normal = np.cross(matrix[:3, 0], matrix[:3, 1])
+        matrix[:3, 2] = normal / np.linalg.norm(normal)
+        matrix[:3, 3] = projection.source_to_world_origin
+        geometry = SliceGeometry(width=pixels.shape[1], height=pixels.shape[0],
+            spacing=(float(np.linalg.norm(matrix[:3, 0])), float(np.linalg.norm(matrix[:3, 1]))),
+            pixelToPatient=_matrix_payload(matrix), patientToPixel=_matrix_payload(np.linalg.inv(matrix)),
+            frameOfReferenceUid=str(getattr(dataset, "FrameOfReferenceUID", "")) or None)
+        layers = [("pet", pixels, pet_cached.dataset)]
+        current, total = 0, 1
+    else:
+        geometry = _geometry_from_plane(pet_plane if role == FUSION_PANE_PET_AXIAL else plane, dataset)
+        layers = []
+        if role in {FUSION_PANE_CT_AXIAL, FUSION_PANE_OVERLAY_AXIAL}:
+            layers.append(("ct", reslice_plane(ct_volume, ct_geometry, plane, None, boundary_mode="constant", boundary_cval=np.nan), ct_cached.dataset))
+        if role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_OVERLAY_AXIAL}:
+            layers.append(("pet", reslice_plane(pet_volume, pet_geometry, pet_plane, None, boundary_mode="constant", boundary_cval=np.nan), pet_cached.dataset))
+        current, total = index, ct_volume.shape[0]
+    corner_series = pet_series if role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_PET_CORONAL_MIP} else ct_series
+    if service._get_series_patient_transform(corner_series) is None:
+        geometry.pixel_to_patient = geometry.patient_to_pixel = None
+        geometry.spacing = geometry.frame_of_reference_uid = None
+    metadata = _base_metadata(
+        service, view, corner_series, dataset, current, total, geometry=geometry,
+        viewport_label=service._build_fusion_corner_viewport_label(role),
+        projection=role == FUSION_PANE_PET_CORONAL_MIP,
+    )
+    pet_view = deepcopy(view)
+    pet_view.pet_unit = group.fusion_pet_unit
+    pet_view.pet_control_window_max = group.fusion_pet_control_window_max
+    pet_view.window_width = group.fusion_pet_window.window_width
+    pet_view.window_center = group.fusion_pet_window.window_center
+    pet_view.pseudocolor_preset = (
+        group.fusion_pet_pane_pseudocolor_preset if role == FUSION_PANE_PET_AXIAL else
+        group.fusion_mip_pseudocolor_preset if role == FUSION_PANE_PET_CORONAL_MIP else group.fusion_pet_pseudocolor_preset
+    )
+    metadata["petInfo"] = _pet_metadata(service, pet_series, pet_volume, pet_view)
+    metadata["fusionInfo"] = {
+        "paneRole": role, "ctSeriesId": ct_series.series_id, "petSeriesId": pet_series.series_id,
+        "alpha": group.fusion_alpha, "petUnit": group.fusion_pet_unit,
+        "petWindowMin": group.fusion_pet_window.window_center - group.fusion_pet_window.window_width / 2,
+        "petWindowMax": group.fusion_pet_window.window_center + group.fusion_pet_window.window_width / 2,
+        "ctWindow": {"ww": group.window.window_width, "wl": group.window.window_center},
+        "petWindow": {"ww": group.fusion_pet_window.window_width, "wl": group.fusion_pet_window.window_center},
+        "ctPseudocolorPreset": group.fusion_ct_pseudocolor_preset,
+        "petPseudocolorPreset": group.fusion_pet_pseudocolor_preset,
+        "petPanePseudocolorPreset": group.fusion_pet_pane_pseudocolor_preset,
+        "mipPseudocolorPreset": group.fusion_mip_pseudocolor_preset,
+        "petUnitLabel": metadata["petInfo"].get("petUnitLabel"),
+        "fusionWindowTarget": group.fusion_window_target,
+        "frameOfReferenceMatched": group.fusion_frame_of_reference_matched,
+        "revision": int(group.fusion_revision),
+        "registration": {
+            "translateRowMm": group.fusion_registration.translate_row_mm,
+            "translateColMm": group.fusion_registration.translate_col_mm,
+            "rotationDegrees": group.fusion_registration.rotation_degrees,
+            "saved": group.fusion_registration.saved,
+        },
+    }
+    metadata["projection"] = {"algorithm": "maximum" if role == FUSION_PANE_PET_CORONAL_MIP else "slice"}
+    return geometry, layers, metadata
+
+
+def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest | None = None) -> NumericSlice:
+    if service._is_3d_view_type(view.view_type):
+        raise HTTPException(422, "3D views use the existing image/video transport")
+    if request and request.expected_mpr_revision is not None:
+        if request.expected_mpr_revision != service._get_mpr_revision(view.view_group):
+            raise HTTPException(409, "Sampling geometry has changed")
+    if request and request.slice_index is not None:
+        if service._is_mpr_view_type(view.view_type):
+            raise HTTPException(422, "MPR navigation requires physical plane geometry")
+        view.current_index = request.slice_index
+        if service._is_fusion_view_type(view.view_type):
+            view.view_group.fusion_axial_index = request.slice_index
+    series = series_registry.get(view.series_id)
+    version = service._build_series_volume_cache_key(series)
+    if service._is_mpr_view_type(view.view_type):
+        geometry, layers, metadata = _sample_mpr(service, view, series)
+    elif service._is_fusion_view_type(view.view_type):
+        geometry, layers, metadata = _sample_fusion(service, view)
+        _, ct_series, pet_series = service._resolve_fusion_group_series(view)
+        version += ":" + service._build_series_volume_cache_key(ct_series) + ":" + service._build_series_volume_cache_key(pet_series)
+    else:
+        if not 0 <= view.current_index < len(series.instances):
+            raise HTTPException(422, "Slice index is outside this series")
+        _, cached = service._get_indexed_instance_and_cache(series, view.current_index)
+        dataset = cached.dataset
+        pixels = cached.source_pixels
+        if pixels.ndim == 2:
+            pixels = _without_padding(pixels, dataset)
+        geometry = stack_geometry(dataset, pixels.shape)
+        layers = [("image", pixels, dataset)]
+        metadata = _base_metadata(service, view, series, dataset, view.current_index, len(series.instances))
+        if service._is_pet_series(series):
+            metadata["petInfo"] = _pet_metadata(service, series, service._get_series_native_slice_volume(series), view, native=True)
+    binary = bytearray()
+    descriptors = []
+    for key, pixels, dataset in layers:
+        rgb = pixels.ndim == 3 and pixels.shape[-1] == 3
+        array = np.ascontiguousarray(pixels, dtype=np.uint8 if rgb else "<f4")
+        data = array.tobytes()
+        unit = "source" if key == "pet" or (key == "image" and service._is_pet_series(series)) else "HU" if key == "ct" else scalar_unit(dataset)
+        descriptors.append(SliceLayer(key=key, dtype="uint8" if rgb else "float32", channels=3 if rgb else 1,
+            byteOffset=len(binary), byteLength=len(data), unit=unit,
+            monochrome1=str(getattr(dataset, "PhotometricInterpretation", "")).upper() == "MONOCHROME1"))
+        binary.extend(data)
+    identity = json.dumps({"version": version, "geometry": geometry.model_dump(),
+        "source": metadata.get("sourceSopInstanceUid"), "slice": metadata.get("slice_info"),
+        "projection": metadata.get("projection"), "layers": [item.model_dump() for item in descriptors]}, sort_keys=True).encode()
+    # Include numeric content for registration changes where the output CT
+    # plane stays fixed but the sampled PET layer changes.
+    frame_id = hashlib.sha256(identity + binary).hexdigest()
+    header = SliceFrameHeader(viewId=view.view_id, requestId=request.request_id if request else "",
+        generation=request.generation if request else 0, frameId=frame_id, dataVersion=version,
+        geometry=geometry, layers=descriptors, metadata=metadata)
+    return NumericSlice(header=header, pixels=bytes(binary))
+
+
+def request_slice(service: ViewerService, request: SliceRequest, workspace_id: str) -> NumericSlice:
+    view = service.snapshot_view_by_id_for_render(request.view_id, workspace_id=workspace_id)
+    return sample_view(service, view, request)
+
+
+def apply_numeric_slice_context(service, view, context):
+    """Bind a business operation to the confirmed slice, without replaying scrolls."""
+    if view.view_type not in {"Stack", "PET"}:
+        raise HTTPException(422, "Numeric stack context is only valid for Stack/PET views")
+    if context.navigation_generation < view.numeric_navigation_generation:
+        raise HTTPException(409, "Navigation has advanced; retry on the current slice")
+    snapshot = deepcopy(view)
+    frame = sample_view(service, snapshot, SliceRequest(viewId=view.view_id, sliceIndex=context.slice_index))
+    if frame.header.frame_id != context.frame_id or frame.header.data_version != context.data_version:
+        raise HTTPException(409, "Operation source has changed; wait for the current slice")
+    view.current_index = context.slice_index
+    view.numeric_navigation_generation = context.navigation_generation

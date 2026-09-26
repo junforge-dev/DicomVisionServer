@@ -509,7 +509,7 @@ wheels = [
 
 [[package]]
 name = "dicomvision-server"
-version = "3.2.5"
+version = "3.3.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiortc" },
@@ -520,7 +520,9 @@ dependencies = [
     { name = "py7zr" },
     { name = "pydantic-settings" },
     { name = "pydicom" },
+    { name = "pyjpegls" },
     { name = "pynetdicom" },
+    { name = "python-gdcm" },
     { name = "python-multipart" },
     { name = "python-socketio" },
     { name = "rarfile" },
@@ -546,8 +548,10 @@ requires-dist = [
     { name = "py7zr", specifier = ">=1.0.0,<2.0.0" },
     { name = "pydantic-settings", specifier = ">=2.4.0,<3.0.0" },
     { name = "pydicom", specifier = ">=3.0.0,<4.0.0" },
+    { name = "pyjpegls", specifier = "==1.5.1" },
     { name = "pynetdicom", specifier = ">=3.0.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0,<9.0.0" },
+    { name = "python-gdcm", specifier = "==3.2.1" },
     { name = "python-multipart", specifier = ">=0.0.20,<1.0.0" },
     { name = "python-socketio", specifier = ">=5.11.0,<6.0.0" },
     { name = "rarfile", specifier = ">=4.2,<5.0.0" },
@@ -1470,6 +1474,22 @@ wheels = [
 ]
 
 [[package]]
+name = "pyjpegls"
+version = "1.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2c/59/98f5e19752ae8ffea9b0d15b4ad3b20022d96479201b9674d4708e3293d1/pyjpegls-1.5.1.tar.gz", hash = "sha256:d0fe09dfb7f75ce78e3b1e0519912a42f1827d68bbc3609652f4f8743c956025", size = 1103288, upload-time = "2024-10-28T11:23:24.705Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2d/f7/c3e0e7d5067ce71930b757e61d82aef129b69e7c95ad881adae571ee49b1/pyjpegls-1.5.1-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:bba892f411091a0de0736f39ac8da11e667a929fbc1e474657f1291d5e303d37", size = 1200012, upload-time = "2024-10-28T11:23:09.715Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/91/59f22460a9f64b38bbd83de859963a4b5688f9cfac9e67c7d7a33b54373e/pyjpegls-1.5.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:0080024c9e9e6be7bb0276ea54510488c28c8c9f2c0841049c64ab8b66d899f2", size = 1190156, upload-time = "2024-10-28T11:23:11.124Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/9d/219cd41b62aec45f8f635c0f2175abcbc6642f334d94276da852d077b0d4/pyjpegls-1.5.1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:dfecd3ea08ff2df367eb90791e3ff5288ccc0293fc13e99adc5542629a97a493", size = 2669034, upload-time = "2024-10-28T11:23:12.463Z" },
+    { url = "https://files.pythonhosted.org/packages/48/db/08ce5743ca250750776bf39729d495442966a2ddb23017e61ac43567c5bf/pyjpegls-1.5.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:fb56f056868561a1e49995bcbbe7ba8c38d56838d5c975ef5a0ff887d9189230", size = 2677947, upload-time = "2024-10-28T11:23:13.998Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/8a/98c33dae7a420fdd0078df7eed406748abe68eed43622258e03da9049c77/pyjpegls-1.5.1-cp313-cp313-win_amd64.whl", hash = "sha256:5812655f1fbb93bd2666ff05616bf3c7eae2474c6c4f8bf8afb6d5e5c0d6e9cf", size = 1142653, upload-time = "2024-10-28T11:23:16.023Z" },
+]
+
+[[package]]
 name = "pylibsrtp"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1609,6 +1629,24 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/34/12/bdef9dbeedbe2cdeba2a2056ad27b1fb081557d34b69a97f574843462cae/python_engineio-4.13.1.tar.gz", hash = "sha256:0a853fcef52f5b345425d8c2b921ac85023a04dfcf75d7b74696c61e940fd066", size = 92348, upload-time = "2026-02-06T23:38:06.12Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/aa/54/0cce26da03a981f949bb8449c9778537f75f5917c172e1d2992ff25cb57d/python_engineio-4.13.1-py3-none-any.whl", hash = "sha256:f32ad10589859c11053ad7d9bb3c9695cdf862113bfb0d20bc4d890198287399", size = 59847, upload-time = "2026-02-06T23:38:04.861Z" },
+]
+
+[[package]]
+name = "python-gdcm"
+version = "3.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e1/1a/93343430f0a9f15e081722d7bc0c800a0895353da801bd6ad0bfb17b186d/python_gdcm-3.2.1.tar.gz", hash = "sha256:2b75eafa4d82c10d7f5ad523fd5e8b75f3c280a38eb3ae0876f8e6ce6f874db4", size = 3379026, upload-time = "2025-09-11T16:29:04.012Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d9/10/253a961ad90f73a8878c7f35eb55f208c637ea0ba3935bd4e25e43fdf72a/python_gdcm-3.2.1-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:db7468ab1047638dc9b45017f629247fa8e8b40cdebcf4237c60239a32bb4b05", size = 11292857, upload-time = "2025-09-11T18:04:17.693Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/7a/90f61e6733d8e86e4de57a71ce2bdf916d78a26c2e476dd4bf6b0440f15f/python_gdcm-3.2.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:deef7586b46a35f80aa43d6e1243a2c9d8a70d175bd00751ceacb0fa151d79ae", size = 10640678, upload-time = "2025-09-11T18:04:21.08Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/d1/a73e0de6a397c9e24ac78c9a1d9cdd10bff1d40f58eac01b280583835231/python_gdcm-3.2.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2e18f0d1bdfd453636635d80b2e162b0238a68281a156841ca3ea8986cc969df", size = 12246334, upload-time = "2025-09-11T18:04:24.02Z" },
+    { url = "https://files.pythonhosted.org/packages/95/b9/a4bc5f08ced81a53d6e899371d40ce7de3ea78ada1d8b589c4fe7761e867/python_gdcm-3.2.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d6cab90c849dd7df7c909b036accf4abdc5fcee1be52ec55c379cbd583322d77", size = 13243204, upload-time = "2025-09-11T18:04:26.657Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/89/abcf86ac8add921f315af8f1452da5cb9afd845b8adda04c87aba52b85bf/python_gdcm-3.2.1-cp313-cp313-win_amd64.whl", hash = "sha256:0d08404173b34a62699f434ddab5a77780b4dd044d00f0512c651d2a42325588", size = 34154278, upload-time = "2025-09-11T18:04:31.209Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/2f/5a7a40e860fd27d39931207154a12ceb29ac87633f085519ce4c14758fed/python_gdcm-3.2.1-cp314-cp314-macosx_10_13_x86_64.whl", hash = "sha256:184e6f10815dd57d2d4b7ff2b955cf190d557ebee040136b5a4c39c4228dd58d", size = 11293796, upload-time = "2025-09-11T18:05:40.8Z" },
+    { url = "https://files.pythonhosted.org/packages/80/e7/a9fce3cf9705089cc9067dc2e433ac06ca1b005000f70d462811d4d54dd1/python_gdcm-3.2.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:875a9e4ceeedeab41953d5b2abdf2bedab76424dc7fde336426e8044d3fb8693", size = 10641181, upload-time = "2025-09-11T18:05:45.041Z" },
+    { url = "https://files.pythonhosted.org/packages/28/30/a67ed3d2297fdba1ef97dfd3440044ffe5523ab218d2a8c0f305e138d4be/python_gdcm-3.2.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8b8872072fe76221900ecd5ee62ea0fb6525fde0ff6dfee5608c69af3d2bfcfd", size = 12248224, upload-time = "2025-09-11T18:05:49.202Z" },
+    { url = "https://files.pythonhosted.org/packages/85/60/8360d0a9acb166c1dc300f6c52428d33ef7293c7af09ef2c75b64feb833c/python_gdcm-3.2.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:86c253a90eda104b01328d58e0273a9f50633969ae8a85837c08db03aebfde3f", size = 13244040, upload-time = "2025-09-11T18:05:52.661Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/3d/0e089e139135a3de2135ef57b26e2ce2d8b5da345cfd74f0ad74db0206d3/python_gdcm-3.2.1-cp314-cp314-win_amd64.whl", hash = "sha256:dafa164306e65b4b8220a3783df1944b1b6f9492d657404f1cc880177d8585fe", size = 34706044, upload-time = "2025-09-11T18:05:57.419Z" },
 ]
 
 [[package]]

@@ -4,6 +4,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from fastapi.responses import Response
 
 from app.api.workspace import get_request_workspace_id
+from app.schemas.slice import SliceRequest
+from app.services.slice_service import request_slice
 from app.schemas.view import (
     FusionRegistrationArtifactExportRequest,
     FusionRegistrationExportRequest,
@@ -24,6 +26,19 @@ from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
 
 router = APIRouter(prefix="/view", tags=["view"])
+
+
+@router.post("/slice", summary="Sample an unwindowed numeric plane")
+def get_numeric_slice(
+    payload: SliceRequest,
+    workspace_id: str = Depends(get_request_workspace_id),
+) -> Response:
+    frame = request_slice(viewer_service, payload, workspace_id)
+    return Response(
+        content=frame.http_bytes(),
+        media_type="application/vnd.dicomvision.slice-v1",
+        headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id},
+    )
 
 
 def _sanitize_attachment_filename(file_name: str) -> str:
@@ -152,6 +167,7 @@ def export_view(
         payload.export_format,
         overlays=payload.overlays,
         workspace_id=workspace_id,
+        client_snapshot=payload.client_snapshot,
     )
     return Response(
         content=exported.file_bytes,

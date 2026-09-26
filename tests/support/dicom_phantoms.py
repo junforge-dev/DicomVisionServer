@@ -138,6 +138,32 @@ def write_ct_series(
     )
 
 
+def write_mr_series(root: Path, stored_volume: np.ndarray, *, slope: float = .001,
+                    intercept: float = 0, photometric: str = "MONOCHROME2",
+                    window: tuple[float, float] | None = None, padding: int | None = None) -> tuple[Path, ...]:
+    """Classic MR with a fractional source scale and anisotropic geometry."""
+    import pydicom
+    from pydicom.uid import MRImageStorage
+
+    source = write_ct_series(root, np.asarray(stored_volume), series_description="DicomVision MR intensity truth")
+    for path in source.paths:
+        dataset = pydicom.dcmread(path)
+        dataset.Modality = "MR"
+        dataset.SOPClassUID = dataset.file_meta.MediaStorageSOPClassUID = MRImageStorage
+        dataset.RescaleSlope, dataset.RescaleIntercept, dataset.RescaleType = slope, intercept, "US"
+        dataset.PhotometricInterpretation = photometric
+        dataset.EchoTime, dataset.RepetitionTime = 10, 500
+        if window is None:
+            del dataset.WindowWidth
+            del dataset.WindowCenter
+        else:
+            dataset.WindowWidth, dataset.WindowCenter = window
+        if padding is not None:
+            dataset.add_new(0x00280120, "SS", padding)
+        dataset.save_as(path, enforce_file_format=True)
+    return source.paths
+
+
 def write_pet_bqml_series(
     root: Path,
     volume_bqml: np.ndarray,

@@ -109,7 +109,7 @@ class ViewerStateMixin:
         view.rotation_degrees = 0
         view.pseudocolor_preset = DEFAULT_PSEUDOCOLOR_PRESET
         view.window_width = cached.window_width or self._derive_default_window_width(cached)
-        view.window_center = cached.window_center or self._derive_default_window_center(cached)
+        view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
         self._reset_drag_state(view)
         logger.info(
             "viewport initialized view_id=%s image_width=%s image_height=%s zoom=%.4f ww=%s wl=%s",
@@ -1564,6 +1564,16 @@ class ViewerStateMixin:
         self._reset_drag_state(view)
 
     def _reset_mpr_view_window(self, view: ViewRecord, series: SeriesRecord, volume: np.ndarray) -> None:
+        if str(getattr(series, "modality", None) or "").upper() == "MR":
+            from app.services.mr_display import automatic_mr_window, without_padding, MR_WINDOW_SAMPLE_LIMIT
+
+            stride = max(1, int(np.ceil(volume.size / MR_WINDOW_SAMPLE_LIMIT)))
+            samples = []
+            for instance in series.instances:
+                cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+                samples.append(without_padding(cached.source_pixels, cached.dataset).ravel()[::stride].copy())
+            view.window_width, view.window_center = automatic_mr_window(np.concatenate(samples))
+            return
         if self._is_pet_series(series):
             unit = view.view_group.pet_unit if view.view_group is not None else view.pet_unit
             low, high = derive_pet_auto_range(volume, unit)

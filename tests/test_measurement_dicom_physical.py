@@ -64,7 +64,7 @@ def physical_ct_view(tmp_path: Path):
     created = view_registry.create(ViewCreateRequest(seriesId=series_id, viewType="Stack"))
     view = view_registry.get(created.view_id)
     view.width = 64
-    view.height = 64
+    view.height = 128
     view.is_initialized = True
 
     try:
@@ -73,6 +73,11 @@ def physical_ct_view(tmp_path: Path):
         view_registry._view_by_id.pop(view.view_id, None)
         series_registry.clear()
         dicom_cache.clear()
+
+
+def _screen_point(x: float, y: float) -> dict[str, float]:
+    # 64x64 pixels at (0.5, 2) mm occupy 32x128 canvas pixels, centered in 64x128.
+    return {"x": (16 + x * 0.5) / 64, "y": y * 2 / 128}
 
 
 def test_stack_measurement_uses_dicom_physical_spacing_and_rescaled_ct_values(
@@ -90,8 +95,8 @@ def test_stack_measurement_uses_dicom_physical_spacing_and_rescaled_ct_values(
                 "actionType": "end",
                 "measurementId": "physical-rect",
                 "points": [
-                    {"x": 4 / 64, "y": 4 / 64},
-                    {"x": 8 / 64, "y": 8 / 64},
+                    _screen_point(4, 4),
+                    _screen_point(8, 8),
                 ],
             }
         )
@@ -133,8 +138,8 @@ def test_stack_line_measurement_preserves_physical_length_through_canvas_mapping
                 "actionType": "end",
                 "measurementId": "physical-line",
                 "points": [
-                    {"x": 2 / 64, "y": 3 / 64},
-                    {"x": 10 / 64, "y": 7 / 64},
+                    _screen_point(2, 3),
+                    _screen_point(10, 7),
                 ],
             }
         )
@@ -172,8 +177,8 @@ def test_alignment_measurement_uses_real_dicom_physical_axes(
                 "actionType": "end",
                 "measurementId": f"physical-{tool_type}",
                 "points": [
-                    {"x": 0 / 64, "y": 0 / 64},
-                    {"x": 40 / 64, "y": 5 / 64},
+                    _screen_point(0, 0),
+                    _screen_point(40, 5),
                 ],
             }
         )

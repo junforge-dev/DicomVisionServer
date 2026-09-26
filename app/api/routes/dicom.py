@@ -3,8 +3,10 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.workspace import get_request_workspace_id
 from app.core.config import get_settings
@@ -34,7 +36,28 @@ from app.services.series_registry import series_registry
 from app.services.viewer_service import viewer_service
 from app.schemas.view import MontageDisplayConfigResponse
 
-router = APIRouter(prefix="/dicom", tags=["dicom"])
+class DicomUploadRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if not self.path.endswith("/upload"):
+            return handler
+
+        async def upload_handler(request: Request):
+            # Parse before FastAPI's File/Form dependency parsing, which defaults
+            # to 1000 files/fields even when the upload service allows more.
+            limit = max(1, int(get_settings().web_upload_max_files))
+            try:
+                async with request.form(max_files=limit, max_fields=limit):
+                    return await handler(request)
+            except StarletteHTTPException as exc:
+                if exc.status_code == 400 and str(exc.detail).startswith(("Too many files.", "Too many fields.")):
+                    raise HTTPException(status_code=413, detail=f"Upload exceeds the configured limit of {limit} files or paths") from exc
+                raise
+
+        return upload_handler
+
+
+router = APIRouter(prefix="/dicom", tags=["dicom"], route_class=DicomUploadRoute)
 settings = get_settings()
 BUNDLED_SAMPLE_DICOM_PATH = Path(__file__).resolve().parents[3] / "sample-data" / "test"
 MAC_LOCAL_SAMPLE_DICOM_PATH = Path("/Users/jun/Documents/test_dicom/py_test_path/py_test_path2")

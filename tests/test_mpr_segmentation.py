@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fastapi import HTTPException
 from PIL import Image
 
 from app.core import MPR_VIEWPORT_AXIAL, MPR_VIEWPORT_CORONAL, MPR_VIEWPORT_SAGITTAL
@@ -1373,6 +1374,46 @@ def test_changed_mpr_segmentation_display_box_is_saved_back_in_model_space() -> 
     assert stored_box.row_world == pytest.approx((0.0, 1.0, 0.0))
     assert stored_box.col_world == pytest.approx((0.0, 0.0, 1.0))
     assert stored_box.normal_world == pytest.approx((1.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("dx", [0.0, 0.125])
+def test_patient_space_edit_after_rotation_is_not_inverse_rotated_again(dx: float) -> None:
+    service = ViewerService()
+    group = ViewGroupRecord(
+        group_id="g", group_type="MPR", series_id="s",
+        mpr_model_rotation_world=((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)),
+        mpr_model_rotation_pivot_world=(0.0, 2.0, 2.0),
+        mpr_segmentation=MprSegmentationState(enabled=True, threshold_regions=[_region("r1")]),
+    )
+    view = ViewRecord(view_id="v", series_id="s", view_type="MPR", view_group=group)
+    config = service._serialize_mpr_segmentation_config(group.mpr_segmentation)
+    config.threshold_regions[0].box.center_world = (0.0, 2.0 + dx, 2.0)
+    request = ViewOperationRequest(
+        viewId="v", opType="mprSegmentation", coordinateSpace="patient-lps",
+        expectedMprRevision=service._get_mpr_revision(group), mprSegmentationConfig=config,
+    )
+    assert service._handle_mpr_segmentation_config(view, request, refresh_stats=False)
+    box = group.mpr_segmentation.threshold_regions[0].box
+    assert box.center_world == pytest.approx((0.0, 2.0 + dx, 2.0))
+    assert box.row_world == pytest.approx((0.0, 1.0, 0.0))
+    assert box.col_world == pytest.approx((0.0, 0.0, 1.0))
+    assert (box.width_mm, box.height_mm, box.depth_mm) == pytest.approx((5.0, 5.0, 1.0))
+
+
+@pytest.mark.parametrize("revision", [None, 99])
+def test_patient_space_edit_rejects_missing_or_stale_geometry_without_changing_state(revision: int | None) -> None:
+    service = ViewerService()
+    group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
+    view = ViewRecord(view_id="v", series_id="s", view_type="MPR", view_group=group)
+    previous = group.mpr_segmentation
+    request = ViewOperationRequest(
+        viewId="v", opType="mprSegmentation", coordinateSpace="patient-lps",
+        expectedMprRevision=revision, mprSegmentationConfig={"enabled": True},
+    )
+    with pytest.raises(HTTPException) as error:
+        service._handle_mpr_segmentation_config(view, request, refresh_stats=False)
+    assert error.value.status_code == 409
+    assert group.mpr_segmentation is previous
 
 
 def test_mpr_segmentation_move_schedules_current_view_preview_with_samples_metadata() -> None:

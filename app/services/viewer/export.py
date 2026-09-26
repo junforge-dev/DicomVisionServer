@@ -3,6 +3,7 @@ from __future__ import annotations
 """Viewer exports and registration artifacts."""
 
 from app.services.viewer.shared import *  # noqa: F403
+from app.schemas.view import NumericViewExportSnapshot
 
 
 class ViewerExportMixin:
@@ -13,7 +14,10 @@ class ViewerExportMixin:
         *,
         overlays: ViewExportOverlaysPayload | None = None,
         workspace_id: str | None = None,
+        client_snapshot: NumericViewExportSnapshot | None = None,
     ) -> ExportedFileResult:
+        if client_snapshot is not None:
+            return self._export_numeric_snapshot(view_id, export_format, client_snapshot, overlays, workspace_id)
         view = compat.view_registry.get(view_id, workspace_id=workspace_id)
         safe_view_type = str(view.view_type or "view").lower()
 
@@ -70,6 +74,51 @@ class ViewerExportMixin:
             file_name=f"{view.view_id}-{safe_view_type}.dcm",
             media_type="application/dicom",
         )
+
+    def _export_numeric_snapshot(self, view_id, export_format, snapshot, overlays, workspace_id):
+        import base64
+        import binascii
+        from app.schemas.slice import SliceRequest
+        from app.services.slice_service import sample_view
+
+        if export_format not in {"png", "dicom", "dicom-sr", "dicom-gsps"}:
+            raise HTTPException(422, "Unsupported numeric export format")
+        view = self.snapshot_view_by_id_for_render(view_id, workspace_id=workspace_id)
+        if self._is_mpr_view_type(view.view_type) and snapshot.expected_mpr_revision is None:
+            raise HTTPException(422, "Numeric MPR export requires the sampling revision")
+        frame = sample_view(self, view, SliceRequest(
+            viewId=view_id, sliceIndex=snapshot.slice_index,
+            expectedMprRevision=snapshot.expected_mpr_revision,
+        ))
+        if frame.header.frame_id != snapshot.frame_id or frame.header.data_version != snapshot.data_version:
+            raise HTTPException(409, "Export source has changed; wait for the current slice and retry")
+        if export_format in {"dicom-sr", "dicom-gsps"}:
+            from app.services.numeric_dicom_export import export_numeric_dicom
+            if not snapshot.measurements and (export_format == "dicom-sr" or not snapshot.annotations):
+                raise HTTPException(422, "No current numeric measurements available for structured export")
+            content = export_numeric_dicom(view, frame, snapshot, self._get_export_reference_dataset(view), export_format)
+            return ExportedFileResult(file_bytes=content, file_name=f"{view_id}-{export_format}.dcm", media_type="application/dicom")
+        if snapshot.width * snapshot.height > 16 * 1024 * 1024:
+            raise HTTPException(422, "Export canvas exceeds the pixel budget")
+        try:
+            if snapshot.image_png is None:
+                raise ValueError("Bitmap export requires imagePng")
+            data = base64.b64decode(snapshot.image_png, validate=True)
+            with Image.open(io.BytesIO(data)) as source:
+                if source.format != "PNG" or source.size != (snapshot.width, snapshot.height):
+                    raise ValueError("Snapshot dimensions or format do not match")
+                image = source.convert("RGB")
+        except (ValueError, OSError, binascii.Error) as exc:
+            raise HTTPException(422, "Invalid numeric export bitmap") from exc
+        view.width, view.height = image.size
+        if overlays:
+            image = self._apply_export_overlays(image, overlays)
+        if export_format == "png":
+            return ExportedFileResult(file_bytes=self._encode_image(image, "png", fast_preview=False),
+                                      file_name=f"{view_id}-slice.png", media_type="image/png")
+        reference = self._get_export_reference_dataset(view)
+        return ExportedFileResult(file_bytes=self._build_secondary_capture_dicom_bytes(view, image, reference),
+                                  file_name=f"{view_id}-slice.dcm", media_type="application/dicom")
 
     def export_fusion_registration(
         self,

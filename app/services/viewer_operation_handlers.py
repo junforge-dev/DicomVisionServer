@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, Literal
+
+from fastapi import HTTPException
 
 from app.core import (
     DRAG_ACTION_END,
@@ -95,6 +97,8 @@ def handle_view_operation(
     service: ViewerService,
     payload: ViewOperationRequest,
     workspace_id: str | None = None,
+    *,
+    defer_render: bool = False,
 ) -> OperationRenderOutcome:
     view = (
         view_registry.get(payload.view_id)
@@ -114,9 +118,15 @@ def handle_view_operation(
     is_mpr_view = service._is_mpr_view_type(view.view_type)
     is_fusion_view = service._is_fusion_view_type(view.view_type)
 
+    if payload.numeric_slice_context is not None:
+        from app.services.slice_service import apply_numeric_slice_context
+        apply_numeric_slice_context(service, view, payload.numeric_slice_context)
+
     active_viewport_changed = _sync_mpr_active_viewport(service, view) if is_mpr_view else False
     operation_handler = _get_operation_handler(payload)
     render_decision = operation_handler(service, view, series, payload, is_mpr_view)
+    if defer_render:
+        render_decision = replace(render_decision, defer_single=True)
     _apply_shared_view_mutations(service, view, payload)
 
     if is_mpr_view and active_viewport_changed and render_decision.mode != "none":
@@ -265,6 +275,10 @@ def _resolve_operation_revision_for_render(
 ) -> int | None:
     if is_mpr_view:
         if _should_bump_mpr_geometry_revision(payload):
+            # Region edits need fresh result ordering, but do not change the
+            # sampled plane used to interpret patient-coordinate input.
+            if payload.op_type != VIEW_OP_TYPE_MPR_SEGMENTATION and view.view_group is not None:
+                view.view_group.mpr_sampling_revision += 1
             return service._bump_mpr_revision(view.view_group)
         return service._get_mpr_revision(view.view_group)
 
@@ -463,7 +477,7 @@ def _handle_window_operation(
 
     if payload.action_type is None:
         return _handle_generic_operation(service, view, series, payload, is_mpr_view)
-    service._handle_drag_window(view, payload)
+    service._handle_drag_window(view, payload, modality=getattr(series, "modality", None))
     if is_mpr_view:
         if payload.action_type == DRAG_ACTION_MOVE:
             return _render_full_resolution_preview_broadcast(metadata_mode="mpr-pixel-preview")
@@ -525,6 +539,8 @@ def _handle_pseudocolor_operation(
         return _render_broadcast()
     if service._is_pet_series(series):
         if not service._handle_pet_config(view, payload):
+            return _render_none()
+        if not view.width or not view.height:
             return _render_none()
         return _render_broadcast() if is_mpr_view else _render_single()
     service._handle_pseudocolor(view, payload)
@@ -816,6 +832,8 @@ def _handle_mpr_segmentation_operation(
 ) -> RenderDecision:
     if not is_mpr_view:
         return _render_none()
+    if str(getattr(series, "modality", "") or "").upper() == "MR":
+        raise HTTPException(status_code=422, detail="CT/PET threshold segmentation is not supported for MR intensities.")
     refresh_stats = payload.action_type != DRAG_ACTION_MOVE
     if not service._handle_mpr_segmentation_config(view, payload, series=series, refresh_stats=refresh_stats):
         return _render_none()
@@ -939,6 +957,8 @@ def _handle_pet_config_operation(
     if not service._is_pet_view_type(view.view_type) and not service._is_pet_series(series):
         return _render_none()
     if not service._handle_pet_config(view, payload):
+        return _render_none()
+    if not view.width or not view.height:
         return _render_none()
     return _render_broadcast() if is_mpr_view else _render_single()
 

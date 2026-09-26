@@ -71,6 +71,7 @@ class ViewerVolumeMixin:
         fast_preview: bool,
         scale_fast_preview_canvas: bool = True,
         volume_token: str | None = None,
+        is_pet: bool = False,
     ) -> VolumeRenderRequest:
         """Build the shared VTK request payload used by 3D render and drag paths."""
 
@@ -104,6 +105,7 @@ class ViewerVolumeMixin:
             volume_config=view.volume_render_config,
             fast_preview=fast_preview,
             volume_token=volume_token,
+            is_pet=is_pet,
         )
 
     @staticmethod
@@ -693,6 +695,7 @@ class ViewerVolumeMixin:
                 fast_preview=fast_preview,
                 scale_fast_preview_canvas=not fast_preview_full_resolution,
                 volume_token=render_volume_token,
+                is_pet=pet_display is not None,
             )
             image = compat._get_vtk_volume_renderer().render(volume_request)
             vtk_timings = compat._get_vtk_volume_renderer().get_last_timings(view.view_id)

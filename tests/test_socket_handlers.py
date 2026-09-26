@@ -166,6 +166,40 @@ def test_view_operation_payload_normalizes_image_format(monkeypatch) -> None:
     assert events == []
 
 
+def test_scroll_applies_deltas_and_publishes_frames_in_arrival_order(monkeypatch) -> None:
+    async def run():
+        server = _SocketServerStub()
+        view = SimpleNamespace(view_id="scroll-order", view_type="Stack", current_index=0)
+        frames = []
+        monkeypatch.setattr(handlers.view_socket_hub, "get_sid_workspace", lambda sid: "scroll-workspace")
+        monkeypatch.setattr(handlers.view_socket_hub, "bind_view", lambda *args: None)
+        monkeypatch.setattr(handlers.view_registry, "get", lambda *args, **kwargs: view)
+
+        async def apply(payload, workspace_id, view_type):
+            index = view.current_index
+            await asyncio.sleep(0.02 if payload.delta == 26 else 0)
+            view.current_index = max(0, min(26, index + payload.delta))
+            return view.current_index
+
+        async def dispatch(server, sid, view, payload, result):
+            await asyncio.sleep(0)
+            frames.append(result)
+            return {"ok": True}
+
+        monkeypatch.setattr(handlers, "_handle_view_operation_for_socket", apply)
+        monkeypatch.setattr(handlers, "_dispatch_operation_result", dispatch)
+        results = await asyncio.gather(*[
+            handlers._handle_operation(server, "sid", {"viewId": view.view_id, "opType": "scroll", "delta": delta})
+            for delta in (26, -25, 2)
+        ])
+        assert results == [{"ok": True}] * 3
+        assert frames == [26, 1, 3]
+        assert view.current_index == 3
+        assert not handlers._scroll_locks
+
+    asyncio.run(run())
+
+
 def test_stack_window_reuses_the_latest_move_operation_queue() -> None:
     assert handlers._should_queue_mpr_operation(
         "Stack",

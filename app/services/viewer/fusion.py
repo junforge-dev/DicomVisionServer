@@ -769,8 +769,15 @@ class ViewerFusionMixin:
                 current_index=fusion_result.slice_index,
                 total_slices=fusion_result.slice_total,
                 viewport_label=viewport_label,
-                show_physical_location=role != FUSION_PANE_PET_CORONAL_MIP,
+                show_physical_location=(
+                    role != FUSION_PANE_PET_CORONAL_MIP
+                    and fusion_result.plane_pose is not None
+                    and fusion_result.source_projection is not None
+                ),
                 show_image_index=role != FUSION_PANE_PET_CORONAL_MIP,
+                physical_position=fusion_result.plane_pose.center_world if fusion_result.plane_pose is not None and fusion_result.source_projection is not None else None,
+                physical_normal=fusion_result.plane_pose.normal_world if fusion_result.plane_pose is not None and fusion_result.source_projection is not None else None,
+                resampled=True,
             )
             if corner_instance is not None and corner_cached is not None
             else None
@@ -812,7 +819,7 @@ class ViewerFusionMixin:
         )
         return RenderedImageResult(
             meta=ViewImageResponse(
-                slice_info=SliceInfo(current=fusion_result.slice_index + 1, total=max(1, fusion_result.slice_total)),
+                slice_info=SliceInfo(current=fusion_result.slice_index, total=max(1, fusion_result.slice_total)),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,

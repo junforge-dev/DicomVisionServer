@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+from weakref import WeakValueDictionary
 import socketio
 
 from app.core import (
@@ -38,6 +39,10 @@ from app.services.webrtc_3d_transport import (
 from app.services.workspace_activity import workspace_activity_service
 
 logger = get_logger(__name__)
+
+# Scroll deltas and their rendered frames must retain socket arrival order.
+# Weak references release idle locks without accumulating closed view IDs.
+_scroll_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 MPR_LOW_LATENCY_OPERATION_TYPES = {
@@ -249,6 +254,8 @@ def _should_queue_mpr_crosshair_state_operation(view_type: str, payload: ViewOpe
 
 
 async def _handle_view_operation_for_socket(payload: ViewOperationRequest, workspace_id: str, view_type: str):
+    if view_socket_hub.has_slice_clients(payload.view_id) and view_type != "3D":
+        return await asyncio.to_thread(viewer_service.handle_view_operation, payload, workspace_id, defer_render=True)
     if should_run_3d_view_on_main_thread(view_type):
         return viewer_service.handle_view_operation(payload, workspace_id)
     return await asyncio.to_thread(viewer_service.handle_view_operation, payload, workspace_id)
@@ -385,10 +392,9 @@ async def _dispatch_operation_result(
             interaction_id=payload.interaction_id,
         )
         primary_payload = view_socket_hub.build_image_update_payload(result.primary_result.meta, primary_request)
-        await server.emit(
-            "image_update",
+        await view_socket_hub.emit_image_update(
+            server, sid,
             (primary_payload, result.primary_result.image_bytes),
-            to=sid,
         )
     is_mpr_view = view.view_type in MPR_VIEW_TYPES
     if result.mpr_state_view_ids:
@@ -515,10 +521,11 @@ async def _dispatch_operation_result(
 async def _process_queued_mpr_operation(operation: _QueuedMprOperation) -> None:
     try:
         view = view_registry.get(operation.payload.view_id, workspace_id=operation.workspace_id)
+        render_options = {"defer_render": True} if view_socket_hub.has_slice_clients(view.view_id) else {}
         if view.view_type in FUSION_VIEW_TYPES or view.view_type in STACK_WINDOW_QUEUE_VIEW_TYPES:
-            result = await asyncio.to_thread(viewer_service.handle_view_operation, operation.payload, operation.workspace_id)
+            result = await asyncio.to_thread(viewer_service.handle_view_operation, operation.payload, operation.workspace_id, **render_options)
         else:
-            result = viewer_service.handle_view_operation(operation.payload, operation.workspace_id)
+            result = viewer_service.handle_view_operation(operation.payload, operation.workspace_id, **render_options)
         await _dispatch_operation_result(operation.server, operation.sid, view, operation.payload, result)
     except Exception as exc:
         logger.exception("socket queued MPR operation failed sid=%s view_id=%s", operation.sid, operation.payload.view_id)
@@ -548,7 +555,8 @@ async def _process_queued_mpr_crosshair_state_operation(queue_key: str, operatio
     mpr_revision: int | None = None
     try:
         view = view_registry.get(operation.payload.view_id, workspace_id=operation.workspace_id)
-        result = viewer_service.handle_view_operation(operation.payload, operation.workspace_id)
+        render_options = {"defer_render": True} if view_socket_hub.has_slice_clients(view.view_id) else {}
+        result = viewer_service.handle_view_operation(operation.payload, operation.workspace_id, **render_options)
         mpr_revision = result.mpr_revision
         batch_kind = "final" if batch_final else "preview"
         batch_id = (
@@ -670,6 +678,12 @@ async def _handle_operation(server: socketio.AsyncServer, sid: str, data: dict) 
                 ),
             )
             return {"ok": True}
+        if payload.op_type == VIEW_OP_TYPE_SCROLL:
+            key = _resolve_mpr_operation_queue_key(view, workspace_id)
+            lock = _scroll_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                result = await _handle_view_operation_for_socket(payload, workspace_id, view.view_type)
+                return await _dispatch_operation_result(server, sid, view, payload, result)
         result = await _handle_view_operation_for_socket(payload, workspace_id, view.view_type)
         return await _dispatch_operation_result(server, sid, view, payload, result)
     except Exception as exc:
@@ -785,7 +799,7 @@ def register_socket_handlers(server: socketio.AsyncServer) -> None:
         )
         workspace_activity_service.touch(workspace_id)
         logger.info("socket connected sid=%s workspace_id=%s", sid, workspace_id)
-        await server.emit("connected", {"sid": sid, "workspaceId": workspace_id}, to=sid)
+        await server.emit("connected", {"sid": sid, "workspaceId": workspace_id, "capabilities": ["slice-v1"]}, to=sid)
 
     @server.event
     async def disconnect(sid: str) -> None:
@@ -842,6 +856,7 @@ def register_socket_handlers(server: socketio.AsyncServer) -> None:
             await _emit_errors(server, sid, events=("render_error",), exc=exc)
             return {"ok": False, "message": _build_error_payload(exc)["message"]}
         view_socket_hub.bind_view(sid, view_id)
+        view_socket_hub.set_slice_transport(sid, view_id, data.get("sliceProtocol") == "slice-v1" and view.view_type != "3D")
         logger.info("socket bind_view sid=%s view_id=%s", sid, view_id)
         await server.emit("view_bound", {"viewId": view_id}, to=sid)
         if not should_render:
@@ -858,6 +873,21 @@ def register_socket_handlers(server: socketio.AsyncServer) -> None:
     @server.on("set_view_size")
     async def set_view_size(sid: str, data: dict) -> None:
         await _handle_set_size(server, sid, data)
+
+    @server.on("slice_request")
+    async def slice_request(sid: str, data: dict) -> dict[str, object]:
+        from app.schemas.slice import SliceRequest
+        from app.services.slice_service import request_slice
+
+        try:
+            payload = SliceRequest.model_validate(data)
+            frame = await asyncio.to_thread(request_slice, viewer_service, payload, view_socket_hub.get_sid_workspace(sid))
+            await view_socket_hub.emit_numeric_slice(sid, frame)
+            return {"ok": True, "requestId": payload.request_id}
+        except Exception as exc:
+            error = {**_build_error_payload(exc), "viewId": data.get("viewId"), "requestId": data.get("requestId"), "generation": data.get("generation")}
+            await server.emit("slice_error", error, to=sid)
+            return {"ok": False, **error}
 
     @server.on("view_hover")
     async def view_hover(sid: str, data: dict) -> None:

@@ -13,7 +13,7 @@ class BaseImageLayer:
         if pixels.ndim == 3 and pixels.shape[-1] in (3, 4):
             return (0.0, 255.0)
         ww = context.view.window_width or (context.cached.window_width if context.cached is not None else None)
-        wl = context.view.window_center or (context.cached.window_center if context.cached is not None else None)
+        wl = context.view.window_center if context.view.window_center is not None else (context.cached.window_center if context.cached is not None else None)
         if ww is not None and ww > 0 and wl is not None:
             return (float(wl - ww / 2.0), float(wl + ww / 2.0))
         return (float(context.pixel_min), float(context.pixel_max))

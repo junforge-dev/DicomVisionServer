@@ -13,7 +13,7 @@ from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
 from pydicom.sequence import Sequence
 from pydicom.tag import Tag
-from pydicom.valuerep import DSfloat, DSdecimal, IS
+from pydicom.valuerep import DSfloat, DSdecimal, IS, PersonName
 
 from app.schemas.dicom import DicomTagItem, DicomTagModifyRequest, DicomTagsRequest, DicomTagsResponse
 from app.services.series_registry import series_registry
@@ -245,8 +245,8 @@ class DicomTagService:
         return self._truncate(self._format_scalar(value))
 
     def _format_scalar(self, value: object) -> str:
-        if isinstance(value, str):
-            return self._truncate(value)
+        if isinstance(value, (str, PersonName)):
+            return self._truncate(str(value))
 
         if isinstance(value, (IS, DSfloat, DSdecimal, int, float, bool)):
             return str(value)

@@ -27,6 +27,7 @@ from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, norm
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import DicomCompatibilityIssue, LoadFolderRequest, LoadFolderResponse, SeriesSummary
 from app.services.dicom_cache import dicom_cache
+from app.services.mr_display import is_mr, mr_image_error, mr_volume_signature, without_padding
 from app.services.dicom_compatibility import build_dicom_compatibility_issues, build_series_view_capabilities
 from app.services.dicom_gsps_import_service import is_gsps_dataset, parse_gsps_dataset
 from app.services.four_d_service import four_d_service
@@ -116,6 +117,17 @@ SCAN_HEADER_TAGS = (
     "WindowWidth",
     "WindowCenter",
     "NumberOfFrames",
+    "ImageType",
+    "FrameOfReferenceUID",
+    "RepetitionTime",
+    "EchoTime",
+    "EchoNumbers",
+    "InversionTime",
+    "FlipAngle",
+    "TemporalPositionIdentifier",
+    "ComplexImageComponent",
+    "MRDiffusionSequence",
+    "RescaleType",
 )
 
 
@@ -514,6 +526,9 @@ class SeriesRegistry:
             has_window_width=SeriesRegistry._has_header_value(dataset, "WindowWidth"),
             has_window_center=SeriesRegistry._has_header_value(dataset, "WindowCenter"),
             number_of_frames=SeriesRegistry._safe_positive_int(getattr(dataset, "NumberOfFrames", None)),
+            mr_volume_signature=mr_volume_signature(dataset),
+            mr_image_error=mr_image_error(dataset),
+            mr_localizer=is_mr(dataset) and bool({"LOCALIZER", "SCOUT"}.intersection(getattr(dataset, "ImageType", ()))),
         )
 
     @staticmethod
@@ -844,6 +859,8 @@ class SeriesRegistry:
             elif source_pixels.ndim == 2:
                 if scalar_pixels is None:
                     pixels = np.asarray(source_pixels, dtype=np.float32)
+                    if is_mr(cached.dataset):
+                        pixels = without_padding(pixels, cached.dataset)
                     scalar_image = Image.fromarray(pixels, mode="F")
                     scalar_image = self._contain_montage_image(
                         scalar_image,
@@ -851,7 +868,7 @@ class SeriesRegistry:
                         instance,
                         Image.Resampling.BILINEAR,
                     )
-                    scalar_canvas = Image.new("F", (normalized_size, normalized_size), 0.0)
+                    scalar_canvas = Image.new("F", (normalized_size, normalized_size), float("nan") if is_mr(cached.dataset) else 0.0)
                     scalar_canvas.paste(
                         scalar_image,
                         ((normalized_size - scalar_image.width) // 2, (normalized_size - scalar_image.height) // 2),
@@ -901,6 +918,10 @@ class SeriesRegistry:
                     neginf=low,
                 )
                 grayscale = ((clipped - low) * (255.0 / scale)).astype(np.uint8)
+                if is_mr(cached.dataset):
+                    if str(cached.dataset.PhotometricInterpretation) == "MONOCHROME1":
+                        grayscale = 255 - grayscale
+                    grayscale[~np.isfinite(scalar_pixels)] = 0
                 if preset == DEFAULT_PSEUDOCOLOR_PRESET:
                     canvas = Image.fromarray(grayscale)
                 else:
@@ -1028,6 +1049,8 @@ class SeriesRegistry:
             pixels = np.asarray(cached.source_pixels, dtype=np.float32)
             if pixels.ndim != 2:
                 return None
+            if is_mr(cached.dataset):
+                pixels = without_padding(pixels, cached.dataset)
 
             low, high = self._resolve_thumbnail_window(
                 pixels,
@@ -1039,7 +1062,11 @@ class SeriesRegistry:
             if scale <= 0:
                 return None
 
-            normalized = ((clipped - low) * (255.0 / scale)).astype(np.uint8)
+            normalized = np.nan_to_num((clipped - low) * (255.0 / scale), nan=0.0).astype(np.uint8)
+            if is_mr(cached.dataset):
+                if str(cached.dataset.PhotometricInterpretation) == "MONOCHROME1":
+                    normalized = 255 - normalized
+                normalized[~np.isfinite(pixels)] = 0
             image = Image.fromarray(normalized)
             image = ImageOps.contain(image, SERIES_THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
             canvas = Image.new("L", SERIES_THUMBNAIL_SIZE, 0)

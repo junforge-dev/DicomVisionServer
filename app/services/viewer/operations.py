@@ -26,6 +26,8 @@ class ViewerOperationsMixin:
         instance_count = len(series.instances)
         if instance_count <= 1:
             return 0
+        if str(getattr(series, "modality", None) or "").upper() == "MR":
+            return instance_count // 2
 
         cached_entry = self._series_representative_slice_cache.get(series.series_id)
         if cached_entry is not None and cached_entry[0] == instance_count:
@@ -752,7 +754,9 @@ class ViewerOperationsMixin:
         view.offset_x = zoom_ratio * float(base_offset_x) + (1.0 - zoom_ratio) * anchor_from_center_x
         view.offset_y = zoom_ratio * float(base_offset_y) + (1.0 - zoom_ratio) * anchor_from_center_y
 
-    def _handle_drag_window(self, view: ViewRecord, payload: ViewOperationRequest) -> None:
+    def _handle_drag_window(
+        self, view: ViewRecord, payload: ViewOperationRequest, *, modality: str | None = None
+    ) -> None:
         if payload.action_type == DRAG_ACTION_START:
             view.drag_origin_window_width = view.window_width
             view.drag_origin_window_center = view.window_center
@@ -768,7 +772,10 @@ class ViewerOperationsMixin:
             delta_x = float(payload.x or 0.0)
             delta_y = float(payload.y or 0.0)
             sensitivity = self._resolve_window_drag_sensitivity(base_ww)
-            view.window_width = max(float(WINDOW_WIDTH_MIN), base_ww + delta_x * sensitivity)
+            is_mr = str(modality or "").upper() == "MR"
+            if is_mr:
+                sensitivity = max(0.0000025, min(2.0, base_ww / 400.0))
+            view.window_width = max(0.001 if is_mr else float(WINDOW_WIDTH_MIN), base_ww + delta_x * sensitivity)
             view.window_center = base_wl - delta_y * sensitivity
             view.is_initialized = True
             if payload.action_type == DRAG_ACTION_MOVE:
@@ -1859,6 +1866,10 @@ class ViewerOperationsMixin:
         if group is None:
             return False
         sub_op = str(payload.sub_op_type or "translate").strip().lower()
+        if payload.coordinate_space == "patient-lps" and sub_op in {"translate", "rotate"}:
+            from app.services.fusion_patient_interaction import apply_patient_fusion_registration
+            return apply_patient_fusion_registration(self, view, payload)
+        self._fusion_patient_drags.pop(group.group_id, None)
         registration = group.fusion_registration
         if sub_op == "reset":
             self._fusion_registration_preview_drags.pop(group.group_id, None)
@@ -2050,7 +2061,7 @@ class ViewerOperationsMixin:
         return build_ct_axial_plane(ct_geometry, ct_volume.shape, group.fusion_axial_index)
 
     def _handle_mpr_crosshair(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
-        if payload.x is None or payload.y is None:
+        if payload.patient_point is None and (payload.x is None or payload.y is None):
             return False
         if not self._is_mpr_view_type(view.view_type):
             return False
@@ -2061,6 +2072,11 @@ class ViewerOperationsMixin:
         target_viewport = self._resolve_mpr_viewport(view)
         pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
         active_plane = pose_context.poses[target_viewport]
+        if payload.coordinate_space == "patient-lps":
+            if payload.expected_mpr_revision != self._get_mpr_revision(view.view_group):
+                raise HTTPException(409, "Crosshair edit uses stale sampling geometry")
+            if payload.patient_point is None or not np.all(np.isfinite(payload.patient_point)):
+                raise HTTPException(422, "A finite patient point is required")
         plane_shape = active_plane.output_shape
         canvas_width = max(float(view.width or 0), 1.0)
         canvas_height = max(float(view.height or 0), 1.0)
@@ -2094,6 +2110,10 @@ class ViewerOperationsMixin:
             )
 
         def payload_to_plane_image_point() -> tuple[float, float]:
+            if payload.coordinate_space == "patient-lps":
+                rotation, pivot = self._resolve_mpr_measurement_model_transform(view, fallback_pivot_world=active_plane.cursor_center_world)
+                world = pivot + rotation @ (np.asarray(payload.patient_point, dtype=np.float64) - pivot)
+                return self._project_world_point_to_plane_image(active_plane, world)
             normalized_x, normalized_y = payload_to_normalized_canvas_point()
             canvas_x = normalized_x * canvas_width
             canvas_y = normalized_y * canvas_height
@@ -2104,7 +2124,7 @@ class ViewerOperationsMixin:
             if view.view_group is not None:
                 origin_center_ijk = world_to_ijk_point(pose_context.geometry, pose_context.cursor.center_world)
                 view.view_group.crosshair_drag_origin_center = tuple(float(value) for value in origin_center_ijk)
-                if payload.x is not None and payload.y is not None:
+                if payload.patient_point is not None or (payload.x is not None and payload.y is not None):
                     view.view_group.crosshair_drag_origin_image = payload_to_plane_image_point()
                 else:
                     view.view_group.crosshair_drag_origin_image = None

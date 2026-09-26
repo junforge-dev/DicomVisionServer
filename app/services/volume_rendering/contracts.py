@@ -45,6 +45,7 @@ class VolumeRenderRequest:
     volume_config: dict[str, Any] | None = None
     fast_preview: bool = False
     volume_token: str | None = None
+    is_pet: bool = False
 
 
 @dataclass(frozen=True)

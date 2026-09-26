@@ -95,6 +95,16 @@ try {
     "vtk",
     "--collect-data",
     "vtk",
+    "--collect-all",
+    "jpeg_ls",
+    "--collect-all",
+    "gdcm",
+    "--collect-all",
+    "_gdcm",
+    "--copy-metadata",
+    "pyjpegls",
+    "--copy-metadata",
+    "python-gdcm",
     $entryPath
   )
 

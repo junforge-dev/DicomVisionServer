@@ -10,6 +10,7 @@ from app.services.viewer.presentation import ViewerPresentationMixin
 from app.services.viewer.stack import ViewerStackMixin
 from app.services.viewer.state import ViewerStateMixin
 from app.services.viewer.volume import ViewerVolumeMixin
+from app.services.fusion_patient_interaction import PatientFusionDrag
 
 
 class ViewerService(
@@ -44,6 +45,7 @@ class ViewerService(
             FusionRegistrationPetLayerCacheEntry,
         ] = OrderedDict()
         self._fusion_registration_preview_drags: dict[str, FusionRegistrationPreviewDrag] = {}
+        self._fusion_patient_drags: dict[str, PatientFusionDrag] = {}
         self._fusion_registration_overlay_frame_locks: dict[
             tuple[str, str],
             FusionRegistrationOverlayRenderFrame,
@@ -241,6 +243,10 @@ class ViewerService(
             except Exception:
                 logger.warning("failed to release 3D render session view_id=%s", view.view_id, exc_info=True)
         group = view.view_group
+        if group is not None:
+            drag = self._fusion_patient_drags.get(group.group_id)
+            if drag is not None and drag.view_id == view_id:
+                self._fusion_patient_drags.pop(group.group_id, None)
         if group is not None and not view_registry.list_view_group(group.group_id, workspace_id=workspace_id):
             view_group_registry.delete(group.group_id)
         return OperationAcceptedResponse(message="View closed", viewId=view.view_id)

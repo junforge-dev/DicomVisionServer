@@ -11,6 +11,7 @@ from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.sequence import Sequence
 from pydicom.uid import (
     EnhancedSRStorage,
+    Comprehensive3DSRStorage,
     ExplicitVRLittleEndian,
     PYDICOM_IMPLEMENTATION_UID,
     generate_uid,
@@ -41,7 +42,8 @@ def build_measurement_sr_dicom_bytes(
 
     now = datetime.now()
     file_meta = FileMetaDataset()
-    file_meta.MediaStorageSOPClassUID = EnhancedSRStorage
+    sop_class = Comprehensive3DSRStorage if any(item.patient_points for item in measurements) else EnhancedSRStorage
+    file_meta.MediaStorageSOPClassUID = sop_class
     file_meta.MediaStorageSOPInstanceUID = generate_uid()
     file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
     file_meta.ImplementationClassUID = PYDICOM_IMPLEMENTATION_UID
@@ -70,7 +72,7 @@ def build_measurement_sr_dicom_bytes(
     content_date = now.strftime("%Y%m%d")
     content_time = now.strftime("%H%M%S")
     dataset.SpecificCharacterSet = "ISO_IR 192"
-    dataset.SOPClassUID = EnhancedSRStorage
+    dataset.SOPClassUID = sop_class
     dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
     dataset.StudyInstanceUID = getattr(dataset, "StudyInstanceUID", None) or generate_uid()
     dataset.SeriesInstanceUID = generate_uid()
@@ -143,9 +145,21 @@ def _build_sr_measurement_group_item(
         clean_label = str(label).strip()
         if clean_label:
             content_items.append(_build_text_content_item("MEAS_LABEL", "Measurement Label", clean_label))
-            numeric_item = _build_numeric_content_item(clean_label)
+            numeric_item = _build_numeric_content_item(clean_label) if measurement.quantities is None else None
             if numeric_item is not None:
                 content_items.append(numeric_item)
+
+    for quantity in measurement.quantities or []:
+        value = Dataset()
+        value.NumericValue = f"{quantity.value:.12g}"
+        value.FloatingPointValue = quantity.value
+        value.MeasurementUnitsCodeSequence = _unit_code_sequence(quantity.unit)
+        numeric = Dataset()
+        numeric.RelationshipType = "CONTAINS"
+        numeric.ValueType = "NUM"
+        numeric.ConceptNameCodeSequence = _private_code_sequence(quantity.name)
+        numeric.MeasuredValueSequence = Sequence([value])
+        content_items.append(numeric)
 
     group.ContentSequence = Sequence(content_items)
     return group
@@ -162,12 +176,18 @@ def _build_spatial_coordinate_content_item(
 
     item = Dataset()
     item.RelationshipType = "CONTAINS"
-    item.ValueType = "SCOORD"
+    item.ValueType = "SCOORD3D" if measurement.patient_points else "SCOORD"
     item.ConceptNameCodeSequence = _code_sequence("MEAS_GEOM", DICOMVISION_CODE_SCHEME, "Measurement Geometry")
     item.GraphicType = graphic_type
     item.GraphicData = graphic_data
-    if referenced_sop is not None:
-        item.ReferencedSOPSequence = Sequence([deepcopy(referenced_sop)])
+    if measurement.patient_points:
+        item.ReferencedFrameOfReferenceUID = measurement.frame_of_reference_uid
+    elif referenced_sop is not None:
+        image = Dataset()
+        image.RelationshipType = "SELECTED FROM"
+        image.ValueType = "IMAGE"
+        image.ReferencedSOPSequence = Sequence([deepcopy(referenced_sop)])
+        item.ContentSequence = Sequence([image])
     return item
 
 
@@ -175,6 +195,9 @@ def _build_sr_graphic_data(
     measurement: ViewExportMeasurementOverlayPayload,
     reference_size: tuple[int, int],
 ) -> tuple[str | None, list[float]]:
+    explicit = measurement.patient_points or measurement.graphic_points
+    if explicit:
+        return "POINT" if len(explicit) == 1 else "POLYLINE", [v for point in explicit for v in point]
     columns, rows = reference_size
     points = [
         _normalized_point_to_pixel(point, columns, rows)
@@ -274,6 +297,19 @@ def _private_code_sequence(code_meaning: str) -> Sequence:
 
 
 def _unit_code_sequence(unit_text: str | None) -> Sequence:
+    quantitative_units = {
+        "kBq/ml": ("kBq/ml", "kilobecquerel per milliliter"),
+        "Bq/ml": ("Bq/ml", "becquerel per milliliter"),
+        "g/ml (SUVbw)": ("g/ml", "gram per milliliter"),
+        "g/ml (SUL, Janmahasatian)": ("g/ml", "gram per milliliter"),
+        "cm²/ml (SUVbsa)": ("cm2/ml", "square centimeter per milliliter"),
+        "%ID/g": ("%{ID}/g", "percent injected dose per gram"),
+        "px2": ("{pixel}2", "square pixel"),
+        "1": ("1", "no units"),
+    }
+    if unit_text in quantitative_units:
+        code, meaning = quantitative_units[unit_text]
+        return _code_sequence(code, "UCUM", meaning)
     normalized = _normalize_unit_text(unit_text)
     units = {
         "": ("1", "UCUM", "no units"),
@@ -291,7 +327,7 @@ def _unit_code_sequence(unit_text: str | None) -> Sequence:
         "%": ("%", "UCUM", "percent"),
         "hu": ("[hnsf'U]", "UCUM", "Hounsfield unit"),
     }
-    code_value, coding_scheme, code_meaning = units.get(normalized, (normalized or "1", "UCUM", normalized or "no units"))
+    code_value, coding_scheme, code_meaning = units.get(normalized, (normalized or "1", DICOMVISION_CODE_SCHEME, unit_text or "no units"))
     return _code_sequence(code_value[:16], coding_scheme, code_meaning[:64])
 
 

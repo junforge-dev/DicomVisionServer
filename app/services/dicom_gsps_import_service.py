@@ -29,6 +29,11 @@ def parse_gsps_dataset(dataset: Any, path: Path) -> list[PresentationStateRecord
     records_by_sop_uid: dict[str, dict[str, object]] = {}
     default_referenced_sop_uids = _collect_default_referenced_sop_uids(dataset)
     gsps_sop_uid = _safe_text(getattr(dataset, "SOPInstanceUID", None))
+    # Pre-v2 DicomVision exports used a one-based center; external GSPS uses
+    # the standard 0.5 center. Preserve old local files without shifting them.
+    old_dicomvision = (getattr(dataset, "Manufacturer", "") == "DicomVision" and
+                      getattr(getattr(dataset, "file_meta", None), "ImplementationVersionName", "") != "DV_GSPS_2")
+    pixel_center = 1.0 if old_dicomvision else 0.5
 
     for annotation_index, annotation_item in enumerate(_sequence_items(getattr(dataset, "GraphicAnnotationSequence", None))):
         referenced_sop_uid = _resolve_annotation_referenced_sop_uid(annotation_item, default_referenced_sop_uids)
@@ -43,8 +48,8 @@ def parse_gsps_dataset(dataset: Any, path: Path) -> list[PresentationStateRecord
             },
         )
         layer_name = _safe_text(getattr(annotation_item, "GraphicLayer", None)).upper()
-        text_records = _collect_text_records(annotation_item)
-        graphic_records = _collect_graphic_records(annotation_item)
+        text_records = _collect_text_records(annotation_item, pixel_center)
+        graphic_records = _collect_graphic_records(annotation_item, pixel_center)
 
         for graphic_index, graphic in enumerate(graphic_records):
             text = text_records[graphic_index].text if graphic_index < len(text_records) else ""
@@ -191,7 +196,7 @@ def _points_close(first: MeasurementPoint, second: MeasurementPoint) -> bool:
     return abs(first.x - second.x) <= 1e-3 and abs(first.y - second.y) <= 1e-3
 
 
-def _collect_graphic_records(annotation_item: Any) -> list[_GraphicRecord]:
+def _collect_graphic_records(annotation_item: Any, pixel_center: float = .5) -> list[_GraphicRecord]:
     records: list[_GraphicRecord] = []
     for graphic_item in _sequence_items(getattr(annotation_item, "GraphicObjectSequence", None)):
         units = _safe_text(getattr(graphic_item, "GraphicAnnotationUnits", None)).upper()
@@ -204,7 +209,7 @@ def _collect_graphic_records(annotation_item: Any) -> list[_GraphicRecord]:
             continue
 
         points = tuple(
-            MeasurementPoint(x=max(float(graphic_data[index]) - 1.0, 0.0), y=max(float(graphic_data[index + 1]) - 1.0, 0.0))
+            MeasurementPoint(x=float(graphic_data[index]) - pixel_center, y=float(graphic_data[index + 1]) - pixel_center)
             for index in range(0, len(graphic_data) - 1, 2)
         )
         if points:
@@ -212,7 +217,7 @@ def _collect_graphic_records(annotation_item: Any) -> list[_GraphicRecord]:
     return records
 
 
-def _collect_text_records(annotation_item: Any) -> list[_TextRecord]:
+def _collect_text_records(annotation_item: Any, pixel_center: float = .5) -> list[_TextRecord]:
     records: list[_TextRecord] = []
     for text_item in _sequence_items(getattr(annotation_item, "TextObjectSequence", None)):
         text = _safe_text(getattr(text_item, "UnformattedTextValue", None))
@@ -223,7 +228,7 @@ def _collect_text_records(annotation_item: Any) -> list[_TextRecord]:
         units = _safe_text(getattr(text_item, "AnchorPointAnnotationUnits", None)).upper()
         anchor_data = _numeric_list(getattr(text_item, "AnchorPoint", None))
         if (not units or units == "PIXEL") and len(anchor_data) >= 2:
-            anchor = MeasurementPoint(x=max(float(anchor_data[0]) - 1.0, 0.0), y=max(float(anchor_data[1]) - 1.0, 0.0))
+            anchor = MeasurementPoint(x=float(anchor_data[0]) - pixel_center, y=float(anchor_data[1]) - pixel_center)
         records.append(_TextRecord(text=text, anchor=anchor))
     return records
 

@@ -9,9 +9,11 @@ import pydicom
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
-from pydicom.pixels import convert_color_space
+from pydicom.pixels import apply_modality_lut
+from app.services.pixel_codecs import decode_pixels
 
 from app.core.logging import get_logger
+from app.services.mr_display import automatic_mr_window, is_mr, mr_image_error, without_padding
 
 
 logger = get_logger(__name__)
@@ -52,11 +54,15 @@ class DicomCache:
         logger.info("dicom cache miss key=%s path=%s", cache_key, path)
         dataset = pydicom.dcmread(str(path), force=True)
         source_pixels = self._extract_source_pixels(dataset)
+        window_width = self._get_first_number(getattr(dataset, "WindowWidth", None))
+        window_center = self._get_first_number(getattr(dataset, "WindowCenter", None))
+        if is_mr(dataset) and (window_width is None or window_width <= 0 or window_center is None):
+            window_width, window_center = automatic_mr_window(without_padding(source_pixels, dataset))
         cached = CachedDicom(
             dataset=dataset,
             source_pixels=source_pixels,
-            window_width=self._get_first_number(getattr(dataset, "WindowWidth", None)),
-            window_center=self._get_first_number(getattr(dataset, "WindowCenter", None)),
+            window_width=window_width,
+            window_center=window_center,
             pixel_min=float(np.min(source_pixels)),
             pixel_max=float(np.max(source_pixels)),
             byte_size=int(source_pixels.nbytes),
@@ -95,11 +101,13 @@ class DicomCache:
         logger.info("dicom cache cleared")
 
     def _extract_source_pixels(self, dataset: Dataset) -> np.ndarray:
+        if error := mr_image_error(dataset):
+            raise HTTPException(status_code=422, detail=error)
         if "PixelData" not in dataset:
             raise HTTPException(status_code=400, detail="DICOM file does not contain pixel data")
 
         try:
-            pixels = dataset.pixel_array
+            pixels = decode_pixels(dataset)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to decode pixel data: {exc}") from exc
 
@@ -127,6 +135,9 @@ class DicomCache:
             )
             return pixels
 
+        if is_mr(dataset):
+            return np.asarray(apply_modality_lut(pixels, dataset), dtype=np.float32)
+
         pixels = pixels.astype(np.float32)
 
         slope = float(getattr(dataset, "RescaleSlope", 1.0))
@@ -148,13 +159,7 @@ class DicomCache:
 
     @staticmethod
     def _normalize_color_pixels(dataset: Dataset, pixels: np.ndarray) -> np.ndarray:
-        photometric = str(getattr(dataset, "PhotometricInterpretation", "") or "").upper()
         color_pixels = pixels
-        if photometric.startswith("YBR"):
-            try:
-                color_pixels = convert_color_space(color_pixels, photometric, "RGB")
-            except Exception as exc:
-                logger.debug("failed to convert color space %s to RGB: %s", photometric, exc)
 
         if color_pixels.shape[-1] == 4:
             color_pixels = color_pixels[..., :3]

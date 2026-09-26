@@ -366,6 +366,7 @@ class VtkVolumeRenderer:
             request.window_center,
             request.volume_preset,
             request.volume_config,
+            request.is_pet,
         )
         if session.transfer_function_token != transfer_function_token:
             self._update_transfer_functions(
@@ -374,6 +375,7 @@ class VtkVolumeRenderer:
                 request.window_center,
                 request.volume_preset,
                 request.volume_config,
+                request.is_pet,
             )
             session.transfer_function_token = transfer_function_token
 
@@ -436,12 +438,14 @@ class VtkVolumeRenderer:
         window_center: float,
         volume_preset: str,
         volume_config: dict[str, Any] | None,
+        is_pet: bool = False,
     ) -> tuple[object, ...]:
         return (
             cls._token_float(window_width),
             cls._token_float(window_center),
             str(volume_preset or "bone").strip().lower(),
             cls._freeze_token_value(volume_config or {}),
+            bool(is_pet),
         )
 
     @staticmethod
@@ -539,6 +543,7 @@ class VtkVolumeRenderer:
         window_center: float,
         volume_preset: str,
         volume_config: dict[str, Any] | None,
+        is_pet: bool = False,
     ) -> None:
         config = volume_config or {}
         preset = str(config.get("preset") or volume_preset or "bone").strip().lower()
@@ -578,12 +583,18 @@ class VtkVolumeRenderer:
         session.opacity_func.RemoveAllPoints()
         session.gradient_func.RemoveAllPoints()
 
-        combined_color_points, combined_opacity_points = self._build_foundation_transfer_points(
-            preset=preset,
-            window_width=window_width,
-            window_center=window_center,
-            overlay_active=bool(layers),
-        )
+        # PET's quantitative scale (often below one SUV) is not a HU scale.
+        # Use its explicit intensity layer without CT tissue or gradient gates.
+        session.volume_property.SetDisableGradientOpacity(int(is_pet))
+        if is_pet:
+            combined_color_points, combined_opacity_points = [], []
+        else:
+            combined_color_points, combined_opacity_points = self._build_foundation_transfer_points(
+                preset=preset,
+                window_width=window_width,
+                window_center=window_center,
+                overlay_active=bool(layers),
+            )
 
         for layer in sorted(layers, key=lambda item: float(item.get("wl", 0.0))):
             layer_color_points, layer_opacity_points = self._build_layer_transfer_points(layer)

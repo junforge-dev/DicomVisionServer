@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from app.main import fastapi_app
 from app.schemas import dicom as dicom_schemas
 from app.schemas import view as view_schemas
+from app.schemas import slice as slice_schemas
 
 
 HEADER = """// Generated from DicomVisionServer FastAPI OpenAPI schemas.
@@ -173,7 +174,7 @@ def render_types() -> str:
     openapi = fastapi_app.openapi()
     schemas = openapi.get("components", {}).get("schemas", {})
     schemas = dict(schemas)
-    for module in (dicom_schemas, view_schemas):
+    for module in (dicom_schemas, view_schemas, slice_schemas):
         for value in vars(module).values():
             if not isinstance(value, type) or not issubclass(value, BaseModel) or value is BaseModel:
                 continue

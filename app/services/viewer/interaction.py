@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from app.models.measurement import MeasurementMetrics
+from app.services.mr_display import scalar_unit
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -18,8 +19,10 @@ class ViewerInteractionMixin:
         self,
         payload: ViewOperationRequest,
         workspace_id: str | None = None,
+        *,
+        defer_render: bool = False,
     ) -> OperationRenderOutcome:
-        return handle_view_operation(self, payload, workspace_id=workspace_id)
+        return handle_view_operation(self, payload, workspace_id=workspace_id, defer_render=defer_render)
 
     def handle_view_hover(
         self,
@@ -402,7 +405,7 @@ class ViewerInteractionMixin:
 
         if modality == "CT":
             return np.asarray(source_pixels), dataset, modality, "CT", "HU"
-        unit = str(getattr(dataset, "Units", "") or getattr(dataset, "RescaleType", "") or "").strip() or None
+        unit = scalar_unit(dataset)
         return np.asarray(source_pixels), dataset, modality, modality or "Value", unit
 
     def _build_hover_mapping_context(
@@ -426,6 +429,12 @@ class ViewerInteractionMixin:
             pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
             pixel_aspect_x, pixel_aspect_y = self._get_mpr_display_aspect_xy_from_pose(
                 pose_context.poses[target_viewport]
+            )
+        elif view.view_type in {"Stack", "PET"}:
+            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+            _, cached = self._get_indexed_instance_and_cache(series, view.current_index)
+            pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(
+                self._get_stack_spacing_xy(cached.dataset if cached is not None else None)
             )
         render_plan = self._build_render_plan_for_shape(
             view,
@@ -556,6 +565,9 @@ class ViewerInteractionMixin:
                 requested_unit,
                 **({"source_kind": "native"} if is_native_stack else {}),
             ).unit_label
+        if str(getattr(series, "modality", None) or "").upper() == "MR":
+            _, cached = self._get_indexed_instance_and_cache(series, view.current_index if not self._is_mpr_view_type(view.view_type) else 0)
+            return scalar_unit(cached.dataset)
         return "HU" if str(getattr(series, "modality", "") or "").strip().upper() == "CT" else None
 
     def _resolve_mpr_measurement_plane_pose(self, view: ViewRecord) -> PlanePose:

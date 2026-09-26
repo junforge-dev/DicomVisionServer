@@ -105,6 +105,10 @@ def test_dicom_tags_api_returns_instance_tags(tmp_path: Path) -> None:
     assert "Pixel Data" in names
     assert "Concept Code Sequence" in names
 
+    values = {item["keyword"]: item["value"] for item in data["items"]}
+    assert values["PatientName"] == "Tag^Tester"
+    assert values["ReferringPhysicianName"] == "Doctor^Demo"
+
     pixel_data_row = next(item for item in data["items"] if item["name"] == "Pixel Data")
     assert pixel_data_row["value"] == "<Pixel Data omitted>"
 

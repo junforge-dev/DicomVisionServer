@@ -484,7 +484,8 @@ class PacsDicomwebService:
     def _render_dicom_thumbnail(content: bytes) -> bytes:
         try:
             dataset = pydicom.dcmread(io.BytesIO(content), force=True)
-            pixels = dataset.pixel_array
+            from app.services.pixel_codecs import decode_pixels
+            pixels = decode_pixels(dataset)
         except Exception as exc:
             raise PacsDicomwebError(f"Failed to decode DICOM pixels: {exc}") from exc
 

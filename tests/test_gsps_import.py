@@ -101,6 +101,21 @@ def test_load_folder_attaches_gsps_to_source_series_without_extra_series(tmp_pat
     assert states[0].measurements[0].label_lines == ("210.2 mm",)
 
 
+def test_old_dicomvision_one_based_centers_remain_compatible(tmp_path: Path) -> None:
+    source = _create_test_dicom(tmp_path / "source.dcm")
+    path = tmp_path / "old-gsps.dcm"
+    _create_gsps(path, source)
+    dataset = dcmread(path)
+    del dataset.file_meta.ImplementationVersionName
+    for annotation in dataset.GraphicAnnotationSequence:
+        for graphic in getattr(annotation, "GraphicObjectSequence", []):
+            graphic.GraphicData = [float(value) + .5 for value in graphic.GraphicData]
+        for text in getattr(annotation, "TextObjectSequence", []):
+            text.AnchorPoint = [float(value) + .5 for value in text.AnchorPoint]
+    points = parse_gsps_dataset(dataset, path)[0].measurements[0].points
+    assert [(point.x, point.y) for point in points] == [(0, 0), (255, 511)]
+
+
 def test_load_folder_registers_unattached_gsps_as_dicom_document_series(tmp_path: Path) -> None:
     series_registry.clear()
     dicom_cache.clear()

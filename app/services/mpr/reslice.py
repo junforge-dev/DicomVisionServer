@@ -72,6 +72,7 @@ def reslice_plane(
     *,
     boundary_mode: str = "nearest",
     boundary_cval: float = 0.0,
+    ignore_invalid: bool = False,
 ) -> np.ndarray:
     height, width = plane.output_shape
     col_grid_mm, row_grid_mm = _plane_offset_grids(
@@ -114,15 +115,22 @@ def reslice_plane(
 
     algorithm = str(mip.algorithm or DEFAULT_MIP_ALGORITHM)
     accumulator = sample_at_offset(float(slab_offsets_mm[0])).astype(np.float32, copy=True)
+    valid_count = np.isfinite(accumulator).astype(np.int32) if ignore_invalid else None
+    if ignore_invalid and algorithm in {"average", "sum"}:
+        accumulator = np.where(np.isfinite(accumulator), accumulator, 0)
     for slab_offset_mm in slab_offsets_mm[1:]:
         sample = sample_at_offset(float(slab_offset_mm))
+        if ignore_invalid:
+            valid_count += np.isfinite(sample)
         if algorithm == "minimum":
-            np.minimum(accumulator, sample, out=accumulator)
+            (np.fmin if ignore_invalid else np.minimum)(accumulator, sample, out=accumulator)
         elif algorithm == "average" or algorithm == "sum":
-            accumulator += sample
+            accumulator += np.where(np.isfinite(sample), sample, 0) if ignore_invalid else sample
         else:
-            np.maximum(accumulator, sample, out=accumulator)
+            (np.fmax if ignore_invalid else np.maximum)(accumulator, sample, out=accumulator)
 
     if algorithm == "average":
-        accumulator /= float(slab_offsets_mm.size)
+        accumulator /= np.maximum(valid_count, 1) if ignore_invalid else float(slab_offsets_mm.size)
+    if ignore_invalid:
+        accumulator[valid_count == 0] = np.nan
     return accumulator.astype(np.float32, copy=False)
