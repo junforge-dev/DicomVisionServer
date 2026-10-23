@@ -1,7 +1,7 @@
 from functools import lru_cache
 import sys
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +12,13 @@ class Settings(BaseSettings):
     app_port: int = Field(default=8000, alias="APP_PORT")
     cors_origins: list[str] = Field(default=["*"], alias="CORS_ORIGINS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    local_ai_python_path: str | None = Field(default=None, alias="LOCAL_AI_PYTHON_PATH")
+    local_ai_weights_path: str | None = Field(default=None, alias="LOCAL_AI_WEIGHTS_PATH")
+    local_ai_timeout_seconds: float = Field(default=3600, gt=0, allow_inf_nan=False, alias="LOCAL_AI_TIMEOUT_SECONDS")
+    local_ai_probe_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False, alias="LOCAL_AI_PROBE_TIMEOUT_SECONDS")
+    local_ai_capability: SecretStr | None = Field(default=None, alias="LOCAL_AI_CAPABILITY", repr=False)
+    local_ai_allowed_origins: list[str] = Field(default=[], alias="LOCAL_AI_ALLOWED_ORIGINS")
+    local_ai_allow_null_origin: bool = Field(default=False, alias="LOCAL_AI_ALLOW_NULL_ORIGIN")
     vtk_render_process_enabled: bool = Field(
         default_factory=lambda: sys.platform == "darwin",
         alias="VTK_RENDER_PROCESS_ENABLED",

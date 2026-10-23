@@ -606,7 +606,7 @@ class ViewerExportMixin:
         ]
         dataset.ImageOrientationPatient = [
             self._format_dicom_ds(float(value))
-            for value in (*np.asarray(plane.row_world, dtype=np.float64), *np.asarray(plane.col_world, dtype=np.float64))
+            for value in (*np.asarray(plane.col_world, dtype=np.float64), *np.asarray(plane.row_world, dtype=np.float64))
         ]
         dataset.ImagePositionPatient = [self._format_dicom_ds(float(value)) for value in top_left_world]
         dataset.SliceLocation = self._format_dicom_ds(float(np.dot(plane.normal_world, plane.center_world)))

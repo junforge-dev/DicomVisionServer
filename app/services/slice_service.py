@@ -349,6 +349,7 @@ def _sample_fusion(service, view):
 
 
 def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest | None = None) -> NumericSlice:
+    from app.services.segmentation.sampling import mask_sampling
     if service._is_3d_view_type(view.view_type):
         raise HTTPException(422, "3D views use the existing image/video transport")
     if request and request.expected_mpr_revision is not None:
@@ -360,6 +361,7 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
         view.current_index = request.slice_index
         if service._is_fusion_view_type(view.view_type):
             view.view_group.fusion_axial_index = request.slice_index
+    mask_start, mask_reason = mask_sampling.begin_frame(view)
     series = series_registry.get(view.series_id)
     version = service._build_series_volume_cache_key(series)
     if service._is_mpr_view_type(view.view_type):
@@ -398,6 +400,13 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
     # Include numeric content for registration changes where the output CT
     # plane stays fixed but the sampled PET layer changes.
     frame_id = hashlib.sha256(identity + binary).hexdigest()
+    if mask_start is not None and geometry.pixel_to_patient is not None:
+        mask_ref, mask_reason = mask_sampling.finish_frame(mask_start, geometry.pixel_to_patient,
+            geometry.width, geometry.height, frame_id=frame_id)
+        metadata['maskPlane'] = mask_ref.model_dump(by_alias=True) if mask_ref else None
+    else:
+        metadata['maskPlane'] = None
+    metadata['maskPlaneUnavailable'] = mask_reason or ('patient-geometry-unavailable' if metadata['maskPlane'] is None else None)
     header = SliceFrameHeader(viewId=view.view_id, requestId=request.request_id if request else "",
         generation=request.generation if request else 0, frameId=frame_id, dataVersion=version,
         geometry=geometry, layers=descriptors, metadata=metadata)

@@ -3,6 +3,10 @@ from contextlib import asynccontextmanager
 import socketio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
+from app.api.local_ai_access import start_local_ai, revoke_local_ai
+from app.api.routes.local_ai import router as local_ai_router
+from app.api.routes.segmentation import router as segmentation_router
 
 from app.api.routes.dicom import router as dicom_router
 from app.api.routes.health import router as health_router
@@ -20,6 +24,9 @@ settings = get_settings()
 
 @asynccontextmanager
 async def application_lifespan(_app: FastAPI):
+    start_local_ai(_app, settings)
+    from app.services.local_ai.jobs import LocalAiJobService
+    _app.state.local_ai_jobs = LocalAiJobService(_app)
     from app.services.volume_rendering.diagnostics import collect_vtk_render_diagnostics
     from app.services.volume_rendering.gpu_render_process import (
         shutdown_gpu_render_process,
@@ -64,12 +71,18 @@ async def application_lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        revoke_local_ai(_app)
+        await run_in_threadpool(_app.state.local_ai_jobs.shutdown)
+        from app.services.segmentation.sampling import mask_sampling
+        from app.services.segmentation.statistics import mask_statistics
+        await run_in_threadpool(mask_statistics.close)
+        mask_sampling.clear()
         shutdown_gpu_render_process()
 
 
 fastapi_app = FastAPI(
     title=settings.app_name,
-    version="3.3.0",
+    version="3.4.0",
     docs_url="/docs" if settings.api_docs_enabled else None,
     redoc_url="/redoc" if settings.api_docs_enabled else None,
     openapi_url="/openapi.json" if settings.api_docs_enabled else None,
@@ -99,6 +112,8 @@ fastapi_app.include_router(dicom_router, prefix="/api/v1")
 fastapi_app.include_router(pacs_router, prefix="/api/v1")
 fastapi_app.include_router(view_router, prefix="/api/v1")
 fastapi_app.include_router(workspace_router, prefix="/api/v1")
+fastapi_app.include_router(local_ai_router, prefix="/api/v1")
+fastapi_app.include_router(segmentation_router, prefix="/api/v1")
 
 sio = socketio.AsyncServer(
     async_mode="asgi",

@@ -885,7 +885,8 @@ class ViewSocketHub:
         webrtc_publish_ms = 0.0
         raw_image = getattr(result, "raw_image", None)
         if raw_image is not None:
-            webrtc_payload = {**payload, "imageTransport": "webrtc"}
+            webrtc_payload = {**payload, "imageTransport": "webrtc",
+                              "maskPlane": None, "maskPlaneUnavailable": "webrtc-unconfirmed"}
             for sid in webrtc_preview_sids:
                 # Announce the frame before handing it to WebRTC. The client
                 # keeps its settled WebP visible until the corresponding video

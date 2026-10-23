@@ -122,8 +122,14 @@ def test_sr_keeps_full_precision_and_pet_unit_semantics(volume_series):
 
 
 def test_mpr_without_frame_of_reference_is_rejected_instead_of_inventing_one(volume_series):
+    # Remove the positive phantom's reference before any view or cache reads.
+    for instance in series_registry.get(volume_series[0]).instances:
+        dataset = dcmread(instance.path)
+        del dataset.FrameOfReferenceUID
+        dataset.save_as(instance.path, enforce_file_format=True)
     view = create_view(volume_series[0], "AX")
-    _, snapshot = snapshot_for(view)
+    frame, snapshot = snapshot_for(view)
+    assert frame.header.geometry.frame_of_reference_uid is None
     with pytest.raises(HTTPException, match="FrameOfReferenceUID"):
         export(view, snapshot, "dicom-sr")
 

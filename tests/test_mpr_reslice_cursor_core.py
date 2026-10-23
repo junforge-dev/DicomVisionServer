@@ -275,7 +275,7 @@ def test_mpr_fast_preview_extracts_lower_resolution_plane(monkeypatch) -> None:
         plane_shape = output_shape or service._get_mpr_plane_shape(volume_arg.shape, target_viewport)
         return np.zeros(plane_shape, dtype=np.float32), 1, 10
 
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series, progress_callback=None: volume)
     monkeypatch.setattr(service, "_extract_mpr_plane", fake_extract_mpr_plane)
     corner_info_calls = 0
@@ -351,7 +351,7 @@ def test_mpr_full_resolution_preview_reuses_settled_plane_cache(monkeypatch) -> 
         plane_pose = args[2]
         return np.ones(plane_pose.output_shape, dtype=np.float32) * reslice_calls
 
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series, progress_callback=None: volume)
     monkeypatch.setattr(viewer_service_module, "reslice_plane", fake_reslice_plane)
     monkeypatch.setattr(service, "_get_reference_instance_and_cache", lambda resolved_series: (None, None))
@@ -682,7 +682,7 @@ def test_mpr_measurement_world_points_reproject_with_rotated_model(
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[], modality=modality)
     volume = np.zeros((5, 6, 7), dtype=np.float32)
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -724,7 +724,7 @@ def test_mpr_measurement_world_points_reproject_onto_new_oblique_plane(monkeypat
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.zeros((5, 6, 7), dtype=np.float32)
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -760,7 +760,7 @@ def test_mpr_measurement_returns_to_original_position_after_360_incremental_rota
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.zeros((7, 9, 11), dtype=np.float32)
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -856,7 +856,7 @@ def test_mpr_scroll_moves_crosshair_center_slice(
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(5 * 6 * 7, dtype=np.float32).reshape((5, 6, 7))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -880,7 +880,7 @@ def test_mpr_rotate3d_drag_updates_model_rotation_without_rotating_cursor(monkey
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(5 * 6 * 7, dtype=np.float32).reshape((5, 6, 7))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
     view = ViewRecord(view_id="v", series_id="s", view_type="MPR", view_group=group, width=240, height=240)
@@ -974,7 +974,7 @@ def test_mpr_crosshair_move_uses_canvas_normalized_coordinates(monkeypatch) -> N
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(5 * 6 * 7, dtype=np.float32).reshape((5, 6, 7))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -1030,7 +1030,7 @@ def test_mpr_crosshair_move_projects_backend_cursor_for_each_active_viewport(
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(9 * 10 * 11, dtype=np.float32).reshape((9, 10, 11))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -1074,7 +1074,7 @@ def test_mpr_crosshair_end_applies_final_pointer_position(monkeypatch) -> None:
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(5 * 6 * 7, dtype=np.float32).reshape((5, 6, 7))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")
@@ -1120,7 +1120,7 @@ def test_mpr_crosshair_end_keeps_reference_view_centers_after_oblique_move(monke
     service = ViewerService()
     series = SimpleNamespace(series_id="s", instances=[])
     volume = np.arange(9 * 10 * 11, dtype=np.float32).reshape((9, 10, 11))
-    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)
+    monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id, workspace_id=None: series)
     monkeypatch.setattr(service, "_get_series_volume", lambda resolved_series, **kwargs: volume)
 
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id="s")

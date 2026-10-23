@@ -10,6 +10,7 @@ class WorkspaceActivityService:
     def __init__(self) -> None:
         self._last_seen_by_workspace: dict[str, datetime] = {}
         self._lock = RLock()
+        self._release_locks: dict[str, RLock] = {}
 
     def touch(self, workspace_id: str) -> str:
         normalized_workspace_id = normalize_workspace_id(workspace_id)
@@ -19,25 +20,39 @@ class WorkspaceActivityService:
 
     def release(self, workspace_id: str) -> dict[str, object]:
         normalized_workspace_id = normalize_workspace_id(workspace_id)
+        with self._lock:
+            release_lock = self._release_locks.setdefault(normalized_workspace_id, RLock())
+        # Serialize releases of this workspace, never unrelated workspace work.
+        with release_lock:
+            return self._release(normalized_workspace_id)
+
+    def _release(self, normalized_workspace_id: str) -> dict[str, object]:
+        from app.services.segmentation.store import segmentation_store
         from app.services.series_registry import series_registry
         from app.services.view_group_registry import view_group_registry
         from app.services.view_registry import view_registry
         from app.services.viewer_service import viewer_service
         from app.sockets.runtime import view_socket_hub
+        from app.services.local_ai.jobs import release_local_ai_workspace
+        from app.services.segmentation.sampling import mask_sampling
 
-        workspace_views = view_registry.list_all(workspace_id=normalized_workspace_id)
-        released_view_count = 0
-        for view in workspace_views:
-            try:
-                view_socket_hub.close_view(view.view_id)
-                viewer_service.close_view_by_id(view.view_id, workspace_id=normalized_workspace_id)
-                released_view_count += 1
-            except Exception:
-                continue
-        view_group_registry.delete_workspace(normalized_workspace_id)
-        series_registry.clear(workspace_id=normalized_workspace_id)
-        with self._lock:
-            self._last_seen_by_workspace.pop(normalized_workspace_id, None)
+        # Invalidate the old epoch before joins; reopen only after all teardown
+        # succeeds. No authorization/registry locks span waits or joins.
+        with mask_sampling.release(normalized_workspace_id), release_local_ai_workspace(normalized_workspace_id):
+            workspace_views = view_registry.list_all(workspace_id=normalized_workspace_id)
+            released_view_count = 0
+            for view in workspace_views:
+                try:
+                    view_socket_hub.close_view(view.view_id)
+                    viewer_service.close_view_by_id(view.view_id, workspace_id=normalized_workspace_id)
+                    released_view_count += 1
+                except Exception:
+                    continue
+            view_group_registry.delete_workspace(normalized_workspace_id)
+            series_registry.clear(workspace_id=normalized_workspace_id)
+            segmentation_store.release(normalized_workspace_id)
+            with self._lock:
+                self._last_seen_by_workspace.pop(normalized_workspace_id, None)
         return {
             "workspaceId": normalized_workspace_id,
             "releasedViewCount": released_view_count,

@@ -19,6 +19,10 @@ class ViewerMprMixin:
         render_started_at = perf_counter()
         ensure_view_size(view)
 
+        from app.services.segmentation.sampling import mask_sampling
+        from app.services.slice_service import plane_matrix, source_patient_transform
+        # Bind authority before any base-source lookup/load, as in numeric rendering.
+        mask_start, mask_reason = mask_sampling.begin_frame(view)
         series = compat.series_registry.get(view.series_id)
         self._emit_render_progress(progress_callback, "volume", progress_percent=6)
         volume_started_at = perf_counter()
@@ -283,12 +287,24 @@ class ViewerMprMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
+        mask_ref = None
+        if fast_preview:
+            mask_reason = 'preview-unconfirmed'
+        elif mask_start is not None and self._get_series_patient_transform(series) is not None:
+            mask_matrix = source_patient_transform(self, view, target_plane_pose) @ plane_matrix(target_plane_pose)
+            mask_ref, mask_reason = mask_sampling.finish_frame(mask_start, mask_matrix,
+                full_plane_width, full_plane_height, image_bytes=image_bytes)
+        else:
+            mask_reason = mask_reason or 'patient-geometry-unavailable'
+
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=current, total=total),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                maskPlane=mask_ref,
+                maskPlaneUnavailable=mask_reason,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 petInfo=(
                     None

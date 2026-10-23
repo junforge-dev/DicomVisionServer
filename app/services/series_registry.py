@@ -23,6 +23,7 @@ from pydicom.uid import (
 )
 
 from app.core.logging import get_logger
+from app.core.upload_lease import UploadLease
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import DicomCompatibilityIssue, LoadFolderRequest, LoadFolderResponse, SeriesSummary
@@ -132,7 +133,16 @@ SCAN_HEADER_TAGS = (
 
 
 class SeriesRegistry:
+    def publication_guard(self):
+        """Pin registrations during publication; order: mask store, series, view.
+
+        Source capture/hashing and worker waits must happen before this guard.
+        Ordinary lookup/rendering never takes this mutation-only guard.
+        """
+        return self._publication_lock
+
     def __init__(self) -> None:
+        self._publication_lock = RLock()
         self._series_by_id: dict[str, SeriesRecord] = {}
         self._series_id_by_key: dict[str, str] = {}
         self._series_id_by_instance_path: dict[str, str] = {}
@@ -679,6 +689,8 @@ class SeriesRegistry:
 
     def _build_series_summary(self, series_key: str, series: SeriesRecord) -> SeriesSummary:
         series.instances[:] = self._sort_instances(series.instances)
+        if series.source_lease is not None:
+            series.source_lease.mark_published()
         self._series_by_id[series.series_id] = series
         self._series_id_by_key[self._build_workspace_scoped_key(series.workspace_id, series_key)] = series.series_id
         self._index_series_instances(series)
@@ -1135,6 +1147,7 @@ class SeriesRegistry:
                     four_d_phase_label_value=phase.label_value,
                     four_d_phase_source=phase.source,
                     instances=self._sort_instances(instances),
+                    source_lease=series.source_lease,
                 )
                 self._series_by_id[virtual_series.series_id] = virtual_series
                 virtual_series_records.append(virtual_series)
@@ -1156,7 +1169,7 @@ class SeriesRegistry:
         four_d_service.apply_four_d_metadata(series_list, [*real_series_records, *virtual_series_records])
 
     def ensure_four_d_phase_series(self, series_id: str, workspace_id: str | None = None) -> SeriesRecord:
-        with self._lock:
+        with self._publication_lock, self._lock:
             series = self.get(series_id, workspace_id=workspace_id)
             source_series = (
                 self.get(series.source_series_id, workspace_id=workspace_id)
@@ -1166,14 +1179,43 @@ class SeriesRegistry:
             self._register_virtual_four_d_phase_series([source_series])
             return series
 
-    def load_folder(self, payload: LoadFolderRequest, workspace_id: str | None = None) -> LoadFolderResponse:
-        with self._lock:
-            normalized_workspace_id = normalize_workspace_id(workspace_id)
+    def load_folder(
+        self,
+        payload: LoadFolderRequest,
+        workspace_id: str | None = None,
+        *,
+        source_lease: UploadLease | None = None,
+    ) -> LoadFolderResponse:
+        from app.services.segmentation.store import segmentation_store
+
+        normalized_workspace_id = normalize_workspace_id(workspace_id)
+        with segmentation_store.publication_guard(normalized_workspace_id), self._publication_lock, self._lock:
             folder, scan_paths = self._resolve_scan_target(payload.folder_path)
             grouped = self._collect_grouped_series(folder, scan_paths, normalized_workspace_id)
             if not grouped:
                 raise HTTPException(status_code=404, detail="No readable DICOM series found in path")
 
+            # Folder reloads replace records and can span workspaces. Preserve
+            # existing ownership before replacing the registry's references.
+            existing_leases = {
+                instance.path: instance.source_lease
+                for registered in self._series_by_id.values()
+                for instance in registered.instances
+                if instance.source_lease is not None
+            } if source_lease is None else {}
+            for series in grouped.values():
+                series.source_lease = source_lease
+                for instance in series.instances:
+                    instance.source_lease = source_lease or existing_leases.get(instance.path)
+
+            replaced_ids = {s.series_id for s in grouped.values() if s.series_id in self._series_by_id}
+            phase_ids = {s.series_id for s in self._series_by_id.values()
+                         if s.is_virtual and s.source_series_id in replaced_ids}
+            # A removed phase must not survive with the replacement parent's generation.
+            for series_id in phase_ids:
+                self._series_by_id.pop(series_id)
+            if replaced_ids:
+                segmentation_store.retire_series(normalized_workspace_id, replaced_ids | phase_ids)
             series_list = [self._build_series_summary(series_key, series) for series_key, series in grouped.items()]
             self._apply_loaded_four_d_metadata(series_list, normalized_workspace_id)
             series_list.sort(key=lambda item: (not item.is_image_series, item.series_id))
@@ -1205,7 +1247,13 @@ class SeriesRegistry:
         return build_dicom_compatibility_issues(series)
 
     def clear(self, workspace_id: str | None = None) -> None:
-        with self._lock:
+        self._clear_registered_series(workspace_id)
+        # Drop retained HU/lease references only after releasing registry locks.
+        from app.services.segmentation.sampling import mask_sampling
+        mask_sampling.prune_sources()
+
+    def _clear_registered_series(self, workspace_id: str | None = None) -> None:
+        with self._publication_lock, self._lock:
             if workspace_id is not None:
                 normalized_workspace_id = normalize_workspace_id(workspace_id)
                 series_ids = {

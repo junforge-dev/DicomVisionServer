@@ -3,9 +3,30 @@ from __future__ import annotations
 """Volume caching and interactive operation handlers."""
 
 from threading import RLock
+from dataclasses import dataclass
+from weakref import ref
 
+from app.models.viewer import NumericMprCrosshairDragRecord
 from app.services.viewer.shared import *  # noqa: F403
 from app.services.dicom_compatibility import get_series_volume_block_reason
+from app.services.mpr.planes import plane_image_point_to_world
+
+
+@dataclass
+class _NumericMprModelRotationDrag:
+    view_ref: ref
+    series_ref: ref
+    owner_ref: ref
+    source_identity: tuple
+    interaction_id: str
+    start_sampling_revision: int
+    sampling_revision: int
+    anchor: np.ndarray
+    center: np.ndarray
+    col: np.ndarray
+    row: np.ndarray
+    plane: PlanePose
+    angle: float | None = None
 
 
 class ViewerOperationsMixin:
@@ -384,6 +405,15 @@ class ViewerOperationsMixin:
             return False
         if payload.action_type not in {DRAG_ACTION_START, DRAG_ACTION_MOVE, DRAG_ACTION_END}:
             return False
+        if payload.coordinate_space == "patient-lps" or (
+            getattr(view.view_group, "_numeric_model_rotation_drag", None) is not None
+            and payload.action_type != DRAG_ACTION_START
+        ):
+            return self._handle_numeric_mpr_model_rotation(view, payload)
+        # A new legacy gesture replaces any numeric gesture, but its coordinate
+        # interpretation (also used by volume rotation) remains unchanged.
+        if payload.action_type == DRAG_ACTION_START:
+            view.view_group._numeric_model_rotation_drag = None
         if payload.x is None or payload.y is None or not view.width or not view.height:
             if payload.action_type == DRAG_ACTION_END:
                 was_dragging = view.drag_origin_arcball_x is not None
@@ -452,6 +482,88 @@ class ViewerOperationsMixin:
         )
         view.is_initialized = True
         return True
+
+    def _handle_numeric_mpr_model_rotation(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
+        group = view.view_group
+        drag = getattr(group, "_numeric_model_rotation_drag", None)
+        owns_drag = (drag is not None and drag.view_ref() is view
+                     and drag.interaction_id == payload.interaction_id)
+        try:
+            if payload.action_type != DRAG_ACTION_START and not owns_drag:
+                raise HTTPException(409, "Rotation belongs to another interaction")
+            series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+            owner = compat.series_registry.get(series.source_series_id, workspace_id=view.workspace_id) if series.is_virtual else series
+            identity = (view.workspace_id, series.series_id, series.source_series_id,
+                        series.four_d_phase_sort_value, self._build_series_volume_cache_key(series))
+            sampling_revision = group.mpr_sampling_revision
+            if payload.action_type == DRAG_ACTION_START:
+                valid = payload.expected_mpr_sampling_revision == sampling_revision
+            else:
+                valid = (payload.expected_mpr_sampling_revision == drag.start_sampling_revision
+                         and sampling_revision == drag.sampling_revision
+                         and view.drag_origin_arcball_y is not None
+                         and drag.series_ref() is series and drag.owner_ref() is owner
+                         and drag.source_identity == identity)
+            if not valid:
+                raise HTTPException(409, "Rotation uses stale sampling geometry")
+            if (payload.coordinate_space != "patient-lps" or not payload.interaction_id
+                    or payload.patient_anchor is None or payload.patient_point is None
+                    or not np.all(np.isfinite([payload.patient_anchor, payload.patient_point]))):
+                raise HTTPException(422, "Finite patient rotation points and an interaction id are required")
+            anchor = np.asarray(payload.patient_anchor, dtype=np.float64)
+            if payload.action_type == DRAG_ACTION_START:
+                shape = self._get_series_volume(series).shape
+                context = self._build_mpr_pose_context(view, shape, series=series)
+                plane = context.poses[self._resolve_mpr_viewport(view)]
+                rotation, pivot = self._resolve_mpr_measurement_model_transform(view, fallback_pivot_world=plane.cursor_center_world)
+                # Match slice_service's published crosshairPatient center: its
+                # overlay projection is edge-based, the slice affine is not.
+                center_world = plane_image_point_to_world(
+                    plane, self._project_world_point_to_plane_image(plane, context.cursor.center_world))
+                # Numeric frames undo model rotation. Freeze that same inverse
+                # for the physical center and basis, not the backend canvas.
+                drag = _NumericMprModelRotationDrag(
+                    ref(view), ref(series), ref(owner), identity, payload.interaction_id,
+                    sampling_revision, sampling_revision, anchor,
+                    pivot + rotation.T @ (center_world - pivot),
+                    rotation.T @ plane.col_world, rotation.T @ plane.row_world, plane,
+                )
+                group._numeric_model_rotation_drag = drag
+                view.drag_origin_arcball_y = 0.0  # Cleared by existing reset paths.
+            elif not np.array_equal(anchor, drag.anchor):
+                raise HTTPException(409, "Rotation anchor changed during the interaction")
+
+            def pointer_angle(point):
+                delta = np.asarray(point, dtype=np.float64) - drag.center
+                x, y = float(np.dot(delta, drag.col)), float(np.dot(delta, drag.row))
+                return None if np.hypot(x, y) <= 1e-6 else float(np.arctan2(y, x))
+
+            angle = pointer_angle(payload.patient_point)
+            if payload.action_type == DRAG_ACTION_START:
+                drag.angle = pointer_angle(anchor)
+                view.drag_origin_arcball_x = drag.angle
+                return False
+            previous = drag.angle
+            if angle is not None:
+                drag.angle = angle
+                view.drag_origin_arcball_x = angle
+            delta = self._normalize_screen_full_turn_delta(angle - previous) if angle is not None and previous is not None else 0.0
+            changed = abs(delta) >= 1e-6
+            if changed:
+                self._apply_mpr_model_rotation_delta(group, drag.plane, screen_angle_delta_rad=delta)
+                view.is_initialized = True
+            renders = changed or payload.action_type == DRAG_ACTION_END
+            if renders:
+                # Dispatch advances sampling once for each rendered rotation.
+                # No-op moves do not advance it; unrelated sampling edits cannot
+                # borrow this gesture's allowance.
+                drag.sampling_revision = sampling_revision + 1
+            return renders
+        finally:
+            if owns_drag and payload.action_type == DRAG_ACTION_END:
+                group._numeric_model_rotation_drag = None
+                view.drag_origin_arcball_x = None
+                view.drag_origin_arcball_y = None
 
     def _apply_mpr_model_rotation_delta(
         self,
@@ -2061,22 +2173,60 @@ class ViewerOperationsMixin:
         return build_ct_axial_plane(ct_geometry, ct_volume.shape, group.fusion_axial_index)
 
     def _handle_mpr_crosshair(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
+        group = view.view_group
+        drag = group.numeric_crosshair_drag if group else None
+        owns_drag = drag is not None and drag.view_id == view.view_id and drag.interaction_id == payload.interaction_id
+        try:
+            if drag is not None and payload.action_type in {DRAG_ACTION_MOVE, DRAG_ACTION_END}:
+                if not owns_drag or payload.coordinate_space != "patient-lps":
+                    raise HTTPException(409, "Crosshair edit belongs to another interaction")
+            return self._apply_mpr_crosshair(view, payload)
+        finally:
+            # Pointer cancellation uses end too. Even a rejected owning end must
+            # release its anchor, without cancelling a newer/foreign interaction.
+            if owns_drag and payload.action_type == DRAG_ACTION_END and group.numeric_crosshair_drag is drag:
+                group.numeric_crosshair_drag = None
+                group.crosshair_drag_active = False
+                group.crosshair_drag_origin_center = None
+                group.crosshair_drag_origin_image = None
+
+    def _apply_mpr_crosshair(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
         if payload.patient_point is None and (payload.x is None or payload.y is None):
             return False
         if not self._is_mpr_view_type(view.view_type):
             return False
         ensure_view_size(view)
 
-        series = compat.series_registry.get(view.series_id)
+        series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
         volume = self._get_series_volume(series)
         target_viewport = self._resolve_mpr_viewport(view)
         pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
         active_plane = pose_context.poses[target_viewport]
+        numeric_drag = None
         if payload.coordinate_space == "patient-lps":
-            if payload.expected_mpr_revision != self._get_mpr_revision(view.view_group):
+            group = view.view_group
+            revision = self._get_mpr_revision(group)
+            expected = payload.expected_mpr_revision
+            drag = group.numeric_crosshair_drag if group else None
+            owner = compat.series_registry.get(series.source_series_id, workspace_id=view.workspace_id) if series.is_virtual else series
+            identity = (view.workspace_id, series.series_id, series.source_series_id,
+                        series.four_d_phase_sort_value, self._build_series_volume_cache_key(series))
+            continuation = payload.action_type in {DRAG_ACTION_MOVE, DRAG_ACTION_END} and payload.interaction_id is not None
+            if continuation:
+                valid = (drag is not None and view.mpr_crosshair_drag_active
+                         and drag.view_id == view.view_id and drag.interaction_id == payload.interaction_id
+                         and drag.series_ref() is series and drag.owner_ref() is owner
+                         and drag.source_identity == identity and drag.revision == revision
+                         and expected is not None and drag.start_revision <= expected <= drag.revision)
+            else:
+                valid = expected == revision
+            if not valid:
                 raise HTTPException(409, "Crosshair edit uses stale sampling geometry")
             if payload.patient_point is None or not np.all(np.isfinite(payload.patient_point)):
                 raise HTTPException(422, "A finite patient point is required")
+            if payload.action_type == DRAG_ACTION_START and payload.interaction_id is not None:
+                numeric_drag = NumericMprCrosshairDragRecord(view.view_id, payload.interaction_id,
+                    revision, revision, identity, ref(series), ref(owner))
         plane_shape = active_plane.output_shape
         canvas_width = max(float(view.width or 0), 1.0)
         canvas_height = max(float(view.height or 0), 1.0)
@@ -2122,6 +2272,7 @@ class ViewerOperationsMixin:
         if payload.action_type == DRAG_ACTION_START:
             view.mpr_crosshair_drag_active = True
             if view.view_group is not None:
+                view.view_group.numeric_crosshair_drag = numeric_drag
                 origin_center_ijk = world_to_ijk_point(pose_context.geometry, pose_context.cursor.center_world)
                 view.view_group.crosshair_drag_origin_center = tuple(float(value) for value in origin_center_ijk)
                 if payload.patient_point is not None or (payload.x is not None and payload.y is not None):

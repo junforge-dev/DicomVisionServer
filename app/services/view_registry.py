@@ -59,7 +59,12 @@ def _resolve_fusion_pair(primary_series_id: str, secondary_series_id: str, works
 
 
 class ViewRegistry:
+    def publication_guard(self):
+        """Pin target ownership after the series guard, never during rendering."""
+        return self._publication_lock
+
     def __init__(self) -> None:
+        self._publication_lock = RLock()
         self._view_by_id: dict[str, ViewRecord] = {}
         self._lock = RLock()
 
@@ -90,7 +95,7 @@ class ViewRegistry:
             create_series_id = payload.series_id
             create_secondary_series_id = payload.secondary_series_id
 
-        with self._lock:
+        with self._publication_lock, self._lock:
             view = ViewRecord(
                 view_id=str(uuid4()),
                 series_id=create_series_id,
@@ -137,7 +142,7 @@ class ViewRegistry:
             return view
 
     def delete(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
-        with self._lock:
+        with self._publication_lock, self._lock:
             view = self.get(view_id, workspace_id=workspace_id)
             self._view_by_id.pop(view_id, None)
             return view
@@ -164,7 +169,7 @@ class ViewRegistry:
 
     def delete_workspace(self, workspace_id: str) -> list[ViewRecord]:
         normalized_workspace_id = normalize_workspace_id(workspace_id)
-        with self._lock:
+        with self._publication_lock, self._lock:
             views = [view for view in self._view_by_id.values() if view.workspace_id == normalized_workspace_id]
             for view in views:
                 self._view_by_id.pop(view.view_id, None)

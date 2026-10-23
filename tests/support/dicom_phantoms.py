@@ -48,6 +48,10 @@ def write_ct_series(
     rescale_intercept: float = 0.0,
     series_description: str = "DicomVision synthetic physical truth",
     file_order: tuple[int, ...] | None = None,
+    study_uid: str | None = None,
+    series_uid: str | None = None,
+    frame_of_reference_uid: str | None = None,
+    temporal_position_identifier: int | None = None,
 ) -> SyntheticDicomSeries:
     """Write a deterministic, privacy-free CT series with analytically known HU."""
 
@@ -78,8 +82,9 @@ def write_ct_series(
     normal_direction = np.cross(row_direction, column_direction)
     normal_direction /= max(float(np.linalg.norm(normal_direction)), 1e-12)
     origin = np.asarray(origin_patient_mm, dtype=np.float64)
-    study_uid = generate_uid()
-    series_uid = generate_uid()
+    study_uid = study_uid or generate_uid()
+    series_uid = series_uid or generate_uid()
+    frame_of_reference_uid = frame_of_reference_uid or generate_uid()
     order = file_order or tuple(range(stored_volume.shape[0]))
     if sorted(order) != list(range(stored_volume.shape[0])):
         raise ValueError("file_order must contain every slice index exactly once")
@@ -98,6 +103,10 @@ def write_ct_series(
         dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
         dataset.StudyInstanceUID = study_uid
         dataset.SeriesInstanceUID = series_uid
+        dataset.FrameOfReferenceUID = frame_of_reference_uid
+        dataset.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+        if temporal_position_identifier is not None:
+            dataset.TemporalPositionIdentifier = temporal_position_identifier
         dataset.PatientName = "Synthetic^Truth"
         dataset.PatientID = "SYNTHETIC-TRUTH"
         dataset.Modality = "CT"

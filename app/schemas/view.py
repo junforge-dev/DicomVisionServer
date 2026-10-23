@@ -3,6 +3,7 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, Field, FiniteFloat, field_validator
 
 from app.schemas.dicom import CornerInfoPayload
+from app.schemas.segmentation import MaskPlaneReference
 
 
 ViewType = Literal[
@@ -780,6 +781,8 @@ class ViewImageResponse(BaseModel):
     mpr_cursor: MprCursorInfo | None = Field(default=None, alias="mprCursor")
     mpr_frame: MprFrameInfo | None = Field(default=None, alias="mprFrame")
     mpr_revision: int | None = Field(default=None, alias="mprRevision")
+    mask_plane: MaskPlaneReference | None = Field(default=None, alias="maskPlane")
+    mask_plane_unavailable: str | None = Field(default=None, alias="maskPlaneUnavailable")
     mpr_plane: MprPlaneInfo | None = Field(default=None, alias="mprPlane")
     scale_bar: ScaleBarInfo | None = Field(default=None, alias="scaleBar")
     corner_info: CornerInfoPayload | None = Field(default=None, alias="cornerInfo")

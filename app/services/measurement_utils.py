@@ -454,6 +454,7 @@ def _clip_bounds_to_image(
 
 
 def _sample_pixel_stats(values: np.ndarray) -> _PixelStats:
+    values = values[np.isfinite(values)]
     if not values.size:
         return _PixelStats(mean=None, standard_deviation=None, minimum=None, maximum=None)
 

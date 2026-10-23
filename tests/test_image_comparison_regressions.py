@@ -141,7 +141,8 @@ def test_multipart_fix_preserves_byte_limit_and_session_cleanup(monkeypatch, tmp
     monkeypatch.setattr(dicom, "dicom_upload_service", service)
     response = TestClient(fastapi_app).post("/api/v1/dicom/upload", files={'files': ('large.dcm', b'12345678')})
     assert response.status_code == 413
-    assert list(tmp_path.iterdir()) == []
+    # Only the stable coordination lock may remain, never uploaded bytes.
+    assert [path for path in tmp_path.iterdir() if path.name != uploads.UPLOAD_GATE_NAME] == []
 
 
 def pixel_dataset(values, *, color=False):

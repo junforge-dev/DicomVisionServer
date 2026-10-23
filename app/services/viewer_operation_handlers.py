@@ -118,25 +118,34 @@ def handle_view_operation(
     is_mpr_view = service._is_mpr_view_type(view.view_type)
     is_fusion_view = service._is_fusion_view_type(view.view_type)
 
-    if payload.numeric_slice_context is not None:
-        from app.services.slice_service import apply_numeric_slice_context
-        apply_numeric_slice_context(service, view, payload.numeric_slice_context)
+    from app.services.segmentation.sampling import mask_sampling
+    # Mark the mutation interval, but hold no sampling/ownership lock while handlers run.
+    with mask_sampling.mutation(view):
+        if payload.numeric_slice_context is not None:
+            from app.services.slice_service import apply_numeric_slice_context
+            apply_numeric_slice_context(service, view, payload.numeric_slice_context)
 
-    active_viewport_changed = _sync_mpr_active_viewport(service, view) if is_mpr_view else False
-    operation_handler = _get_operation_handler(payload)
-    render_decision = operation_handler(service, view, series, payload, is_mpr_view)
-    if defer_render:
-        render_decision = replace(render_decision, defer_single=True)
-    _apply_shared_view_mutations(service, view, payload)
+        is_crosshair = payload.op_type == VIEW_OP_TYPE_CROSSHAIR
+        active_viewport_changed = _sync_mpr_active_viewport(service, view) if is_mpr_view and not is_crosshair else False
+        operation_handler = _get_operation_handler(payload)
+        render_decision = operation_handler(service, view, series, payload, is_mpr_view)
+        # A rejected crosshair gesture must not steal another viewport's focus.
+        if is_mpr_view and is_crosshair:
+            active_viewport_changed = _sync_mpr_active_viewport(service, view)
+        if is_mpr_view and view.view_group is not None and not view.mpr_crosshair_drag_active:
+            view.view_group.numeric_crosshair_drag = None
+        if defer_render:
+            render_decision = replace(render_decision, defer_single=True)
+        _apply_shared_view_mutations(service, view, payload)
 
-    if is_mpr_view and active_viewport_changed and render_decision.mode != "none":
-        render_decision = _promote_render_decision_to_broadcast(render_decision)
+        if is_mpr_view and active_viewport_changed and render_decision.mode != "none":
+            render_decision = _promote_render_decision_to_broadcast(render_decision)
 
-    if render_decision.mode == "none" and not render_decision.emit_mpr_state_update:
-        return OperationRenderOutcome(draft_measurement=render_decision.draft_measurement)
+        if render_decision.mode == "none" and not render_decision.emit_mpr_state_update:
+            return OperationRenderOutcome(draft_measurement=render_decision.draft_measurement)
 
-    _log_view_operation_state(service, view, payload)
-    mpr_revision = _resolve_operation_revision_for_render(service, view, payload, is_mpr_view, is_fusion_view)
+        _log_view_operation_state(service, view, payload)
+        mpr_revision = _resolve_operation_revision_for_render(service, view, payload, is_mpr_view, is_fusion_view)
     return _build_operation_render_outcome(
         service,
         view,
@@ -279,7 +288,15 @@ def _resolve_operation_revision_for_render(
             # sampled plane used to interpret patient-coordinate input.
             if payload.op_type != VIEW_OP_TYPE_MPR_SEGMENTATION and view.view_group is not None:
                 view.view_group.mpr_sampling_revision += 1
-            return service._bump_mpr_revision(view.view_group)
+            revision = service._bump_mpr_revision(view.view_group)
+            drag = view.view_group.numeric_crosshair_drag if view.view_group is not None else None
+            if (drag is not None and payload.op_type == VIEW_OP_TYPE_CROSSHAIR
+                    and payload.coordinate_space == "patient-lps" and payload.action_type == DRAG_ACTION_MOVE
+                    and drag.view_id == view.view_id and drag.interaction_id == payload.interaction_id
+                    and drag.revision == revision - 1):
+                # Only this drag's successful moves extend its revision allowance.
+                drag.revision = revision
+            return revision
         return service._get_mpr_revision(view.view_group)
 
     if is_fusion_view:

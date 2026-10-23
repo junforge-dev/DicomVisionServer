@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from app.models.measurement import MeasurementMetrics
-from app.services.mr_display import scalar_unit
+from app.services.mr_display import is_mr, scalar_unit, without_padding
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -524,6 +524,8 @@ class ViewerInteractionMixin:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
         cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
         source_pixels = cached.source_pixels
+        if is_mr(cached.dataset):
+            source_pixels = without_padding(source_pixels, cached.dataset)
         if self._is_pet_series(series):
             pet_display = self._build_fusion_pet_display_volume(
                 series,

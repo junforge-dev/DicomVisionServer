@@ -7,6 +7,25 @@ from app.models.measurement import MeasurementPoint, MeasurementToolType
 from app.services.measurement_utils import build_measurement_metrics
 
 
+@pytest.mark.parametrize("tool_type", ["rect", "ellipse", "freeform"])
+@pytest.mark.parametrize("valid", [True, False], ids=["mixed", "all-invalid"])
+def test_roi_statistics_exclude_invalid_samples(tool_type, valid):
+    pixels = np.full((5, 5), np.nan, dtype=np.float32)
+    pixels[2, 1] = np.inf
+    pixels[2, 3] = -np.inf
+    if valid:
+        pixels[2, 2] = .1
+    points = (MeasurementPoint(x=0, y=0), MeasurementPoint(x=4, y=4))
+    if tool_type == "freeform":
+        points = (points[0], MeasurementPoint(x=4, y=0), points[1], MeasurementPoint(x=0, y=4))
+    metrics, _ = build_measurement_metrics(tool_type, points, pixels, None)
+    if valid:
+        assert metrics.mean == metrics.minimum == metrics.maximum == pytest.approx(.1)
+        assert metrics.standard_deviation == 0
+    else:
+        assert (metrics.mean, metrics.minimum, metrics.maximum, metrics.standard_deviation) == (None,) * 4
+
+
 def test_rect_measurement_metrics_tolerate_points_outside_image() -> None:
     source_pixels = np.arange(25, dtype=np.float32).reshape(5, 5)
 

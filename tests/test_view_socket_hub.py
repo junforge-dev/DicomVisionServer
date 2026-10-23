@@ -270,6 +270,8 @@ def test_3d_webrtc_preview_skips_webp_encoding_and_emits_metadata(monkeypatch) -
                 "metadataMode": "full",
                 "renderIntent": "geometry-preview",
                 "imageTransport": "webrtc",
+                "maskPlane": None,
+                "maskPlaneUnavailable": "webrtc-unconfirmed",
             },
             "sid-1",
         )

@@ -1,8 +1,10 @@
 ﻿from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import ReferenceType
 
 
 from app.core.workspace import DEFAULT_WORKSPACE_ID
+from app.core.upload_lease import UploadLease
 from app.models.measurement import DrawingScope, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
 
 
@@ -37,6 +39,7 @@ class InstanceRecord:
     mr_volume_signature: tuple[str, ...] | None = None
     mr_image_error: str | None = None
     mr_localizer: bool = False
+    source_lease: UploadLease | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ class SeriesRecord:
     volume_cache_key: str | None = None
     instances: list[InstanceRecord] = field(default_factory=list)
     presentation_states_by_sop_uid: dict[str, list[PresentationStateRecord]] = field(default_factory=dict)
+    source_lease: UploadLease | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -447,6 +451,17 @@ class MprRotationDragRecord:
     start_independent_plane_normals: dict[str, Vec3] = field(default_factory=dict)
 
 
+@dataclass
+class NumericMprCrosshairDragRecord:
+    view_id: str
+    interaction_id: str
+    start_revision: int
+    revision: int
+    source_identity: tuple
+    series_ref: ReferenceType[SeriesRecord]
+    owner_ref: ReferenceType[SeriesRecord]
+
+
 def create_default_mpr_frame_state() -> MprFrameState:
     return MprFrameState(
         center=(0.0, 0.0, 0.0),
@@ -495,6 +510,7 @@ class ViewGroupRecord:
     crosshair_drag_active: bool = False
     crosshair_drag_origin_center: tuple[float, float, float] | None = None
     crosshair_drag_origin_image: tuple[float, float] | None = None
+    numeric_crosshair_drag: NumericMprCrosshairDragRecord | None = None
     mpr_mip: MprMipState = field(default_factory=MprMipState)
     mpr_segmentation: MprSegmentationState = field(default_factory=MprSegmentationState)
     mpr_cursor: MprCursorRecord | None = None

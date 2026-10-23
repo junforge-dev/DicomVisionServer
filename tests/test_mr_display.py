@@ -4,16 +4,18 @@ import pytest
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
 
+from app.models.measurement import MeasurementPoint
 from app.schemas.dicom import LoadFolderRequest
 from app.schemas.slice import SliceRequest
 from app.schemas.view import ViewOperationRequest
 from app.services.dicom_cache import dicom_cache
 from app.services.dicom_compatibility import build_series_view_capabilities, get_series_volume_compatibility
 from app.services.mr_display import automatic_mr_window, scalar_unit, without_padding
+from app.services.measurement_utils import build_measurement_metrics
 from app.services.series_registry import series_registry
 from app.services.slice_service import request_slice
 from app.services.viewer_service import viewer_service
-from tests.support.dicom_phantoms import write_mr_series
+from tests.support.dicom_phantoms import write_ct_series, write_mr_series, write_pet_bqml_series
 from tests.test_numeric_slice import create_view
 from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
 
@@ -61,6 +63,105 @@ def test_mr_auto_window_excludes_padding_and_retains_real_zero(tmp_path):
     assert automatic_mr_window(np.array([0, .001, .002, np.nan]))[0] < 1
     assert automatic_mr_window(np.array([np.nan])) == (1, .5)
     assert automatic_mr_window(np.zeros(12)) == (.001, 0)
+
+
+@pytest.mark.parametrize("photometric", ["MONOCHROME1", "MONOCHROME2"])
+def test_rendered_mr_roi_excludes_fractional_rescaled_padding(tmp_path, photometric):
+    stored = np.array([[[-32768, 100], [100, 100]]], dtype=np.int16)
+    write_mr_series(tmp_path, stored, slope=.001, padding=-32768, photometric=photometric)
+    series = load(tmp_path)
+    view = create_view(series.series_id, "Stack")
+    frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+    numeric_pixels = np.frombuffer(frame.pixels, "<f4").reshape(2, 2)
+    assert np.count_nonzero(np.isfinite(numeric_pixels)) == 3
+    assert np.nanmean(numeric_pixels) == pytest.approx(.1)
+
+    source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
+    metrics, _ = build_measurement_metrics(
+        "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)),
+        source, spacing, intensity_unit="a.u.",
+    )
+    assert metrics.mean == pytest.approx(.1)
+    assert np.count_nonzero(np.isfinite(source)) == 3
+    assert metrics.minimum == metrics.maximum == pytest.approx(.1)
+    assert metrics.standard_deviation == pytest.approx(0)
+    np.testing.assert_array_equal(source, numeric_pixels)
+    instance = series.instances[0]
+    cached = dicom_cache.get(instance.sop_instance_uid, instance.path)
+    np.testing.assert_allclose(cached.source_pixels, [[-32.768, .1], [.1, .1]])
+
+
+def test_rendered_mr_roi_preserves_valid_lut_collision_and_zero(tmp_path):
+    paths = write_mr_series(tmp_path, np.array([[[0, 1], [2, 3]]]), padding=0)
+    dataset = pydicom.dcmread(paths[0])
+    lut = Dataset()
+    lut.LUTDescriptor = [4, 0, 16]
+    lut.ModalityLUTType = "US"
+    lut.LUTData = np.array([10, 10, 0, 20], dtype="<u2").tobytes()
+    dataset.ModalityLUTSequence = [lut]
+    dataset.save_as(paths[0], enforce_file_format=True)
+    view = create_view(load(tmp_path).series_id, "Stack")
+    source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
+    metrics, _ = build_measurement_metrics(
+        "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)),
+        source, spacing, intensity_unit="a.u.",
+    )
+    assert np.count_nonzero(np.isfinite(source)) == 3
+    assert np.isnan(source[0, 0])
+    assert source[0, 1] == 10
+    assert metrics.mean == pytest.approx(10)
+    assert metrics.minimum == 0
+    assert metrics.maximum == 20
+
+
+@pytest.mark.parametrize("rgb", [False, True], ids=["CT", "RGB"])
+def test_rendered_non_mr_roi_preserves_cached_source_semantics(tmp_path, rgb):
+    expected = np.array([[-1024, -824], [-524, -24]], dtype=np.float32)
+    phantom = write_ct_series(tmp_path, expected[None], rescale_slope=2, rescale_intercept=-1024)
+    dataset = pydicom.dcmread(phantom.paths[0])
+    dataset.add_new(0x00280120, "US" if rgb else "SS", 0)
+    if rgb:
+        from pydicom.uid import SecondaryCaptureImageStorage
+
+        expected = np.arange(12, dtype=np.uint8).reshape(2, 2, 3) * 10
+        dataset.SOPClassUID = dataset.file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+        dataset.Modality = "OT"
+        dataset.SamplesPerPixel = 3
+        dataset.PhotometricInterpretation = "RGB"
+        dataset.PlanarConfiguration = 0
+        dataset.BitsAllocated = dataset.BitsStored = 8
+        dataset.HighBit = 7
+        dataset.PixelRepresentation = 0
+        dataset.PixelData = expected.tobytes()
+    dataset.save_as(phantom.paths[0], enforce_file_format=True)
+    view = create_view(load(tmp_path).series_id, "Stack")
+    source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
+    np.testing.assert_array_equal(source, expected)
+    assert source.dtype == expected.dtype
+    metrics, _ = build_measurement_metrics(
+        "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)), source, spacing,
+    )
+    assert metrics.mean == pytest.approx(55 if rgb else -599)
+
+
+@pytest.mark.parametrize("unit,expected_mean", [("source", 3750), ("kBqml", 3.75)])
+def test_rendered_pet_roi_preserves_requested_unit_and_zero(tmp_path, unit, expected_mean):
+    pixels = np.full((3, 2, 2), 5000, dtype=np.float32)
+    pixels[:, 0, 0] = 0
+    phantom = write_pet_bqml_series(tmp_path, pixels)
+    for path in phantom.paths:
+        dataset = pydicom.dcmread(path)
+        dataset.add_new(0x00280120, "SS" if dataset.PixelRepresentation else "US", 0)
+        dataset.save_as(path, enforce_file_format=True)
+    view = create_view(load(tmp_path).series_id, "PET")
+    view.pet_unit = unit
+    source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
+    metrics, _ = build_measurement_metrics(
+        "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)), source, spacing,
+    )
+    assert np.count_nonzero(np.isfinite(source)) == 4
+    assert metrics.minimum == 0
+    assert metrics.mean == pytest.approx(expected_mean)
 
 
 @pytest.mark.parametrize("view_type", ["AX", "COR", "SAG"])
