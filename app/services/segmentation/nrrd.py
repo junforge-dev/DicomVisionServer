@@ -11,7 +11,14 @@ from radforge_core.nrrd_exchange import (
     ExchangeLimits as _CoreExchangeLimits,
     ScalarNrrdVolume as NrrdVolume,
     assert_matching_nrrd_grid,
+    parse_scalar_nrrd_header,
     read_scalar_nrrd,
+    read_scalar_nrrd_header,
+    read_scalar_nrrd_payload,
+    scalar_nrrd_encoded_cap,
+    validate_scalar_nrrd_affine,
+    validate_scalar_nrrd_bytes,
+    validate_scalar_nrrd_layout,
     write_scalar_nrrd,
 )
 
@@ -72,3 +79,38 @@ def assert_matching_grid(source: SourceSnapshot, result: NrrdVolume) -> None:
         )
     except RadForgeValueError as exc:
         raise _translate_nrrd_error(exc) from exc
+
+
+def _wrap_nrrd_helper(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except RadForgeValueError as exc:
+        raise _translate_nrrd_error(exc) from exc
+
+
+def _byte_count(shape, dtype, limits):
+    return _wrap_nrrd_helper(validate_scalar_nrrd_bytes, shape, dtype, limits, max_total_bytes=_MAX_BYTES)
+
+
+def _affine(value, shape):
+    return _wrap_nrrd_helper(validate_scalar_nrrd_affine, value, shape)
+
+
+def _read_header(stream, limits):
+    return _wrap_nrrd_helper(read_scalar_nrrd_header, stream, limits)
+
+
+def _parse_header(header):
+    return _wrap_nrrd_helper(parse_scalar_nrrd_header, header)
+
+
+def _layout(fields, limits):
+    return _wrap_nrrd_helper(validate_scalar_nrrd_layout, fields, limits, max_total_bytes=_MAX_BYTES)
+
+
+def _read_payload(stream, size, encoding, cap):
+    return _wrap_nrrd_helper(read_scalar_nrrd_payload, stream, size, encoding, cap)
+
+
+def _encoded_cap(size, header_size):
+    return scalar_nrrd_encoded_cap(size, header_size, max_total_bytes=_MAX_BYTES)
