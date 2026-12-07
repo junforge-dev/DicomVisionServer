@@ -1,13 +1,16 @@
+"""MPR planar & thick-slab reslicing backed by radforge_core.sampling."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 
 import numpy as np
+from radforge_core.model.dicom_types import PixelSpacing
+from radforge_core.sampling import MipConfig as _CoreMipConfig
+from radforge_core.sampling import PlanePose as _CorePlanePose
+from radforge_core.sampling import reslice_plane as _core_reslice_plane
 
-from .geometry import VolumeGeometry, spacing_along_world_direction
+from .geometry import VolumeGeometry
 from .planes import PlanePose
-
 
 DEFAULT_MIP_ALGORITHM = "maximum"
 
@@ -18,49 +21,6 @@ class MipConfig:
     algorithm: str = DEFAULT_MIP_ALGORITHM
     thickness: int = 1
     max_samples: int | None = None
-
-
-def _get_ndimage():
-    from scipy import ndimage
-
-    return ndimage
-
-
-@lru_cache(maxsize=16)
-def _plane_offset_grids(
-    height: int,
-    width: int,
-    row_spacing_mm: float,
-    col_spacing_mm: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    row_offsets_mm = (np.arange(height, dtype=np.float64) - (float(height) - 1.0) / 2.0) * float(row_spacing_mm)
-    col_offsets_mm = (np.arange(width, dtype=np.float64) - (float(width) - 1.0) / 2.0) * float(col_spacing_mm)
-    col_grid_mm, row_grid_mm = np.meshgrid(col_offsets_mm, row_offsets_mm)
-    return col_grid_mm, row_grid_mm
-
-
-def _slab_offsets_mm(geometry: VolumeGeometry, plane: PlanePose, mip: MipConfig | None) -> np.ndarray:
-    if mip is None or not mip.enabled:
-        return np.asarray([0.0], dtype=np.float64)
-
-    step_mm = max(1e-6, float(spacing_along_world_direction(geometry, plane.normal_world)))
-    thickness_mm = float(mip.thickness)
-    if not np.isfinite(thickness_mm) or thickness_mm <= 0.0:
-        return np.asarray([0.0], dtype=np.float64)
-    sample_count = max(1, int(np.ceil(thickness_mm / step_mm)))
-    # Offsets are centered on the displayed plane so enabling MIP does not shift
-    # the current crosshair slice. Even sample counts must use half-step offsets
-    # instead of one extra sample on either side.
-    full_offsets = (np.arange(sample_count, dtype=np.float64) - (float(sample_count) - 1.0) / 2.0) * step_mm
-    if mip.max_samples is None:
-        return full_offsets.astype(np.float64)
-
-    max_samples = max(1, int(mip.max_samples))
-    if full_offsets.size <= max_samples:
-        return full_offsets.astype(np.float64)
-    if max_samples == 1:
-        return np.asarray([0.0], dtype=np.float64)
-    return np.linspace(float(full_offsets[0]), float(full_offsets[-1]), num=max_samples, dtype=np.float64)
 
 
 def reslice_plane(
@@ -75,62 +35,53 @@ def reslice_plane(
     ignore_invalid: bool = False,
 ) -> np.ndarray:
     height, width = plane.output_shape
-    col_grid_mm, row_grid_mm = _plane_offset_grids(
-        int(height),
-        int(width),
-        float(plane.pixel_spacing_row_mm),
-        float(plane.pixel_spacing_col_mm),
+    core_pose = _CorePlanePose(
+        center_patient=(
+            float(plane.center_world[0]),
+            float(plane.center_world[1]),
+            float(plane.center_world[2]),
+        ),
+        row_direction_patient=(
+            float(plane.row_world[0]),
+            float(plane.row_world[1]),
+            float(plane.row_world[2]),
+        ),
+        col_direction_patient=(
+            float(plane.col_world[0]),
+            float(plane.col_world[1]),
+            float(plane.col_world[2]),
+        ),
+        normal_patient=(
+            float(plane.normal_world[0]),
+            float(plane.normal_world[1]),
+            float(plane.normal_world[2]),
+        ),
+        width=int(width),
+        height=int(height),
+        spacing=PixelSpacing(
+            row=float(plane.pixel_spacing_row_mm),
+            column=float(plane.pixel_spacing_col_mm),
+        ),
     )
-    slab_offsets_mm = _slab_offsets_mm(geometry, plane, mip)
-
-    world_to_ijk = geometry.world_to_ijk[:3, :3]
-    world_origin = geometry.world_to_ijk[:3, 3]
-    center_world = np.asarray(plane.center_world, dtype=np.float64)
-    row_world = np.asarray(plane.row_world, dtype=np.float64)
-    col_world = np.asarray(plane.col_world, dtype=np.float64)
-    normal_world = np.asarray(plane.normal_world, dtype=np.float64)
-    center_ijk = world_to_ijk @ center_world + world_origin
-    row_ijk_per_mm = world_to_ijk @ row_world
-    col_ijk_per_mm = world_to_ijk @ col_world
-    normal_ijk_per_mm = world_to_ijk @ normal_world
-    ndimage = _get_ndimage()
-
-    def sample_at_offset(slab_offset_mm: float) -> np.ndarray:
-        coords = (
-            center_ijk[:, None, None]
-            + col_ijk_per_mm[:, None, None] * col_grid_mm[None, :, :]
-            + row_ijk_per_mm[:, None, None] * row_grid_mm[None, :, :]
-            + normal_ijk_per_mm[:, None, None] * float(slab_offset_mm)
+    if mip is not None and mip.enabled and float(mip.thickness) > 0.0:
+        alg = str(mip.algorithm or DEFAULT_MIP_ALGORITHM)
+        mode = alg if alg in ("maximum", "minimum", "average", "sum") else DEFAULT_MIP_ALGORITHM
+        core_mip = _CoreMipConfig(
+            mode=mode,  # type: ignore[arg-type]
+            thickness_mm=float(mip.thickness),
+            max_samples=mip.max_samples,
         )
-        return ndimage.map_coordinates(
-            volume,
-            coords,
-            order=max(0, min(int(interpolation_order), 1)),
-            mode=boundary_mode,
-            cval=float(boundary_cval),
-        ).astype(np.float32, copy=False)
+    else:
+        core_mip = None
 
-    if slab_offsets_mm.size == 1:
-        return sample_at_offset(float(slab_offsets_mm[0]))
-
-    algorithm = str(mip.algorithm or DEFAULT_MIP_ALGORITHM)
-    accumulator = sample_at_offset(float(slab_offsets_mm[0])).astype(np.float32, copy=True)
-    valid_count = np.isfinite(accumulator).astype(np.int32) if ignore_invalid else None
-    if ignore_invalid and algorithm in {"average", "sum"}:
-        accumulator = np.where(np.isfinite(accumulator), accumulator, 0)
-    for slab_offset_mm in slab_offsets_mm[1:]:
-        sample = sample_at_offset(float(slab_offset_mm))
-        if ignore_invalid:
-            valid_count += np.isfinite(sample)
-        if algorithm == "minimum":
-            (np.fmin if ignore_invalid else np.minimum)(accumulator, sample, out=accumulator)
-        elif algorithm == "average" or algorithm == "sum":
-            accumulator += np.where(np.isfinite(sample), sample, 0) if ignore_invalid else sample
-        else:
-            (np.fmax if ignore_invalid else np.maximum)(accumulator, sample, out=accumulator)
-
-    if algorithm == "average":
-        accumulator /= np.maximum(valid_count, 1) if ignore_invalid else float(slab_offsets_mm.size)
-    if ignore_invalid:
-        accumulator[valid_count == 0] = np.nan
-    return accumulator.astype(np.float32, copy=False)
+    sampled = _core_reslice_plane(
+        volume,
+        geometry.ijk_to_world,
+        core_pose,
+        core_mip,
+        interpolation_order=max(0, min(int(interpolation_order), 1)),
+        boundary_mode="constant" if boundary_mode == "constant" else "nearest",
+        boundary_cval=float(boundary_cval),
+        ignore_invalid=ignore_invalid,
+    )
+    return np.asarray(sampled.pixels, dtype=np.float32)

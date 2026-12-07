@@ -1,7 +1,6 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from io import BytesIO
-import hashlib
 import os
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -9,10 +8,14 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pydicom
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
-from pydicom.multival import MultiValue
-from pydicom.sequence import Sequence
 from pydicom.tag import Tag
 from pydicom.uid import generate_uid
+from radforge_core.deidentify import (
+    DEIDENTIFY_CLEAR_TAGS_BY_FIELD,
+    DEIDENTIFY_UID_TAGS,
+    build_patient_token,
+    deidentify_dataset,
+)
 
 from app.schemas.dicom import DicomDeidentifyFieldKey, DicomDeidentifyRequest
 from app.core.source_file import FileStamp
@@ -38,75 +41,8 @@ class DicomDeidentifyService:
     _DEFAULT_REPLACEMENT_PREFIX = "ANON"
     _MAX_PREFIX_LENGTH = 24
 
-    _CLEAR_TAGS_BY_FIELD: dict[DicomDeidentifyFieldKey, set[int]] = {
-        "patientIdentity": {
-            0x00100021,  # Issuer of Patient ID
-            0x00101000,  # Other Patient IDs
-            0x00101001,  # Other Patient Names
-            0x00101005,  # Patient's Birth Name
-            0x00101060,  # Patient's Mother's Birth Name
-            0x00101080,  # Military Rank
-            0x00101081,  # Branch of Service
-            0x00102150,  # Country of Residence
-            0x00102152,  # Region of Residence
-            0x00102154,  # Patient's Telephone Numbers
-            0x00102155,  # Patient's Telecom Information
-            0x00104000,  # Patient Comments
-            0x00101040,  # Patient Address
-        },
-        "patientDemographics": {
-            0x00100030,  # Patient's Birth Date
-            0x00100032,  # Patient's Birth Time
-            0x00100040,  # Patient's Sex
-            0x00101010,  # Patient's Age
-            0x00101020,  # Patient's Size
-            0x00101030,  # Patient's Weight
-            0x00102160,  # Ethnic Group
-            0x00102180,  # Occupation
-        },
-        "accessionInstitution": {
-            0x00080050,  # Accession Number
-            0x00080080,  # Institution Name
-            0x00080081,  # Institution Address
-            0x00081040,  # Institutional Department Name
-            0x00200010,  # Study ID
-            0x00321032,  # Requesting Physician
-            0x00321033,  # Requesting Service
-        },
-        "physiciansOperators": {
-            0x00080090,  # Referring Physician's Name
-            0x00081048,  # Physician(s) of Record
-            0x00081050,  # Performing Physician's Name
-            0x00081060,  # Name of Physician(s) Reading Study
-            0x00081070,  # Operators' Name
-            0x00321070,  # Requested Contrast Agent
-        },
-        "descriptions": {
-            0x00081030,  # Study Description
-            0x0008103E,  # Series Description
-            0x00181030,  # Protocol Name
-            0x00321060,  # Requested Procedure Description
-            0x00400254,  # Performed Procedure Step Description
-        },
-        "deviceInfo": {
-            0x00081010,  # Station Name
-            0x00081090,  # Manufacturer's Model Name
-            0x00181000,  # Device Serial Number
-            0x00181020,  # Software Versions
-            0x00181050,  # Spatial Resolution
-        },
-        "datesAndTimes": set(),
-        "privateTags": set(),
-        "uids": set(),
-    }
-
-    _PATIENT_NAME_TAG = Tag(0x00100010)
-    _PATIENT_ID_TAG = Tag(0x00100020)
-    _UID_TAGS = (
-        Tag(0x0020000D),  # Study Instance UID
-        Tag(0x0020000E),  # Series Instance UID
-        Tag(0x00080018),  # SOP Instance UID
-    )
+    _CLEAR_TAGS_BY_FIELD: dict[DicomDeidentifyFieldKey, set[int]] = DEIDENTIFY_CLEAR_TAGS_BY_FIELD  # type: ignore[assignment]
+    _UID_TAGS = DEIDENTIFY_UID_TAGS
 
     def deidentify_series(
         self,
@@ -217,86 +153,12 @@ class DicomDeidentifyService:
         patient_token: str,
         uid_map: dict[str, str],
     ) -> None:
-        if "privateTags" in field_keys:
-            self._remove_private_tags(dataset)
-
-        for nested_dataset in self._walk_datasets(dataset):
-            if "patientIdentity" in field_keys:
-                self._replace_if_present(nested_dataset, self._PATIENT_NAME_TAG, "ANONYMIZED")
-                self._replace_if_present(nested_dataset, self._PATIENT_ID_TAG, patient_token)
-
-            if "datesAndTimes" in field_keys:
-                self._clear_date_time_elements(nested_dataset)
-
-            for field_key in field_keys:
-                for tag in self._CLEAR_TAGS_BY_FIELD[field_key]:
-                    self._clear_if_present(nested_dataset, Tag(tag))
-
-            if "uids" in field_keys:
-                self._replace_uid_values(nested_dataset, uid_map)
-
-        # PS3.3 C.7.1.1: identity removal covers attributes AND pixel data.
-        # Field selection cannot establish that status or validate an upstream claim.
-        for keyword in ("PatientIdentityRemoved", "DeidentificationMethod", "DeidentificationMethodCodeSequence"):
-            dataset.pop(keyword, None)
-        self._sync_file_meta(dataset, uid_map)
-
-    def _walk_datasets(self, dataset: Dataset) -> Iterable[Dataset]:
-        yield dataset
-        for element in dataset:
-            if element.VR != "SQ" or not isinstance(element.value, Sequence):
-                continue
-            for item in element.value:
-                if isinstance(item, Dataset):
-                    yield from self._walk_datasets(item)
-
-    def _remove_private_tags(self, dataset: Dataset) -> None:
-        for nested_dataset in self._walk_datasets(dataset):
-            for tag in list(nested_dataset.keys()):
-                if Tag(tag).is_private:
-                    del nested_dataset[tag]
-
-    @staticmethod
-    def _clear_if_present(dataset: Dataset, tag: Tag) -> None:
-        if tag in dataset:
-            dataset[tag].value = ""
-
-    @staticmethod
-    def _replace_if_present(dataset: Dataset, tag: Tag, value: str) -> None:
-        if tag in dataset:
-            dataset[tag].value = value
-
-    @staticmethod
-    def _clear_date_time_elements(dataset: Dataset) -> None:
-        for element in dataset:
-            if element.VR in {"DA", "DT", "TM"}:
-                element.value = ""
-
-    def _replace_uid_values(self, dataset: Dataset, uid_map: dict[str, str]) -> None:
-        if not uid_map:
-            return
-
-        for element in dataset:
-            if element.VR != "UI":
-                continue
-            element.value = self._map_uid_value(element.value, uid_map)
-
-    def _map_uid_value(self, value: object, uid_map: dict[str, str]) -> object:
-        if isinstance(value, MultiValue):
-            return [uid_map.get(str(item), str(item)) for item in value]
-        if isinstance(value, (list, tuple)):
-            return [uid_map.get(str(item), str(item)) for item in value]
-        return uid_map.get(str(value), value)
-
-    @staticmethod
-    def _sync_file_meta(dataset: Dataset, uid_map: dict[str, str]) -> None:
-        file_meta = getattr(dataset, "file_meta", None)
-        if file_meta is None or not uid_map:
-            return
-
-        media_storage_uid = getattr(file_meta, "MediaStorageSOPInstanceUID", None)
-        if media_storage_uid:
-            file_meta.MediaStorageSOPInstanceUID = uid_map.get(str(media_storage_uid), str(media_storage_uid))
+        deidentify_dataset(
+            dataset,
+            field_keys=field_keys,
+            patient_token=patient_token,
+            uid_map=uid_map,
+        )
 
     @staticmethod
     def _serialize_dataset(dataset: Dataset) -> bytes:
@@ -308,8 +170,7 @@ class DicomDeidentifyService:
         return buffer.getvalue()
 
     def _build_patient_token(self, prefix: str, series_id: str) -> str:
-        digest = hashlib.sha1(series_id.encode("utf-8")).hexdigest()[:8].upper()
-        return f"{prefix}-{digest}"
+        return build_patient_token(prefix, series_id)
 
     def _safe_file_name_part(self, value: object) -> str:
         return self._SAFE_FILE_NAME_PATTERN.sub("-", str(value)).strip(".-_ ")
