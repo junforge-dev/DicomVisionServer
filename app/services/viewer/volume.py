@@ -759,12 +759,15 @@ class ViewerVolumeMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=view.current_index, total=max(1, volume.shape[0])),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                frameId=frame_id,
+                dataVersion=data_version,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 petInfo=(
                     None

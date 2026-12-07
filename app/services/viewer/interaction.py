@@ -32,6 +32,65 @@ class ViewerInteractionMixin:
     ) -> OperationRenderOutcome:
         return handle_view_operation(self, payload, workspace_id=workspace_id, defer_render=defer_render)
 
+    def _build_remote_frame_identity(
+        self,
+        view: ViewRecord,
+        series: SeriesRecord | None,
+        *,
+        instance=None,
+        slice_index: int | None = None,
+        mpr_revision: int | None = None,
+        fusion_revision: int | None = None,
+        secondary_series_id: str | None = None,
+    ) -> tuple[str, str]:
+        series_id = getattr(series, "series_id", None) or getattr(view, "series_id", "")
+        series_uid = getattr(series, "series_instance_uid", None) or ""
+        instances = tuple(getattr(series, "instances", ()) or ())
+        resolved_index = int(getattr(view, "current_index", 0) if slice_index is None else slice_index)
+        active_instance = instance
+        if active_instance is None and 0 <= resolved_index < len(instances):
+            active_instance = instances[resolved_index]
+        instance_identity = (
+            getattr(active_instance, "instance_key", None)
+            or getattr(active_instance, "sop_instance_uid", None)
+            or str(resolved_index)
+        )
+        group = getattr(view, "view_group", None)
+        view_type = str(getattr(view, "view_type", "")).upper()
+        is_mpr = view_type in {"MPR", "AX", "COR", "SAG"}
+        is_fusion = group is not None and getattr(group, "group_type", "") == "fusion"
+        if mpr_revision is None and is_mpr and group is not None:
+            mpr_revision = getattr(group, "mpr_revision", None)
+        if fusion_revision is None and is_fusion:
+            fusion_revision = getattr(group, "fusion_revision", None)
+        if secondary_series_id is None and is_fusion:
+            secondary_series_id = getattr(group, "fusion_pet_series_id", None)
+        data_seed = "|".join(
+            [
+                str(series_id),
+                str(series_uid),
+                str(len(instances)),
+                str(secondary_series_id or ""),
+                str(getattr(instances[0], "instance_key", "") if instances else ""),
+                str(getattr(instances[-1], "instance_key", "") if instances else ""),
+            ]
+        )
+        data_version = hashlib.sha256(data_seed.encode("utf-8")).hexdigest()[:24]
+        frame_seed = "|".join(
+            [
+                str(getattr(view, "view_id", "")),
+                str(getattr(view, "view_type", "")),
+                str(resolved_index),
+                str(instance_identity),
+                str(getattr(view, "phase_index", "")),
+                str("" if mpr_revision is None else mpr_revision),
+                str("" if fusion_revision is None else fusion_revision),
+                data_version,
+            ]
+        )
+        frame_id = hashlib.sha256(frame_seed.encode("utf-8")).hexdigest()[:24]
+        return frame_id, data_version
+
     def handle_view_hover(
         self,
         payload: ViewHoverRequest,
@@ -44,6 +103,18 @@ class ViewerInteractionMixin:
             payload.y,
             workspace_id=workspace_id,
         )
+        try:
+            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+        except Exception:
+            series = None
+        group = getattr(view, "view_group", None)
+        mpr_revision = getattr(group, "mpr_revision", None) if group is not None else None
+        fusion_revision = getattr(group, "fusion_revision", None) if getattr(group, "group_type", "") == "fusion" else None
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
+        stale = bool(
+            (payload.frame_id and payload.frame_id != frame_id)
+            or (payload.data_version and payload.data_version != data_version)
+        )
         return ViewHoverResponse(
             viewId=view.view_id,
             row=row,
@@ -52,6 +123,11 @@ class ViewerInteractionMixin:
             valueLabel=value_label,
             valueUnit=value_unit,
             displayText=self._format_hover_display_text(row, col, pixel_value, value_unit),
+            frameId=frame_id,
+            dataVersion=data_version,
+            mprRevision=mpr_revision,
+            fusionRevision=fusion_revision,
+            stale=stale,
         )
 
     @staticmethod

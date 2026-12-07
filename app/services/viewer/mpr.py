@@ -297,12 +297,21 @@ class ViewerMprMixin:
         else:
             mask_reason = mask_reason or 'patient-geometry-unavailable'
 
+        mpr_revision = self._get_mpr_revision(view.view_group)
+        frame_id, data_version = self._build_remote_frame_identity(
+            view,
+            series,
+            slice_index=current,
+            mpr_revision=mpr_revision,
+        )
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=current, total=total),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                frameId=frame_id,
+                dataVersion=data_version,
                 maskPlane=mask_ref,
                 maskPlaneUnavailable=mask_reason,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),

@@ -879,6 +879,8 @@ class ViewImageResponse(BaseModel):
     window_info: WindowInfo = Field(alias="window_info")
     image_format: ImageFormat = Field(alias="imageFormat")
     view_id: str = Field(alias="viewId")
+    frame_id: str | None = Field(default=None, alias="frameId")
+    data_version: str | None = Field(default=None, alias="dataVersion")
     mpr_crosshair: MprCrosshairInfo | None = Field(default=None, alias="mpr_crosshair")
     mpr_cursor: MprCursorInfo | None = Field(default=None, alias="mprCursor")
     mpr_frame: MprFrameInfo | None = Field(default=None, alias="mprFrame")
@@ -914,6 +916,8 @@ class ViewHoverRequest(BaseModel):
     view_id: str = Field(alias="viewId")
     x: float = Field(ge=0.0, le=1.0)
     y: float = Field(ge=0.0, le=1.0)
+    frame_id: str | None = Field(default=None, alias="frameId")
+    data_version: str | None = Field(default=None, alias="dataVersion")
 
     model_config = {"populate_by_name": True}
 
@@ -926,6 +930,11 @@ class ViewHoverResponse(BaseModel):
     value_label: str | None = Field(default=None, alias="valueLabel")
     value_unit: str | None = Field(default=None, alias="valueUnit")
     display_text: str | None = Field(default=None, alias="displayText")
+    frame_id: str | None = Field(default=None, alias="frameId")
+    data_version: str | None = Field(default=None, alias="dataVersion")
+    mpr_revision: int | None = Field(default=None, alias="mprRevision")
+    fusion_revision: int | None = Field(default=None, alias="fusionRevision")
+    stale: bool = Field(default=False)
 
     model_config = {"populate_by_name": True}
 

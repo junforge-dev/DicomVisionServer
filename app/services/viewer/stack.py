@@ -183,6 +183,7 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
+        frame_id, data_version = self._build_remote_frame_identity(view, series, instance=instance)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 mtfPlane=_mtf_plane(instance, view.current_index, source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
@@ -190,6 +191,8 @@ class ViewerStackMixin:
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                frameId=frame_id,
+                dataVersion=data_version,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 petInfo=self._build_pet_info(
                     series,
@@ -345,12 +348,15 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
+        frame_id, data_version = self._build_remote_frame_identity(view, series, instance=instance)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=view.current_index, total=len(series.instances)),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                frameId=frame_id,
+                dataVersion=data_version,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 scaleBar=scale_bar,
                 mtfPlane=_mtf_plane(instance, view.current_index, cached.source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
