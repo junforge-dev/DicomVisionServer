@@ -113,3 +113,34 @@ class SliceFrameHeader(BaseModel):
     metadata: dict[str, Any]
 
     model_config = {"populate_by_name": True}
+
+
+class VolumeRequest(BaseModel):
+    protocol: Literal["volume-v1"] = "volume-v1"
+    series_id: str = Field(alias="seriesId", min_length=1)
+    max_bytes: int = Field(default=64 * 1024 * 1024, alias="maxBytes", ge=4096, le=256 * 1024 * 1024)
+    preferred_dtype: Literal["float32", "int16"] = Field(default="float32", alias="preferredDtype")
+
+    model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class VolumeHeader(BaseModel):
+    protocol: Literal["volume-v1"] = "volume-v1"
+    series_id: str = Field(alias="seriesId")
+    data_version: str = Field(alias="dataVersion")
+    byte_order: Literal["little"] = Field(default="little", alias="byteOrder")
+    dtype: Literal["float32", "int16"]
+    shape_kji: tuple[int, int, int] = Field(alias="shapeKji")
+    full_shape_kji: tuple[int, int, int] = Field(alias="fullShapeKji")
+    lod_stride_kji: tuple[int, int, int] = Field(alias="lodStrideKji")
+    kji_to_patient: Matrix4 = Field(alias="kjiToPatient")
+    patient_to_kji: Matrix4 = Field(alias="patientToKji")
+    frame_of_reference_uid: str | None = Field(default=None, alias="frameOfReferenceUid")
+    unit: str | None = None
+    rescale_slope: float = Field(default=1.0, alias="rescaleSlope")
+    rescale_intercept: float = Field(default=0.0, alias="rescaleIntercept")
+    monochrome1: bool = False
+    byte_length: int = Field(alias="byteLength", gt=0)
+    quantitative_full_res_required: bool = Field(alias="quantitativeFullResRequired")
+
+    model_config = {"populate_by_name": True}

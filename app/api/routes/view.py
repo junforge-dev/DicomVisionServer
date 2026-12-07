@@ -5,9 +5,10 @@ from fastapi.responses import Response
 
 from app.api.workspace import get_request_workspace_id
 from app.schemas.ramp import RampRequest, RampResponse, RampSourceRequest, RampSourceResponse, RampReferenceRequest, RampReferenceResponse
-from app.schemas.slice import CprExportCheck, CprHistoricalReferenceRequest, CprReferenceRequest, CprRequest, CprSourceRequest, SliceRequest
+from app.schemas.slice import CprExportCheck, CprHistoricalReferenceRequest, CprReferenceRequest, CprRequest, CprSourceRequest, SliceRequest, VolumeRequest
 from app.services.cpr_service import check_export_source, document_source, historical_reference, request_cpr, request_reference
 from app.services.slice_service import request_slice
+from app.services.volume_transfer_service import request_volume
 from app.schemas.view import (
     FusionRegistrationArtifactExportRequest,
     FusionRegistrationExportRequest,
@@ -40,6 +41,19 @@ def get_numeric_slice(
         content=frame.http_bytes(),
         media_type="application/vnd.dicomvision.slice-v1",
         headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id},
+    )
+
+
+@router.post("/volume", summary="Transfer a bounded KJI volume for Hybrid-Volume local reslicing")
+def get_numeric_volume(
+    payload: VolumeRequest,
+    workspace_id: str = Depends(get_request_workspace_id),
+) -> Response:
+    volume = request_volume(viewer_service, payload, workspace_id)
+    return Response(
+        content=volume.http_bytes(),
+        media_type="application/vnd.dicomvision.volume-v1",
+        headers={"Cache-Control": "no-store", "X-Volume-Data-Version": volume.header.data_version},
     )
 
 
