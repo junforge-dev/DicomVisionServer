@@ -383,7 +383,11 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
         metadata = _base_metadata(service, view, series, dataset, view.current_index, len(series.instances))
         # These are sampled source-image vertices, not editable spline controls.
         if series.presentation_states_by_sop_uid and int(getattr(dataset, "NumberOfFrames", 1) or 1) == 1:
-            states = series.presentation_states_by_sop_uid.get(metadata["sourceSopInstanceUid"], ())
+            source_sop_uid = metadata.get("sourceSopInstanceUid")
+            if source_sop_uid and source_sop_uid not in getattr(series, "ambiguous_sop_instance_uids", ()):
+                states = series.presentation_states_by_sop_uid.get(source_sop_uid, ())
+            else:
+                states = ()
             paths = [{"measurementId": m.measurement_id, "pixelPoints": [(p.x, p.y) for p in m.points],
                       "labelLines": list(m.label_lines)}
                      for state in states for m in state.measurements if m.tool_type == "polyline"]

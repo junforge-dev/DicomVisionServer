@@ -44,3 +44,25 @@ def test_two_lobes_do_not_bridge_the_dip():
 def test_unusable_profile_is_rejected(roi):
     with pytest.raises(ValueError):
         measure_ramp(roi, (1,1), "x", "half_height", 23)
+
+
+def test_anisotropic_spacing_xy_maps_cleanly_to_radforge_row_column():
+    sigma = 1 / math.tan(math.radians(23)) / math.sqrt(8 * math.log(2))
+    rx = measure_ramp(
+        np.tile(50 + 1000 * np.exp(-.5 * (((np.arange(101) - 50) * 0.2) / sigma) ** 2), (5, 1)),
+        (0.2, 0.5),
+        "x",
+        "gaussian",
+        23,
+    )
+    ry = measure_ramp(
+        np.tile(50 + 1000 * np.exp(-.5 * (((np.arange(101) - 50) * 0.5) / sigma) ** 2), (5, 1)).T,
+        (0.2, 0.5),
+        "y",
+        "gaussian",
+        23,
+    )
+    assert rx.spacing_mm == 0.2
+    assert ry.spacing_mm == 0.5
+    assert rx.thickness_mm == pytest.approx(1.0, rel=0.005)
+    assert ry.thickness_mm == pytest.approx(1.0, rel=0.005)

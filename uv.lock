@@ -525,6 +525,9 @@ dependencies = [
     { name = "python-gdcm" },
     { name = "python-multipart" },
     { name = "python-socketio" },
+    { name = "radforge-ai" },
+    { name = "radforge-core" },
+    { name = "radforge-pacs" },
     { name = "rarfile" },
     { name = "scipy" },
     { name = "uvicorn", extra = ["standard"] },
@@ -554,6 +557,9 @@ requires-dist = [
     { name = "python-gdcm", specifier = "==3.2.1" },
     { name = "python-multipart", specifier = ">=0.0.20,<1.0.0" },
     { name = "python-socketio", specifier = ">=5.11.0,<6.0.0" },
+    { name = "radforge-ai", editable = "../../../../qt-dicom-viewer/packages/radforge-ai" },
+    { name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" },
+    { name = "radforge-pacs", editable = "../../../../qt-dicom-viewer/packages/radforge-pacs" },
     { name = "rarfile", specifier = ">=4.2,<5.0.0" },
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0,<1.0.0" },
@@ -717,6 +723,23 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/01/ee/02a2c011bdab74c6fb3c75474d40b3052059d95df7e73351460c8588d963/h11-0.16.0.tar.gz", hash = "sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1", size = 101250, upload-time = "2025-04-24T03:35:25.427Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl", hash = "sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86", size = 37515, upload-time = "2025-04-24T03:35:24.344Z" },
+]
+
+[[package]]
+name = "highdicom"
+version = "0.28.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "pillow" },
+    { name = "pydicom" },
+    { name = "pyjpegls" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c9/bb/e369ff8f2481b4764fa6a6bde0a27a46644cf68a6d98d082bb38a732b26d/highdicom-0.28.2.tar.gz", hash = "sha256:15d51e7ccb0b1e5f7e3b40c7191f9996ec4af926bd306a7ad56bee33f46ce9ad", size = 1177174, upload-time = "2026-10-06T21:50:27.554Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/7b/2d8d9200e8be85247769d7a0b82fd41fddb2e2066dc414d7600a9c41f40e/highdicom-0.28.2-py3-none-any.whl", hash = "sha256:8864c7632e2c28c44ffaa3fe302d58cc68112b3b18a2b34e96e47252427cf6e4", size = 1115380, upload-time = "2026-10-06T21:50:24.588Z" },
 ]
 
 [[package]]
@@ -1490,6 +1513,41 @@ wheels = [
 ]
 
 [[package]]
+name = "pylibjpeg"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1a/39/51c543a27592f3e9a92a3769d4cb1ef675488b79a90fef56af9071358b07/pylibjpeg-2.1.0.tar.gz", hash = "sha256:2decda24982394533f16f1c6a17a6242f3391b95f69fac56c6a598a6b1362105", size = 22074, upload-time = "2025-09-01T23:08:23.662Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3c/31/86c111e81c113e74ac1b0afde27755088b2db394579370c893d252d9615a/pylibjpeg-2.1.0-py3-none-any.whl", hash = "sha256:25df9496a69e64e98c887fddee12a1271e275b5f74ba804f9bf98a08bb80993e", size = 25472, upload-time = "2025-09-01T23:08:22.28Z" },
+]
+
+[[package]]
+name = "pylibjpeg-openjpeg"
+version = "2.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4d/ed/f65377285d004afbae3a281d146080ff8e4d33672512a3e755d3dfc09c08/pylibjpeg_openjpeg-2.5.0.tar.gz", hash = "sha256:e0ea4d9e59820b02c8437121ae65cc28e98d9e9150f4a6967f2c3ba805e7f873", size = 2193220, upload-time = "2025-08-19T01:13:53.532Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2d/d7/8af2230d608f297dbca93c574474dee9e2ace37a02410abc7a7eaf537e02/pylibjpeg_openjpeg-2.5.0-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:bc62211da34bececc6f0c092fcce6cbe50548dff1c8a8ec0619d983fb3ab72fd", size = 485282, upload-time = "2025-08-19T01:13:28.614Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/80/a5906988f68dbc1923edb0938e110d890dd69a97ef593536bd4f9d64681b/pylibjpeg_openjpeg-2.5.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:ba9e6098a940e1944509d991ec624c13762972a57900b01edd07a69debb11bfe", size = 432465, upload-time = "2025-08-19T01:13:29.768Z" },
+    { url = "https://files.pythonhosted.org/packages/77/cf/ae6951bb29789e4ac1c4eb0a4afd097da2f055ea46bb599e1c8c63509581/pylibjpeg_openjpeg-2.5.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:86381a227628595ee89da90bb7ff58a79cb7b3e5ef11c75669cb757cb39ea28d", size = 1911268, upload-time = "2025-08-19T01:13:31.207Z" },
+    { url = "https://files.pythonhosted.org/packages/31/8c/2005b2f3953153a0bcde3339cb3f65546d5715418b92cc6ccd6c0613b0cd/pylibjpeg_openjpeg-2.5.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d7e8dd2e1d289d6d1cdc0e9b2df2021277052f72cdabe63771b0ca3ab3b6cc4b", size = 1965708, upload-time = "2025-08-19T01:13:33.141Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/8e/ba9b4d2f883d13d323c7dfc081c716e638ddb9a026e6819892f59d859673/pylibjpeg_openjpeg-2.5.0-cp313-cp313-win32.whl", hash = "sha256:8e8ae039f344729ff1d83fbf9ddf5ea92db9adc5ed5acda225ba95bfac386d2c", size = 300526, upload-time = "2025-08-19T01:13:34.817Z" },
+    { url = "https://files.pythonhosted.org/packages/83/1a/a32da70df35af6cef2f594aa8609397adf06ac4ed737bbec8ed58421cd8d/pylibjpeg_openjpeg-2.5.0-cp313-cp313-win_amd64.whl", hash = "sha256:c25f623299b853917857738500bafa0d1315fc1a7149822a7e27f4bb64cec0a9", size = 350631, upload-time = "2025-08-19T01:13:36.089Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/6f/7292aa5da7b453d79e253c34e931124bdb050e3e485f61b9b29b7edcbec4/pylibjpeg_openjpeg-2.5.0-cp314-cp314-macosx_10_13_x86_64.whl", hash = "sha256:b2005420bb1d80ab307a9273fc8ce3a6a4741b3084fc335a121bb4911f3d0efb", size = 484979, upload-time = "2025-08-19T01:13:37.309Z" },
+    { url = "https://files.pythonhosted.org/packages/95/a1/eb239a52e26eada0e49ac766236f7ca7401baa76d17e6d8ca7dab5b66cee/pylibjpeg_openjpeg-2.5.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:b15736717ff66486c26edb3723cd66513c62d1e6162616ed5a6819c2beeef5ea", size = 432630, upload-time = "2025-08-19T01:13:38.59Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/e4/22b21849a8a11207e26ee256edeb7f89e0abade771a28f165a93a59add28/pylibjpeg_openjpeg-2.5.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:aa9460039232945d3f21ae696dd763d14b18cfcf8b88ed70a99591b2e301b2a5", size = 1913461, upload-time = "2025-08-19T01:13:39.861Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/91/0686fcbde638cb3e1e5927b1b9d9f1f9c312ad5cee025888a83b84c36747/pylibjpeg_openjpeg-2.5.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:bdfe3786c6e2d0ecada2dcbbd2b4d07eecf7a91699b9f2c1bd49a1bd74a6ef5e", size = 1962813, upload-time = "2025-08-19T01:13:41.173Z" },
+    { url = "https://files.pythonhosted.org/packages/84/b3/33188ab5d5621e0f8de9e7403938f0603feb1157b83d681ff6f6ec51ae52/pylibjpeg_openjpeg-2.5.0-cp314-cp314-win32.whl", hash = "sha256:468d321a3573cf3ff4805bc3579eb4f4265288f95c307debeb4003098c07eb07", size = 309195, upload-time = "2025-08-19T01:13:42.805Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/8a/df1beeefc4d7eff22ef01a3ff5ad299ac9a5161fa7d3e194c0235df374c1/pylibjpeg_openjpeg-2.5.0-cp314-cp314-win_amd64.whl", hash = "sha256:29acaec90ba74b025df9eddd836eee06f31b0e20334759d07e8ca771e50b27ef", size = 361282, upload-time = "2025-08-19T01:13:44.074Z" },
+]
+
+[[package]]
 name = "pylibsrtp"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1708,6 +1766,64 @@ wheels = [
 ]
 
 [[package]]
+name = "radforge-ai"
+version = "0.1.0"
+source = { editable = "../../../../qt-dicom-viewer/packages/radforge-ai" }
+dependencies = [
+    { name = "radforge-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" }]
+
+[[package]]
+name = "radforge-core"
+version = "0.1.0"
+source = { editable = "../../../../qt-dicom-viewer/packages/radforge-core" }
+dependencies = [
+    { name = "highdicom" },
+    { name = "numpy" },
+    { name = "py7zr" },
+    { name = "pydicom" },
+    { name = "pyjpegls" },
+    { name = "pylibjpeg" },
+    { name = "pylibjpeg-openjpeg" },
+    { name = "python-gdcm" },
+    { name = "unrar2-cffi" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "highdicom", specifier = ">=0.28.1,<0.29" },
+    { name = "numpy", specifier = ">=2.4.3,<3" },
+    { name = "py7zr", specifier = ">=1.1.3" },
+    { name = "pydicom", specifier = "==3.0.2" },
+    { name = "pyjpegls", specifier = "==1.5.1" },
+    { name = "pylibjpeg", specifier = "==2.1.0" },
+    { name = "pylibjpeg-openjpeg", specifier = "==2.5.0" },
+    { name = "python-gdcm", specifier = "==3.2.1" },
+    { name = "scipy", marker = "extra == 'qa'", specifier = ">=1.14" },
+    { name = "unrar2-cffi", specifier = "==0.5.0" },
+    { name = "vtk", marker = "extra == 'vtk'", specifier = ">=9.5" },
+]
+provides-extras = ["qa", "vtk"]
+
+[[package]]
+name = "radforge-pacs"
+version = "0.1.0"
+source = { editable = "../../../../qt-dicom-viewer/packages/radforge-pacs" }
+dependencies = [
+    { name = "pynetdicom" },
+    { name = "radforge-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pynetdicom", specifier = "==3.0.4" },
+    { name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" },
+]
+
+[[package]]
 name = "rarfile"
 version = "4.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1828,6 +1944,32 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/55/e3/70399cb7dd41c10ac53367ae42139cf4b1ca5f36bb3dc6c9d33acdb43655/typing_inspection-0.4.2.tar.gz", hash = "sha256:ba561c48a67c5958007083d386c3295464928b01faa735ab8547c5692e87f464", size = 75949, upload-time = "2025-10-01T02:14:41.687Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/dc/9b/47798a6c91d8bdb567fe2698fe81e0c6b7cb7ef4d13da4114b41d239f65d/typing_inspection-0.4.2-py3-none-any.whl", hash = "sha256:4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7", size = 14611, upload-time = "2025-10-01T02:14:40.154Z" },
+]
+
+[[package]]
+name = "unrar2-cffi"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/12/e2/da7af34f34dd4c9baa92253266a153c3b2b479a07fde56cd620c732617fe/unrar2_cffi-0.5.0.tar.gz", hash = "sha256:5d2fc0e8629792a1df0cdfa518411039493caae1a235b506940170d069e5d725", size = 287361, upload-time = "2026-06-06T23:51:49.286Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/df/5e/1364b1387178967c5b743cde5d5fcb44335a8d2bcbbc60cb4d692a7974e1/unrar2_cffi-0.5.0-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:97ba7510ebdb24a248294d6f34129aa91e25e3e2e62169ef132e145c53364919", size = 200402, upload-time = "2026-06-06T23:51:25.962Z" },
+    { url = "https://files.pythonhosted.org/packages/90/29/435252c60ff16b03575ccff078897e06edc436f8a2b4f09822f456d5203f/unrar2_cffi-0.5.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:5c2cef1e256f4b0d2472239ba4f86a5640e51ab7d89571d5277b568eeacad661", size = 192674, upload-time = "2026-06-06T23:51:27.254Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/8f/0576fff66e73f2e87c3921d4f93a3128487db9f3a466f5a51e522016dc8d/unrar2_cffi-0.5.0-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:61b912bc826481fc1ee4de152c6a79732a41b7fa2c486ebcf438a53522b71757", size = 246056, upload-time = "2026-06-06T23:51:28.553Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/56/359e679a6acd045cfb2af7242861e6540f29ee7fb77be7882a5c3dc842dd/unrar2_cffi-0.5.0-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:1e1e2b071f4f6f0be541d8297c89a88439f80507fb95ddaf13cad694ff1b031c", size = 1282751, upload-time = "2026-06-06T23:51:30.308Z" },
+    { url = "https://files.pythonhosted.org/packages/be/f1/7ceac0b49ba1c8f43b293c9edeb8c99d7551f648dfb29e8739cd66274d1d/unrar2_cffi-0.5.0-cp313-cp313-win_amd64.whl", hash = "sha256:4b3347a99f5291005333ab08ad760499af48a6ca9bdfc02621513d902fdb7e08", size = 425083, upload-time = "2026-06-06T23:51:31.898Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/44/835b384dd00ff20af76f3b7240bd243e27d66cc89455ccaeb36622133175/unrar2_cffi-0.5.0-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:053bf6fce04cc6cb617e6e6f7dc472186a87c6400ba6182a221b8be1e56f0ae2", size = 200704, upload-time = "2026-06-06T23:51:33.706Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/2e/801eaab54c8dd749c40280a0b68782b988d34a0e053efc9f2fb8a6e787ac/unrar2_cffi-0.5.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:e8d7cf40090bb30efafe470b8bdb1634fc69190e2b21539e56061f44f7774006", size = 192665, upload-time = "2026-06-06T23:51:35.201Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/6b/2cdeaf50092d721ebba9cc568d0b468767675d5c9c6bf56ad92b1393e4c7/unrar2_cffi-0.5.0-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:dd070ac108466623f600d0e8b9a0e6e0eb919b43af33dbda98dba911bd20f55c", size = 246052, upload-time = "2026-06-06T23:51:36.905Z" },
+    { url = "https://files.pythonhosted.org/packages/98/9a/917997be513bc1b7c651390246a9c1fee800ba79e742740e08c9ad776d7d/unrar2_cffi-0.5.0-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:4bf8f4c36aab6ca188a407f7fee0da734f1fd16748fe7ebcd16ad4f71455efaf", size = 1282779, upload-time = "2026-06-06T23:51:38.38Z" },
+    { url = "https://files.pythonhosted.org/packages/12/de/eedc0d0425c59552229d64913286efa8089023bc065cd180f8ebc9684778/unrar2_cffi-0.5.0-cp314-cp314-win_amd64.whl", hash = "sha256:0751116790f53203cc8b184df9430d7502caf8d37a3f6643d437657315c3d6e6", size = 437731, upload-time = "2026-06-06T23:51:40.162Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/da/2adf2fdf768e1f3dad1699953bae93debb1131dbefcc32b8fb9948a44be8/unrar2_cffi-0.5.0-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:29012cd7d7bf9add5dce5daa56506e1a78acadcbe6a00ef2dce01581801479df", size = 200969, upload-time = "2026-06-06T23:51:41.726Z" },
+    { url = "https://files.pythonhosted.org/packages/10/e2/edb3be5b1bb9861771096640920306c4f41ff052976c44be4b62984629bf/unrar2_cffi-0.5.0-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:60dddb5f418e6dd4e12314f2e9941003670ddaecc4d7d22da6865a91901e394d", size = 192967, upload-time = "2026-06-06T23:51:43.133Z" },
+    { url = "https://files.pythonhosted.org/packages/89/8a/684d5abf19f518bc20359c13541cb2cc2a7fa97ab7755e4a55e7c59880bf/unrar2_cffi-0.5.0-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:aa81bf8150a8c50292b9e456528241ed8f3e9c025da7dba42782f5b26665763e", size = 252075, upload-time = "2026-06-06T23:51:44.676Z" },
+    { url = "https://files.pythonhosted.org/packages/43/ca/a34439c1f3202487b8829a5b941c6e611c97b6e6530f31b1a81bd9426226/unrar2_cffi-0.5.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:075ad64661a3232fc21f92bb3f90cbe67825a44e5f957c546060706fd5a53897", size = 1289028, upload-time = "2026-06-06T23:51:46.252Z" },
+    { url = "https://files.pythonhosted.org/packages/72/49/9b94fc2594cf119830465187be60d858b30cdc622b0a769c3eeaaed52c5c/unrar2_cffi-0.5.0-cp314-cp314t-win_amd64.whl", hash = "sha256:b3dfb7f1dfdddbe26101b043f75a891f455a69542779160d3d74822d7da2fe4b", size = 438060, upload-time = "2026-06-06T23:51:47.783Z" },
 ]
 
 [[package]]

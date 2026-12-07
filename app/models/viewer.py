@@ -53,6 +53,8 @@ class InstanceRecord:
     registered_stamp: FileStamp | None = field(default=None, repr=False, compare=False)
     frame_of_reference_uid: str | None = None
     gated_ct_source: GatedCTSource | None = None
+    media_storage_sop_instance_uid: str | None = None
+    instance_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,7 @@ class SeriesRecord:
     volume_cache_key: str | None = None
     instances: list[InstanceRecord] = field(default_factory=list)
     presentation_states_by_sop_uid: dict[str, list[PresentationStateRecord]] = field(default_factory=dict)
+    ambiguous_sop_instance_uids: set[str] = field(default_factory=set)
     source_lease: UploadLease | None = field(default=None, repr=False, compare=False)
 
 

@@ -167,3 +167,89 @@ def test_load_folder_registers_unattached_gsps_as_dicom_document_series(tmp_path
     finally:
         series_registry.clear()
         dicom_cache.clear()
+
+
+def test_duplicate_sop_instance_uid_blocks_gsps_attachment_and_structured_export(tmp_path: Path) -> None:
+    from app.services.viewer_service import viewer_service
+
+    series_registry.clear()
+    dicom_cache.clear()
+    try:
+        def _write_valid_slice(path: Path, sop_uid: str, study_uid: str, series_uid: str, instance_num: int) -> Dataset:
+            file_meta = FileMetaDataset()
+            file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+            file_meta.MediaStorageSOPInstanceUID = generate_uid()
+            file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+            file_meta.ImplementationClassUID = generate_uid()
+            ds = FileDataset(str(path), {}, file_meta=file_meta, preamble=b"\0" * 128)
+            ds.PatientName = "GSPS^Tester"
+            ds.PatientID = "patient-001"
+            ds.StudyDate = "20260527"
+            ds.StudyTime = "101112"
+            ds.StudyInstanceUID = study_uid
+            ds.SeriesInstanceUID = series_uid
+            ds.SOPClassUID = SecondaryCaptureImageStorage
+            ds.SOPInstanceUID = sop_uid
+            ds.SeriesDescription = "GSPS Source"
+            ds.Modality = "OT"
+            ds.InstanceNumber = instance_num
+            ds.Rows = 4
+            ds.Columns = 4
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.PixelRepresentation = 0
+            ds.BitsStored = 16
+            ds.BitsAllocated = 16
+            ds.HighBit = 15
+            ds.PixelData = np.full((4, 4), instance_num * 10, dtype=np.uint16).tobytes()
+            ds.save_as(str(path), enforce_file_format=True)
+            return ds
+
+        shared_sop_uid = generate_uid()
+        study_uid = generate_uid()
+        series_uid = generate_uid()
+        ds1 = _write_valid_slice(tmp_path / "slice1.dcm", shared_sop_uid, study_uid, series_uid, 1)
+        _write_valid_slice(tmp_path / "slice2.dcm", shared_sop_uid, study_uid, series_uid, 2)
+
+        _create_gsps(tmp_path / "shared-presentation-state.dcm", ds1)
+
+        load_response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+        image_summary = next(item for item in load_response.series_list if item.is_image_series)
+        gsps_summary = next(item for item in load_response.series_list if item.standard_object_type == "DICOM_GSPS")
+        assert image_summary.instance_count == 2
+        assert gsps_summary.instance_count == 1
+
+        image_series = series_registry.get(image_summary.series_id)
+        assert shared_sop_uid in image_series.ambiguous_sop_instance_uids
+        assert shared_sop_uid not in image_series.presentation_states_by_sop_uid
+
+        view = ViewRecord(
+            view_id="dup-view",
+            series_id=image_series.series_id,
+            view_type="Stack",
+            current_index=0,
+            width=256,
+            height=512,
+        )
+        from app.services.view_registry import view_registry
+        view_registry._view_by_id[view.view_id] = view
+        try:
+            overlays = ViewExportOverlaysPayload(
+                measurements=[
+                    ViewExportMeasurementOverlayPayload(
+                        measurementId="m-dup",
+                        toolType="line",
+                        points=[ViewExportPointPayload(x=0.0, y=0.0), ViewExportPointPayload(x=1.0, y=1.0)],
+                        labelLines=["10.0 mm"],
+                    )
+                ]
+            )
+            for fmt in ("dicom-gsps", "dicom-sr"):
+                with pytest.raises(HTTPException) as exc_info:
+                    viewer_service.export_view_by_id(view.view_id, fmt, overlays=overlays)
+                assert exc_info.value.status_code == 409
+        finally:
+            view_registry._view_by_id.pop(view.view_id, None)
+    finally:
+        series_registry.clear()
+        dicom_cache.clear()

@@ -144,3 +144,54 @@ def test_scan_header_reads_only_fields_needed_for_series_grouping(tmp_path: Path
     assert header.SeriesInstanceUID == "1.2.3"
     assert header.Modality == "CT"
     assert "InstitutionName" not in header
+
+
+def test_duplicate_sop_instance_uids_are_both_preserved_and_flagged(tmp_path: Path) -> None:
+    import numpy as np
+    from app.schemas.dicom import LoadFolderRequest
+    from app.services.series_registry import series_registry
+    from app.services.dicom_cache import dicom_cache
+
+    series_registry.clear()
+    dicom_cache.clear()
+    try:
+        study_uid = generate_uid()
+        series_uid = generate_uid()
+        shared_sop_uid = generate_uid()
+        for idx, z_pos in enumerate((0.0, 5.0), start=1):
+            path = tmp_path / f"slice_{idx}.dcm"
+            file_meta = FileMetaDataset()
+            file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+            file_meta.MediaStorageSOPInstanceUID = generate_uid()
+            file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+            dataset = FileDataset(str(path), {}, file_meta=file_meta, preamble=b"\0" * 128)
+            dataset.StudyInstanceUID = study_uid
+            dataset.SeriesInstanceUID = series_uid
+            dataset.SOPClassUID = SecondaryCaptureImageStorage
+            dataset.SOPInstanceUID = shared_sop_uid
+            dataset.Modality = "CT"
+            dataset.InstanceNumber = idx
+            dataset.Rows = 4
+            dataset.Columns = 4
+            dataset.SamplesPerPixel = 1
+            dataset.PhotometricInterpretation = "MONOCHROME2"
+            dataset.BitsAllocated = 16
+            dataset.BitsStored = 16
+            dataset.HighBit = 15
+            dataset.PixelRepresentation = 0
+            dataset.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            dataset.ImagePositionPatient = [0.0, 0.0, z_pos]
+            dataset.PixelData = np.full((4, 4), idx * 10, dtype=np.uint16).tobytes()
+            dataset.save_as(path, enforce_file_format=True)
+
+        response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+        assert len(response.series_list) == 1
+        summary = response.series_list[0]
+        assert summary.instance_count == 2
+        series = series_registry.get(summary.series_id)
+        assert len(series.instances) == 2
+        assert len({inst.instance_key for inst in series.instances}) == 2
+        assert shared_sop_uid in series.ambiguous_sop_instance_uids
+    finally:
+        series_registry.clear()
+        dicom_cache.clear()

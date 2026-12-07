@@ -1205,8 +1205,11 @@ class ViewerInteractionMixin:
     ) -> tuple[PresentationMeasurementRecord, ...]:
         if not instance.sop_instance_uid:
             return ()
+        sop_uid = str(instance.sop_instance_uid)
+        if sop_uid in getattr(series, "ambiguous_sop_instance_uids", ()):
+            return ()
 
-        presentation_states = series.presentation_states_by_sop_uid.get(str(instance.sop_instance_uid), [])
+        presentation_states = series.presentation_states_by_sop_uid.get(sop_uid, [])
         return tuple(
             measurement
             for presentation_state in presentation_states
@@ -1220,8 +1223,11 @@ class ViewerInteractionMixin:
     ) -> tuple[PresentationAnnotationRecord, ...]:
         if not instance.sop_instance_uid:
             return ()
+        sop_uid = str(instance.sop_instance_uid)
+        if sop_uid in getattr(series, "ambiguous_sop_instance_uids", ()):
+            return ()
 
-        presentation_states = series.presentation_states_by_sop_uid.get(str(instance.sop_instance_uid), [])
+        presentation_states = series.presentation_states_by_sop_uid.get(sop_uid, [])
         return tuple(
             annotation
             for presentation_state in presentation_states

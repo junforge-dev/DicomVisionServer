@@ -4,9 +4,14 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
+from radforge_core.bead_mtf import (
+    MtfSupportError,
+    analyze_point_source_mtf,
+    correct_direct_lsf,
+    lsf_fwhm,
+)
+from radforge_core.errors import RadForgeError, error_code
 from scipy import ndimage
-from app.services.mtf_tukey import weighted_source
-from app.services.mtf_gaussian import fit_axis, has_negative_lobe
 from app.schemas.mtf_sensitivity import MtfSensitivityAxis, MtfSensitivityRow
 
 MtfMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
@@ -79,77 +84,35 @@ class MtfAnalyzer:
             raise ValueError("MTF ROI contains non-finite pixel values")
 
         dx, dy = MtfAnalyzer._normalize_spacing(spacing_xy)
-        direct = method != "legacy"
-        diagnostics: list[MtfQualityWarning] = []
-        if method == "tukey_fft":
-            source = weighted_source(roi_array,source_bounds,context,check_stability=check_stability)
-            if np.prod([MtfAnalyzer._next_fft_size(n) for n in source.signal.shape]) > 4_194_304:
-                raise ValueError("Weighted MTF integration exceeds the supported FFT grid.")
-            prepared = _PreparedRoi(source.signal,source.signal,source.polarity,source.amplitude,0.,source.noise,False)
-            center_y,center_x = source.peak
-            for condition,code,msg in (
-                (source.expanded,"tukey-expanded","Background was extended into real image pixels around the original source."),
-                (source.neighbor,"tukey-neighbor","Another substantial peak may contribute within the integration window."),
-                (source.taper_signal,"tukey-taper-signal","The integration taper contains substantial signal.")):
-                if condition:
-                    diagnostics.append(MtfQualityWarning(code,msg))
-        else:
-            prepared = MtfAnalyzer._prepare_direct_roi(roi_array) if direct else MtfAnalyzer._prepare_roi(roi_array)
-            center_y, center_x = MtfAnalyzer._find_bead_center(prepared.detection_signal, source_bounds)
+        if method != "legacy":
+            return MtfAnalyzer._analyze_radforge_roi(
+                roi_array,
+                dx=dx,
+                dy=dy,
+                source_bounds=source_bounds,
+                method=method,
+                context=context,
+                check_stability=check_stability,
+            )
+
+        direct = False
+        prepared = MtfAnalyzer._prepare_roi(roi_array)
+        center_y, center_x = MtfAnalyzer._find_bead_center(prepared.detection_signal, source_bounds)
 
         lsf_w = np.sum(prepared.psf, axis=0)
         lsf_h = np.sum(prepared.psf, axis=1)
-        if method in ("direct_fft","gaussian"):
-            raw_w, raw_h = lsf_w, lsf_h
-            lsf_w, lsf_h = MtfAnalyzer._direct_lsf(raw_w), MtfAnalyzer._direct_lsf(raw_h)
-            for axis, raw, corrected in (("W", raw_w, lsf_w), ("H", raw_h, lsf_h)):
-                peak = float(raw.max())
-                if max(abs(raw[0]), abs(raw[-1])) > .05 * peak:
-                    diagnostics.append(MtfQualityWarning(f"profile-edge-{axis.lower()}",
-                        f"{axis}: signal at the profile edge exceeds 5% of its peak. Check ROI support."))
-                if np.max(np.abs(raw - corrected)) > .10 * corrected.max():
-                    diagnostics.append(MtfQualityWarning(f"profile-baseline-{axis.lower()}",
-                        f"{axis}: projected baseline correction exceeds 10% of the corrected peak."))
         fwhm_w_pixels = MtfAnalyzer._calculate_fwhm(lsf_w, direct=direct)
         fwhm_h_pixels = MtfAnalyzer._calculate_fwhm(lsf_h, direct=direct)
 
-        if method == "gaussian":
-            # Direct preparation divides the PSF by signed DC; scale noise into those same units.
-            noise = prepared.background_residual_std * prepared.psf.max() / prepared.signal_peak
-            fallback = [MtfQualityWarning(f"gaussian-fallback-{name.lower()}",
-                f"{name}: negative sidelobe near the main peak. Using Tukey-weighted FFT for both axes.")
-                for name,profile,width,n in (("W",lsf_w,fwhm_w_pixels,roi_array.shape[0]),
-                                              ("H",lsf_h,fwhm_h_pixels,roi_array.shape[1]))
-                if has_negative_lobe(profile,width,noise*np.sqrt(n))]
-            if fallback:
-                try:
-                    weighted = MtfAnalyzer.analyze_roi(roi_array,spacing_xy=spacing_xy,source_bounds=source_bounds,
-                                                       method="tukey_fft",context=context,check_stability=check_stability)
-                except ValueError as exc:
-                    raise ValueError(f"Gaussian sidelobe fallback to Tukey FFT failed: {exc}") from exc
-                return replace(weighted,quality_warnings=(*fallback,*weighted.quality_warnings))
-            w,h = fit_axis(lsf_w,dx),fit_axis(lsf_h,dy)
-            for name,profile,axis in (("W",lsf_w,w),("H",lsf_h,h)):
-                if axis.quality<.9:
-                    diagnostics.append(MtfQualityWarning(f"gaussian-poor-fit-{name.lower()}",
-                        f"{name}: low Gaussian fit quality (R²={axis.quality:.3f})."))
-                if profile.min()<-.05*profile.max():
-                    diagnostics.append(MtfQualityWarning(f"gaussian-negative-{name.lower()}",
-                        f"{name}: negative signal is not represented by the Gaussian fit."))
-            frequencies = values = np.empty(0)
-            mtf50 = mtf10 = None
-            frequencies_w,values_w,mtf50_w,mtf10_w,fwhm_w_pixels = w.frequency,w.response,w.f50,w.f10,w.fwhm_pixels
-            frequencies_h,values_h,mtf50_h,mtf10_h,fwhm_h_pixels = h.frequency,h.response,h.f50,h.f10,h.fwhm_pixels
-        else:
-            frequencies, values = MtfAnalyzer._psf_to_radial_mtf(prepared.psf, dx=dx, dy=dy)
-            frequencies_w, values_w = MtfAnalyzer._lsf_to_mtf(lsf_w, spacing=dx, direct=direct)
-            frequencies_h, values_h = MtfAnalyzer._lsf_to_mtf(lsf_h, spacing=dy, direct=direct)
-            mtf50 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.5)
-            mtf10 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.1)
-            mtf50_w = MtfAnalyzer._find_frequency_at(frequencies_w, values_w, 0.5)
-            mtf10_w = MtfAnalyzer._find_frequency_at(frequencies_w, values_w, 0.1)
-            mtf50_h = MtfAnalyzer._find_frequency_at(frequencies_h, values_h, 0.5)
-            mtf10_h = MtfAnalyzer._find_frequency_at(frequencies_h, values_h, 0.1)
+        frequencies, values = MtfAnalyzer._psf_to_radial_mtf(prepared.psf, dx=dx, dy=dy)
+        frequencies_w, values_w = MtfAnalyzer._lsf_to_mtf(lsf_w, spacing=dx, direct=direct)
+        frequencies_h, values_h = MtfAnalyzer._lsf_to_mtf(lsf_h, spacing=dy, direct=direct)
+        mtf50 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.5)
+        mtf10 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.1)
+        mtf50_w = MtfAnalyzer._find_frequency_at(frequencies_w, values_w, 0.5)
+        mtf10_w = MtfAnalyzer._find_frequency_at(frequencies_w, values_w, 0.1)
+        mtf50_h = MtfAnalyzer._find_frequency_at(frequencies_h, values_h, 0.5)
+        mtf10_h = MtfAnalyzer._find_frequency_at(frequencies_h, values_h, 0.1)
 
         warnings: list[MtfQualityWarning] = [
             MtfQualityWarning(
@@ -166,7 +129,6 @@ class MtfAnalyzer:
                 code="multiple-threshold-crossings",
                 message="Multiple downward threshold crossings; MTF50/10 use the first downward crossing.",
             ))
-        warnings.extend(diagnostics)
         if prepared.used_positive_component_fallback:
             warnings.append(
                 MtfQualityWarning(
@@ -248,7 +210,7 @@ class MtfAnalyzer:
             ("mtf50-h-beyond-nyquist", "MTF50-H", mtf50_h),
             ("mtf10-h-beyond-nyquist", "MTF10-H", mtf10_h),
         )
-        for code, label, value in (thresholds[2:] if method=="gaussian" else thresholds):
+        for code, label, value in thresholds:
             if value is None:
                 warnings.append(
                     MtfQualityWarning(
@@ -257,19 +219,11 @@ class MtfAnalyzer:
                     )
                 )
 
-        sensitivity=None
-        if method=="tukey_fft" and check_stability:
-            sensitivity=[MtfSensitivityRow(variant="baseline110",
-                w=MtfSensitivityAxis(mtf50=mtf50_w,mtf10=mtf10_w),h=MtfSensitivityAxis(mtf50=mtf50_h,mtf10=mtf10_h))]
-            for name,profiles in source.comparisons:
-                sample_w,sample_h=(MtfAnalyzer._comparison_axis(profile,spacing) for profile,spacing in zip(profiles,(dx,dy))) if profiles is not None else (
-                    MtfSensitivityAxis(error="background"),MtfSensitivityAxis(error="background"))
-                sensitivity.append(MtfSensitivityRow(variant=name,w=sample_w,h=sample_h))
         peak_value = float(np.min(roi_array) if prepared.polarity < 0 else np.max(roi_array))
         return MtfAnalysisResult(
-            sensitivity=sensitivity,
+            sensitivity=None,
             actual_method=method,
-            fit_quality=(w.quality,h.quality) if method=="gaussian" else None,
+            fit_quality=None,
             frequencies=frequencies,
             values=values,
             frequencies_w=frequencies_w,
@@ -291,8 +245,216 @@ class MtfAnalyzer:
             fwhm_w=None if fwhm_w_pixels is None else fwhm_w_pixels * dx,
             fwhm_h=None if fwhm_h_pixels is None else fwhm_h_pixels * dy,
             quality_warnings=tuple(warnings),
-            support_xy=source.support_yx[::-1] if method=="tukey_fft" else None,
-            context_shape=source.context_shape if method=="tukey_fft" else None,
+            support_xy=None,
+            context_shape=None,
+        )
+
+    @staticmethod
+    def _translate_radforge_error(exc: ValueError, *, method: MtfMethod) -> ValueError:
+        key = error_code(exc)
+        if key == "mtf.sourceOutsideBounds":
+            return ValueError("The detected point source is outside the selected ROI.")
+        if key in {
+            "mtf.roiSupportIncomplete",
+            "mtf.imageSupportIncomplete",
+            "mtf.roiIncomplete",
+            "mtf.supportNotConverged",
+        }:
+            return ValueError("Insufficient real background around the selected MTF source.")
+        if key == "text.0253" and method == "direct_fft":
+            return ValueError("Direct FFT requires positive, stable signed DC after background subtraction.")
+        if key == "text.0237":
+            return ValueError("MTF ROI produced an invalid zero-frequency response")
+        if key == "text.0243":
+            return ValueError("Gaussian LSF fit did not converge.")
+        if isinstance(exc, RadForgeError):
+            return ValueError(str(exc))
+        return exc
+
+    @staticmethod
+    def _analyze_radforge_roi(
+        roi_array: np.ndarray,
+        *,
+        dx: float,
+        dy: float,
+        source_bounds: tuple[int, int, int, int] | None,
+        method: MtfMethod,
+        context: tuple[np.ndarray, int, int] | None,
+        check_stability: bool,
+    ) -> MtfAnalysisResult:
+        radforge_context = None if context is None else (context[0], (context[1], context[2]))
+        try:
+            result, details = analyze_point_source_mtf(
+                roi_array,
+                row_spacing=dy,
+                column_spacing=dx,
+                context=radforge_context,
+                analysis_method=method,
+                check_stability=check_stability,
+                include_baseline_in_sensitivity=True,
+                source_bounds=source_bounds,
+                allow_negative_polarity=True,
+            )
+        except ValueError as exc:
+            raise MtfAnalyzer._translate_radforge_error(exc, method=method) from exc
+
+        actual_method: MtfMethod = result.analysis_method  # type: ignore[assignment]
+        center_x, center_y = details.center_xy
+        frequencies_w = np.asarray(result.x.frequency, dtype=np.float64)
+        values_w = np.asarray(result.x.mtf, dtype=np.float64)
+        frequencies_h = np.asarray(result.y.frequency, dtype=np.float64)
+        values_h = np.asarray(result.y.mtf, dtype=np.float64)
+        mtf50_w, mtf10_w = result.x.mtf50, result.x.mtf10
+        mtf50_h, mtf10_h = result.y.mtf50, result.y.mtf10
+
+        if actual_method == "gaussian":
+            frequencies = np.empty(0, dtype=np.float64)
+            values = np.empty(0, dtype=np.float64)
+            mtf50 = mtf10 = None
+        else:
+            psf = details.prepared_psf
+            if psf is not None:
+                frequencies, values = MtfAnalyzer._psf_to_radial_mtf(psf, dx=dx, dy=dy)
+                mtf50 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.5)
+                mtf10 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.1)
+            else:
+                frequencies = np.empty(0, dtype=np.float64)
+                values = np.empty(0, dtype=np.float64)
+                mtf50 = mtf10 = None
+
+        warnings: list[MtfQualityWarning] = [
+            MtfQualityWarning(
+                code="source-size-uncorrected",
+                message="Finite point-source size correction was not applied.",
+            )
+        ]
+        seen_codes = {"source-size-uncorrected"}
+
+        def add_warning(code: str, message: str) -> None:
+            if code not in seen_codes:
+                seen_codes.add(code)
+                warnings.append(MtfQualityWarning(code=code, message=message))
+
+        for item in (*result.warnings, *result.notes):
+            key = getattr(item, "key", None) or ""
+            vals = getattr(item, "values", {}) or {}
+            if key == "mtf.autoWeighted":
+                dirs = str(vals.get("directions", ""))
+                if "X" in dirs:
+                    add_warning("gaussian-fallback-w", "W: negative sidelobe near the main peak. Using Tukey-weighted FFT for both axes.")
+                if "Y" in dirs:
+                    add_warning("gaussian-fallback-h", "H: negative sidelobe near the main peak. Using Tukey-weighted FFT for both axes.")
+            elif key == "mtf.backgroundExpanded":
+                add_warning("tukey-expanded", "Background was extended into real image pixels around the original source.")
+            elif key == "mtf.additionalPeak":
+                add_warning("tukey-neighbor", "Another substantial peak may contribute within the integration window.")
+            elif key == "mtf.windowSignal":
+                add_warning("tukey-taper-signal", "The integration taper contains substantial signal.")
+            elif key == "text.0239":
+                add_warning("multiple-threshold-crossings", "Multiple downward threshold crossings; MTF50/10 use the first downward crossing.")
+            elif key == "text.0240":
+                axis = "w" if str(vals.get("value1", "X")).upper() == "X" else "h"
+                add_warning(f"profile-edge-{axis}", f"{axis.upper()}: signal at the profile edge exceeds 5% of its peak. Check ROI support.")
+            elif key == "mtf.baselineCorrected":
+                axis = "w" if str(vals.get("direction", "X")).upper() == "X" else "h"
+                add_warning(f"profile-baseline-{axis}", f"{axis.upper()}: projected baseline correction exceeds 10% of the corrected peak.")
+            elif key == "text.0245":
+                axis = "w" if str(vals.get("value1", "X")).upper() == "X" else "h"
+                add_warning(f"gaussian-poor-fit-{axis}", f"{axis.upper()}: low Gaussian fit quality (R²={vals.get('value2', '')}).")
+            elif key == "mtf.gaussianNegative":
+                axis = "w" if str(vals.get("direction", "X")).upper() == "X" else "h"
+                add_warning(f"gaussian-negative-{axis}", f"{axis.upper()}: negative signal is not represented by the Gaussian fit.")
+            elif key == "text.0242":
+                axis = "w" if str(vals.get("value1", "X")).upper() == "X" else "h"
+                add_warning(f"fwhm-{axis}-incomplete", f"FWHM-{axis.upper()} could not be measured because both half-height crossings are not inside the ROI.")
+            elif key == "text.0254":
+                add_warning("low-snr", "Estimated point-source SNR is low; use a larger or cleaner ROI.")
+
+        if roi_array.shape[0] < 21 or roi_array.shape[1] < 21:
+            add_warning("roi-small", "The ROI is smaller than 21 x 21 pixels; frequency estimates may be unstable.")
+        if result.x.fwhm is None:
+            add_warning("fwhm-w-incomplete", "FWHM-W could not be measured because both half-height crossings are not inside the ROI.")
+        if result.y.fwhm is None:
+            add_warning("fwhm-h-incomplete", "FWHM-H could not be measured because both half-height crossings are not inside the ROI.")
+
+        fwhm_w_pixels = None if result.x.fwhm is None else result.x.fwhm / dx
+        fwhm_h_pixels = None if result.y.fwhm is None else result.y.fwhm / dy
+        measurable_fwhm = [v for v in (fwhm_w_pixels, fwhm_h_pixels) if v is not None]
+        required_margin = max(4.0, 1.5 * max(measurable_fwhm, default=0.0))
+        edge_distance = min(
+            center_x,
+            center_y,
+            roi_array.shape[1] - 1.0 - center_x,
+            roi_array.shape[0] - 1.0 - center_y,
+        )
+        if edge_distance < required_margin:
+            add_warning("point-near-roi-edge", "The point source is too close to an ROI edge for a reliable full PSF measurement.")
+
+        thresholds = (
+            ("mtf50-beyond-nyquist", "Radial MTF50", mtf50),
+            ("mtf10-beyond-nyquist", "Radial MTF10", mtf10),
+            ("mtf50-w-beyond-nyquist", "MTF50-W", mtf50_w),
+            ("mtf10-w-beyond-nyquist", "MTF10-W", mtf10_w),
+            ("mtf50-h-beyond-nyquist", "MTF50-H", mtf50_h),
+            ("mtf10-h-beyond-nyquist", "MTF10-H", mtf10_h),
+        )
+        for code, label, value in (thresholds[2:] if actual_method == "gaussian" else thresholds):
+            if value is None:
+                add_warning(code, f"{label} remains above its threshold at Nyquist.")
+
+        sensitivity = None
+        if actual_method == "tukey_fft" and check_stability:
+            def map_sample(sample) -> MtfSensitivityAxis:
+                if not sample.error:
+                    return MtfSensitivityAxis(mtf50=sample.mtf50, mtf10=sample.mtf10)
+                err_key = getattr(sample.error, "key", None) or str(sample.error)
+                err_kind = "background" if err_key.startswith("mtf.") or "background" in err_key.lower() else "spectrum"
+                return MtfSensitivityAxis(error=err_kind)
+
+            sensitivity = [
+                MtfSensitivityRow(
+                    variant=sx.variant,  # type: ignore[arg-type]
+                    w=map_sample(sx),
+                    h=map_sample(sy),
+                )
+                for sx, sy in zip(result.x.sensitivity, result.y.sensitivity, strict=True)
+            ]
+
+        support_xy = None
+        if result.sampling is not None:
+            support_xy = (
+                result.sampling.background_half_size[0] / 6.0,
+                result.sampling.background_half_size[1] / 6.0,
+            )
+
+        peak_value = float(np.min(roi_array) if details.polarity < 0 else np.max(roi_array))
+        return MtfAnalysisResult(
+            sensitivity=sensitivity,
+            actual_method=actual_method,
+            fit_quality=details.fit_quality,
+            frequencies=frequencies,
+            values=values,
+            frequencies_w=frequencies_w,
+            values_w=values_w,
+            frequencies_h=frequencies_h,
+            values_h=values_h,
+            mtf50=mtf50,
+            mtf10=mtf10,
+            mtf50_w=mtf50_w,
+            mtf10_w=mtf10_w,
+            mtf50_h=mtf50_h,
+            mtf10_h=mtf10_h,
+            nyquist_w=0.5 / dx,
+            nyquist_h=0.5 / dy,
+            radial_nyquist=min(0.5 / dx, 0.5 / dy),
+            peak_value=peak_value,
+            center_x=center_x,
+            center_y=center_y,
+            fwhm_w=result.x.fwhm,
+            fwhm_h=result.y.fwhm,
+            quality_warnings=tuple(warnings),
+            support_xy=support_xy,
+            context_shape=details.context_shape,
         )
 
     @staticmethod
@@ -344,24 +506,8 @@ class MtfAnalyzer:
 
     @staticmethod
     def _direct_lsf(raw: np.ndarray) -> np.ndarray:
-        """Anchor a separated background to the edge medians, not a truncated peak or negative lobe."""
-        n = raw.size
-        k = max(3, n // 8)
-        i = int(np.argmax(raw))
-        peak = raw[i]
-        if min(i, n - 1 - i) < n // 4 or min(raw[:k].min(), raw[-k:].min()) < -.10 * peak:
-            return raw
-        left, right = np.median(raw[:k]), np.median(raw[-k:])
-        if ((left > .05 * peak and raw[:i].min() > .02 * peak)
-                or (right > .05 * peak and raw[i+1:].min() > .02 * peak)):
-            return raw
-        chord = left + (right - left) * (np.arange(n) - (k - 1) / 2) / (n - k)
-        for baseline in (chord, min(left, right)):
-            if np.max(np.abs(baseline)) > .02 * peak:
-                corrected = raw - baseline
-                if corrected.sum() > .05 * np.abs(corrected).sum():
-                    return corrected
-        return raw
+        """Anchor a separated background to the edge medians via radforge_core."""
+        return correct_direct_lsf(raw)
 
     @staticmethod
     def _prepare_roi(roi: np.ndarray) -> _PreparedRoi:
@@ -479,16 +625,18 @@ class MtfAnalyzer:
         working = np.asarray(profile, dtype=np.float64)
         if working.size < 3 or not np.all(np.isfinite(working)):
             return None
+        if direct:
+            return lsf_fwhm(working, 1.0)
         edge_count = max(1, min(working.size // 10, 5))
-        baseline = 0. if direct else float(np.median(np.concatenate((working[:edge_count], working[-edge_count:]))))
+        baseline = float(np.median(np.concatenate((working[:edge_count], working[-edge_count:]))))
         signal = working - baseline
         peak_value = float(np.max(signal))
         if peak_value <= 0.0:
             return None
         half_max = peak_value / 2.0
         peak_index = int(np.argmax(signal))
-        left = MtfAnalyzer._interp_crossing(signal, half_max, peak_index, go_left=True, nearest_half=direct)
-        right = MtfAnalyzer._interp_crossing(signal, half_max, peak_index, go_left=False, nearest_half=direct)
+        left = MtfAnalyzer._interp_crossing(signal, half_max, peak_index, go_left=True, nearest_half=False)
+        right = MtfAnalyzer._interp_crossing(signal, half_max, peak_index, go_left=False, nearest_half=False)
         if left is None or right is None or right <= left:
             return None
         return float(right - left)

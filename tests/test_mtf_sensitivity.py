@@ -23,18 +23,18 @@ def test_variants_never_replace_the_reported_baseline():
 
 
 def test_optional_background_failure_does_not_change_baseline(monkeypatch):
-    from app.services import mtf_tukey
+    from radforge_core import bead_mtf
 
-    original = mtf_tukey._source_fit
+    original = bead_mtf._source_support
     extents = []
 
-    def fit(*args):
-        extents.append(args[-1])
-        if args[-1] == 5.5:
+    def support(*args, background_extent=6.0, **kwargs):
+        extents.append(background_extent)
+        if background_extent == 5.5:
             raise ValueError("no diagnostic background")
-        return original(*args)
+        return original(*args, background_extent=background_extent, **kwargs)
 
-    monkeypatch.setattr(mtf_tukey, "_source_fit", fit)
+    monkeypatch.setattr(bead_mtf, "_source_support", support)
     plain = MtfAnalyzer.analyze_roi(sample(), method="tukey_fft")
     assert 5.5 not in extents
     result = MtfAnalyzer.analyze_roi(sample(), method="tukey_fft", check_stability=True)

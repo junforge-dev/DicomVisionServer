@@ -77,6 +77,8 @@ class ViewerExportMixin:
 
         if export_format in {"dicom-sr", "dicom-gsps"}:
             reference_dataset = self._get_export_reference_dataset(view)
+            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+            self._require_unambiguous_reference_sop(series, reference_dataset, view_type=view.view_type)
             overlays = self._resolve_freeform_dicom_overlays(view, overlays, reference_dataset, export_format)
         if export_format == "dicom-sr":
             dicom_sr_bytes = build_measurement_sr_dicom_bytes(view, overlays, reference_dataset)
@@ -257,6 +259,23 @@ class ViewerExportMixin:
             }))
         return overlays.model_copy(update={"measurements":resolved})
 
+    @staticmethod
+    def _require_unambiguous_reference_sop(series: SeriesRecord, reference_dataset: Dataset | None, *, view_type: str) -> None:
+        ambiguous = getattr(series, "ambiguous_sop_instance_uids", ())
+        if not ambiguous:
+            return
+        if view_type in {"MPR", "AX", "COR", "SAG"}:
+            raise HTTPException(
+                409,
+                "Cannot export DICOM GSPS/SR because source slices contain duplicate SOPInstanceUID values.",
+            )
+        sop_uid = str(getattr(reference_dataset, "SOPInstanceUID", "") or "").strip()
+        if sop_uid and sop_uid in ambiguous:
+            raise HTTPException(
+                409,
+                "Cannot export DICOM GSPS/SR for an instance with a duplicate SOPInstanceUID.",
+            )
+
     def _export_numeric_snapshot(self, view_id, export_format, snapshot, overlays, workspace_id,
                                  png_long_edge=None, png_guides=None):
         import base64
@@ -279,9 +298,12 @@ class ViewerExportMixin:
             from app.services.numeric_dicom_export import export_numeric_dicom
             if not snapshot.measurements and (export_format == "dicom-sr" or not snapshot.annotations):
                 raise HTTPException(422, "No current numeric measurements available for structured export")
+            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
             if export_format == "dicom-sr" and self._is_mpr_view_type(view.view_type):
-                _require_mpr_report_frame(compat.series_registry.get(view.series_id), frame.header.geometry.frame_of_reference_uid)
-            content = export_numeric_dicom(view, frame, snapshot, self._get_export_reference_dataset(view), export_format)
+                _require_mpr_report_frame(series, frame.header.geometry.frame_of_reference_uid)
+            reference = self._get_export_reference_dataset(view)
+            self._require_unambiguous_reference_sop(series, reference, view_type=view.view_type)
+            content = export_numeric_dicom(view, frame, snapshot, reference, export_format, series=series)
             return ExportedFileResult(file_bytes=content, file_name=f"{view_id}-{export_format}.dcm", media_type="application/dicom")
         if snapshot.width * snapshot.height > _CANVAS_PIXEL_BUDGET:
             raise HTTPException(422, "Export canvas exceeds the pixel budget")

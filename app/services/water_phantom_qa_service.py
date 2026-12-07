@@ -7,6 +7,13 @@ from typing import Any, Protocol
 import numpy as np
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
+from radforge_core.model.water_qa import WaterPhantom
+from radforge_core.water_qa import (
+    WaterPhantomDetectionError,
+    detect_water_phantom,
+    find_external_air_roi,
+    sample_circular_roi_values,
+)
 
 from app.models.viewer import ViewRecord
 from app.services.qa_source import qa_source_fingerprint
@@ -35,12 +42,6 @@ class WaterPhantomQaContext(Protocol):
 
 
 RoiSource = tuple[str, str, str, float, float, float]
-
-
-def _get_ndimage():
-    from scipy import ndimage
-
-    return ndimage
 
 
 
@@ -241,39 +242,21 @@ class WaterPhantomQaService:
         cls, pixels: np.ndarray, spacing_xy: tuple[float, float], phantom: tuple[float, float, float]
     ) -> tuple[float, float, QaAirMetricsPayload] | None:
         cx, cy, phantom_radius = phantom
-        sx, sy = spacing_xy
-        height, width = pixels.shape
-        radius, margin = 10.0, 3.0
-        rows, cols = np.ogrid[:height, :width]
-        air = (pixels >= -1200) & (pixels <= -700)
-        air &= np.hypot((cols - cx) * sx, (rows - cy) * sy) >= phantom_radius + margin
-        if not air.any() or np.ptp(pixels[air]) < 1:
+        spacing = (spacing_xy[1], spacing_xy[0])
+        roi = find_external_air_roi(
+            pixels,
+            spacing,
+            WaterPhantom(float(cx), float(cy), float(phantom_radius), 1.0),
+            diameter_mm=20.0,
+        )
+        if roi is None:
             return None
-
-        # An integral image tests the entire clearance rectangle in constant time.
-        # Rank by geometry, never by which candidate measures closest to -1000 HU.
-        integral = np.pad(~air, ((1, 0), (1, 0))).cumsum(0, dtype=np.int64).cumsum(1)
-        rx, ry = (radius + margin) / sx, (radius + margin) / sy
-        xs = np.arange(int(np.ceil(rx)), width - int(np.ceil(rx)), max(1, round(3 / sx)))
-        ys = np.arange(int(np.ceil(ry)), height - int(np.ceil(ry)), max(1, round(3 / sy)))
-        x, y = (v.ravel() for v in np.meshgrid(xs, ys))
-        x0, x1 = np.floor(x - rx).astype(int), np.ceil(x + rx).astype(int) + 1
-        y0, y1 = np.floor(y - ry).astype(int), np.ceil(y + ry).astype(int) + 1
-        good = integral[y1, x1] + integral[y0, x0] == integral[y1, x0] + integral[y0, x1]
-        x, y = x[good], y[good]
-        clearance = np.minimum.reduce((x*sx, (width-1-x)*sx, y*sy, (height-1-y)*sy,
-                                       np.hypot((x-cx)*sx, (y-cy)*sy) - phantom_radius))
-        for i in np.argsort(-clearance, kind="stable"):
-            values = cls._circular_roi_values(pixels, x[i], y[i], radius, spacing_xy)
-            if values.size < 16 or np.ptp(values) < 1:
-                continue
-            std_dev = float(values.std())
-            if std_dev >= .25:
-                return float(x[i]), float(y[i]), QaAirMetricsPayload(
-                    mean=round(float(values.mean()), 2), stdDev=round(std_dev, 2),
-                    diameterMm=2 * radius, sampleCount=values.size,
-                )
-        return None
+        return float(roi.column), float(roi.row), QaAirMetricsPayload(
+            mean=round(float(roi.mean_hu), 2),
+            stdDev=round(float(roi.std_hu), 2),
+            diameterMm=round(2.0 * float(roi.radius_mm), 3),
+            sampleCount=int(roi.pixel_count),
+        )
 
     @staticmethod
     def _circular_roi_values(
@@ -283,17 +266,14 @@ class WaterPhantomQaService:
         radius: float,
         spacing_xy: tuple[float, float],
     ) -> np.ndarray:
-        height, width = source_pixels.shape[:2]
-        sx, sy = spacing_xy
-        min_x, max_x = int(np.ceil(center_x - radius / sx)), int(np.floor(center_x + radius / sx))
-        min_y, max_y = int(np.ceil(center_y - radius / sy)), int(np.floor(center_y + radius / sy))
-        if min_x < 0 or min_y < 0 or max_x >= width or max_y >= height:
-            return np.empty(0, dtype=np.float64)
-
-        y_grid, x_grid = np.ogrid[min_y : max_y + 1, min_x : max_x + 1]
-        mask = ((x_grid - center_x) * sx) ** 2 + ((y_grid - center_y) * sy) ** 2 <= radius ** 2
-        values = np.asarray(source_pixels[min_y : max_y + 1, min_x : max_x + 1], dtype=np.float64)[mask]
-        return values if values.size >= 16 and np.isfinite(values).all() else np.empty(0, dtype=np.float64)
+        return sample_circular_roi_values(
+            source_pixels,
+            (spacing_xy[1], spacing_xy[0]),
+            center_x,
+            center_y,
+            radius,
+            strict=False,
+        )
 
     def _build_metrics(
         self,
@@ -395,43 +375,11 @@ class WaterPhantomQaService:
         source_pixels: np.ndarray, spacing_xy: tuple[float, float]
     ) -> tuple[float, float, float] | None:
         """Fit an unclipped outer rim in mm; return center pixels and radius mm."""
-        ndimage = _get_ndimage()
-        sx, sy = spacing_xy
-        labels, count = ndimage.label((source_pixels > -300) & (source_pixels < 300))
-        if not count:
+        try:
+            phantom = detect_water_phantom(source_pixels, (spacing_xy[1], spacing_xy[0]))
+        except (WaterPhantomDetectionError, ValueError):
             return None
-        sizes = np.bincount(labels.ravel())[1:]
-        candidates = []
-        for index in np.argsort(sizes)[-5:][::-1]:
-            if sizes[index] * sx * sy < np.pi * 20**2:
-                continue
-            component = ndimage.binary_fill_holes(labels == index + 1)
-            yy, xx = np.nonzero(component & ~ndimage.binary_erosion(component))
-            if xx.min() == 0 or yy.min() == 0 or xx.max() == labels.shape[1]-1 or yy.max() == labels.shape[0]-1:
-                continue
-            points = np.column_stack((xx * sx, yy * sy))
-            origin = points.mean(axis=0)
-            local = points - origin
-            fit, _, rank, _ = np.linalg.lstsq(
-                np.column_stack((2 * local, np.ones(len(xx)))), (local**2).sum(axis=1), rcond=None
-            )
-            if rank < 3:
-                continue
-            center = fit[:2] + origin
-            distances = np.linalg.norm(points - center, axis=1)
-            radius = float(np.sqrt(np.mean(distances**2)))
-            if radius < 20 or np.quantile(abs(distances - radius), .95) > max(1.5, 1.5 * max(sx, sy)):
-                continue
-            x, y = center / spacing_xy
-            rows, cols = np.ogrid[:labels.shape[0], :labels.shape[1]]
-            core = source_pixels[((cols-x)*sx)**2 + ((rows-y)*sy)**2 <= (.7*radius)**2]
-            core = core[np.isfinite(core)]
-            if core.size >= 64 and abs(np.median(core)) <= 80 and np.mean(abs(core) < 150) >= .9:
-                candidates.append((float(x), float(y), radius))
-        candidates.sort(key=lambda item: item[2], reverse=True)
-        if not candidates or (len(candidates) > 1 and candidates[1][2] > .85 * candidates[0][2]):
-            return None
-        return candidates[0]
+        return float(phantom.column), float(phantom.row), float(phantom.radius_mm)
 
     @staticmethod
     def _build_roi_payload(

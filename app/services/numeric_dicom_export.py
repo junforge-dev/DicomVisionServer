@@ -12,9 +12,12 @@ from app.services.dicom_sr_export_service import build_measurement_sr_dicom_byte
 from app.services.dicom_gsps_export_service import build_gsps_dicom_bytes
 
 
-def export_numeric_dicom(view, frame, snapshot, reference, export_format):
+def export_numeric_dicom(view, frame, snapshot, reference, export_format, *, series=None):
     geometry, metadata = frame.header.geometry, frame.header.metadata
     source_sop = metadata.get("sourceSopInstanceUid")
+    ambiguous = getattr(series, "ambiguous_sop_instance_uids", ()) if series is not None else ()
+    if source_sop and source_sop in ambiguous:
+        raise HTTPException(409, "Cannot export DICOM GSPS/SR for an instance with a duplicate SOPInstanceUID.")
     projection = metadata.get("projection") or {}
     if projection.get("algorithm", "slice") != "slice":
         raise HTTPException(422, "Projection measurements require a derived image reference; export Secondary Capture instead")

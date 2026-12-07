@@ -497,6 +497,7 @@ class SeriesRegistry:
         instance_keys_by_series_key[series_key].add(instance_key)
         instance = self._build_instance_record(path, dataset, len(series.instances) + 1)
         instance.registered_stamp = registered_stamp
+        instance.instance_key = instance_key
         series.instances.append(instance)
 
     @staticmethod
@@ -508,11 +509,15 @@ class SeriesRegistry:
         transfer_syntax_uid, transfer_syntax_name, transfer_syntax_is_compressed = (
             SeriesRegistry._get_transfer_syntax_info(dataset)
         )
+        media_storage_uid = SeriesRegistry._safe_header_text(
+            getattr(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID", None)
+        )
         return InstanceRecord(
             path=path,
             gated_ct_source=source_from_header(dataset),
             frame_of_reference_uid=str(getattr(dataset, "FrameOfReferenceUID", "") or "") or None,
             sop_instance_uid=getattr(dataset, "SOPInstanceUID", None),
+            media_storage_sop_instance_uid=media_storage_uid,
             instance_number=instance_number,
             rows=getattr(dataset, "Rows", None),
             columns=getattr(dataset, "Columns", None),
@@ -558,8 +563,12 @@ class SeriesRegistry:
             return fallback
 
     def _build_series_instance_key(self, path: Path, dataset) -> str:
-        sop_instance_uid = getattr(dataset, "SOPInstanceUID", None)
-        return str(sop_instance_uid or self._build_instance_path_key(path))
+        sop_instance_uid = str(getattr(dataset, "SOPInstanceUID", None) or "").strip()
+        media_storage_uid = str(
+            getattr(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID", None) or ""
+        ).strip()
+        path_key = self._build_instance_path_key(path)
+        return f"{sop_instance_uid}::{media_storage_uid}::{path_key}"
 
     def _collect_grouped_series(self, folder: Path, scan_paths: list[Path], workspace_id: str) -> dict[str, SeriesRecord]:
         grouped: dict[str, SeriesRecord] = {}
@@ -638,13 +647,26 @@ class SeriesRegistry:
         series_records: Iterable[SeriesRecord],
         gsps_datasets: list[tuple[Path, object]],
     ) -> set[Path]:
+        sop_counts: dict[str, int] = {}
         series_by_sop_uid: dict[str, SeriesRecord] = {}
-        for series in series_records:
-            if not series.is_image_series:
-                continue
+        image_series = [series for series in series_records if series.is_image_series]
+        for series in image_series:
+            series.ambiguous_sop_instance_uids.clear()
             for instance in series.instances:
                 if instance.sop_instance_uid:
-                    series_by_sop_uid[str(instance.sop_instance_uid)] = series
+                    uid = str(instance.sop_instance_uid)
+                    sop_counts[uid] = sop_counts.get(uid, 0) + 1
+                    series_by_sop_uid[uid] = series
+
+        ambiguous_sop_uids = {uid for uid, count in sop_counts.items() if count > 1}
+        for series in image_series:
+            series.ambiguous_sop_instance_uids = {
+                str(instance.sop_instance_uid)
+                for instance in series.instances
+                if instance.sop_instance_uid and str(instance.sop_instance_uid) in ambiguous_sop_uids
+            }
+        for uid in ambiguous_sop_uids:
+            series_by_sop_uid.pop(uid, None)
 
         attached_paths: set[Path] = set()
         for path, dataset in gsps_datasets:
@@ -781,7 +803,7 @@ class SeriesRegistry:
         normalized_size = max(MONTAGE_TILE_MIN_SIZE, min(int(size), MONTAGE_TILE_MAX_SIZE))
         instance = series.instances[slice_index]
         reference_instance = series.instances[0]
-        cache_key = instance.sop_instance_uid or self._build_instance_path_key(instance.path)
+        cache_key = instance.instance_key or instance.sop_instance_uid or self._build_instance_path_key(instance.path)
         preset = normalize_pseudocolor_preset(pseudocolor_preset)
         normalized_pet_unit = str(pet_unit or "").strip() or None
         normalized_zoom = max(0.25, min(float(zoom), 10.0))
@@ -1055,7 +1077,7 @@ class SeriesRegistry:
             return None
 
         thumbnail_instance = series.instances[len(series.instances) // 2]
-        cache_key = thumbnail_instance.sop_instance_uid or self._build_instance_path_key(thumbnail_instance.path)
+        cache_key = thumbnail_instance.instance_key or thumbnail_instance.sop_instance_uid or self._build_instance_path_key(thumbnail_instance.path)
 
         try:
             cached = dicom_cache.get(cache_key, thumbnail_instance.path)
