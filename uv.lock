@@ -557,9 +557,9 @@ requires-dist = [
     { name = "python-gdcm", specifier = "==3.2.1" },
     { name = "python-multipart", specifier = ">=0.0.20,<1.0.0" },
     { name = "python-socketio", specifier = ">=5.11.0,<6.0.0" },
-    { name = "radforge-ai", editable = "../../../../qt-dicom-viewer/packages/radforge-ai" },
-    { name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" },
-    { name = "radforge-pacs", editable = "../../../../qt-dicom-viewer/packages/radforge-pacs" },
+    { name = "radforge-ai", editable = "../../../../radforge/packages/radforge-ai" },
+    { name = "radforge-core", editable = "../../../../radforge/packages/radforge-core" },
+    { name = "radforge-pacs", editable = "../../../../radforge/packages/radforge-pacs" },
     { name = "rarfile", specifier = ">=4.2,<5.0.0" },
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0,<1.0.0" },
@@ -1768,18 +1768,18 @@ wheels = [
 [[package]]
 name = "radforge-ai"
 version = "0.1.0"
-source = { editable = "../../../../qt-dicom-viewer/packages/radforge-ai" }
+source = { editable = "../../../../radforge/packages/radforge-ai" }
 dependencies = [
     { name = "radforge-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" }]
+requires-dist = [{ name = "radforge-core", editable = "../../../../radforge/packages/radforge-core" }]
 
 [[package]]
 name = "radforge-core"
 version = "0.1.0"
-source = { editable = "../../../../qt-dicom-viewer/packages/radforge-core" }
+source = { editable = "../../../../radforge/packages/radforge-core" }
 dependencies = [
     { name = "highdicom" },
     { name = "numpy" },
@@ -1811,7 +1811,7 @@ provides-extras = ["qa", "vtk"]
 [[package]]
 name = "radforge-pacs"
 version = "0.1.0"
-source = { editable = "../../../../qt-dicom-viewer/packages/radforge-pacs" }
+source = { editable = "../../../../radforge/packages/radforge-pacs" }
 dependencies = [
     { name = "pynetdicom" },
     { name = "radforge-core" },
@@ -1820,7 +1820,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pynetdicom", specifier = "==3.0.4" },
-    { name = "radforge-core", editable = "../../../../qt-dicom-viewer/packages/radforge-core" },
+    { name = "radforge-core", editable = "../../../../radforge/packages/radforge-core" },
 ]
 
 [[package]]

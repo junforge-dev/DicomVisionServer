@@ -37,9 +37,9 @@ dev = [
 package = false
 
 [tool.uv.sources]
-radforge-core = { path = "../../../../qt-dicom-viewer/packages/radforge-core", editable = true }
-radforge-pacs = { path = "../../../../qt-dicom-viewer/packages/radforge-pacs", editable = true }
-radforge-ai = { path = "../../../../qt-dicom-viewer/packages/radforge-ai", editable = true }
+radforge-core = { path = "../../../../radforge/packages/radforge-core", editable = true }
+radforge-pacs = { path = "../../../../radforge/packages/radforge-pacs", editable = true }
+radforge-ai = { path = "../../../../radforge/packages/radforge-ai", editable = true }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
