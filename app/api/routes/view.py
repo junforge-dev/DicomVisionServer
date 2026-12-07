@@ -4,7 +4,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from fastapi.responses import Response
 
 from app.api.workspace import get_request_workspace_id
-from app.schemas.slice import SliceRequest
+from app.schemas.ramp import RampRequest, RampResponse, RampSourceRequest, RampSourceResponse, RampReferenceRequest, RampReferenceResponse
+from app.schemas.slice import CprExportCheck, CprHistoricalReferenceRequest, CprReferenceRequest, CprRequest, CprSourceRequest, SliceRequest
+from app.services.cpr_service import check_export_source, document_source, historical_reference, request_cpr, request_reference
 from app.services.slice_service import request_slice
 from app.schemas.view import (
     FusionRegistrationArtifactExportRequest,
@@ -39,6 +41,52 @@ def get_numeric_slice(
         media_type="application/vnd.dicomvision.slice-v1",
         headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id},
     )
+
+
+@router.post("/cpr", summary="Sample a curved strip or a perpendicular cross-section")
+def get_cpr(payload: CprRequest, workspace_id: str = Depends(get_request_workspace_id)) -> Response:
+    frame = request_cpr(viewer_service, payload, workspace_id)
+    return Response(content=frame.http_bytes(), media_type="application/vnd.dicomvision.slice-v1",
+                    headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id})
+
+
+@router.post("/cpr/source", summary="Identify the source for a portable CPR path")
+def get_cpr_source(payload: CprSourceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> dict:
+    return document_source(viewer_service, payload, workspace_id)
+
+
+@router.post("/cpr/export-check", summary="Check the source headers for declared pixel identity risks")
+def check_cpr_export(payload: CprSourceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> CprExportCheck:
+    return check_export_source(viewer_service, payload, workspace_id)
+
+
+@router.post("/cpr/reference", summary="Navigate a thin CPR reference plane independently of the MPR cursor")
+def get_cpr_reference(payload: CprReferenceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> Response:
+    frame = request_reference(viewer_service, payload, workspace_id)
+    return Response(content=frame.http_bytes(), media_type="application/vnd.dicomvision.slice-v1",
+                    headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id})
+
+
+@router.post("/cpr/reference/history", summary="Resample a measured reference in original patient coordinates")
+def get_historical_reference(payload: CprHistoricalReferenceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> Response:
+    frame = historical_reference(viewer_service, payload, workspace_id)
+    return Response(content=frame.http_bytes(), media_type="application/vnd.dicomvision.slice-v1",
+                    headers={"Cache-Control": "no-store", "X-Slice-Frame-Id": frame.header.frame_id})
+
+
+@router.post("/qa/ramp/analyze", response_model=RampResponse, summary="Measure an axis-aligned wire ramp on a source slice")
+def analyze_qa_ramp(payload: RampRequest, workspace_id: str = Depends(get_request_workspace_id)) -> RampResponse:
+    return viewer_service.analyze_qa_ramp(payload, workspace_id)
+
+
+@router.post("/qa/ramp/source", response_model=RampSourceResponse, summary="Identify a wire-ramp source without recalculation")
+def identify_qa_ramp(payload: RampSourceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> RampSourceResponse:
+    return viewer_service.identify_qa_ramp(payload, workspace_id)
+
+
+@router.post("/qa/ramp/reference", response_model=RampReferenceResponse, summary="Render a verified wire-ramp source for reporting")
+def render_qa_ramp_reference(payload: RampReferenceRequest, workspace_id: str = Depends(get_request_workspace_id)) -> RampReferenceResponse:
+    return viewer_service.render_qa_ramp_reference(payload, workspace_id)
 
 
 def _sanitize_attachment_filename(file_name: str) -> str:
@@ -155,7 +203,10 @@ def analyze_qa_water(
 @router.post(
     "/export",
     summary="Export current view",
-    description="Renders the current view state as PNG/DICOM Secondary Capture, or exports overlays as DICOM SR/GSPS attachments.",
+    description=(
+        "Export a cached lossless legacy PNG still with exportFrameToken (409 if unavailable), "
+        "or render the current view, export a numeric snapshot, or produce DICOM SR/GSPS."
+    ),
 )
 def export_view(
     payload: ViewExportRequest,
@@ -168,6 +219,9 @@ def export_view(
         overlays=payload.overlays,
         workspace_id=workspace_id,
         client_snapshot=payload.client_snapshot,
+        export_frame_token=payload.export_frame_token,
+        png_long_edge=payload.png_long_edge,
+        png_guides=payload.png_guides,
     )
     return Response(
         content=exported.file_bytes,

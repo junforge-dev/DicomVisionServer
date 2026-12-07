@@ -14,6 +14,7 @@ import numpy as np
 from fastapi import HTTPException
 
 from app.schemas.slice import SliceFrameHeader, SliceGeometry, SliceLayer, SliceRequest
+from app.services.dicom_geometry import stack_patient_axes
 from app.services.mpr import reslice_plane
 from app.services.mr_display import without_padding as _without_padding, scalar_unit
 from app.services.mpr.planes import plane_image_point_to_world
@@ -71,15 +72,11 @@ def stack_geometry(dataset, shape: tuple[int, ...]) -> SliceGeometry:
         if not np.all(np.isfinite([row_spacing, col_spacing])) or min(row_spacing, col_spacing) <= 0:
             raise ValueError("Invalid spacing")
         spacing = (col_spacing, row_spacing)
-        iop = np.asarray(dataset.ImageOrientationPatient, dtype=np.float64)
+        axes = stack_patient_axes(dataset)
         origin = np.asarray(dataset.ImagePositionPatient, dtype=np.float64)
-        if iop.shape != (6,) or origin.shape != (3,) or not np.all(np.isfinite(np.r_[iop, origin])):
+        if axes is None or origin.shape != (3,) or not np.all(np.isfinite(origin)):
             raise ValueError("Invalid patient geometry")
-        col, row = iop[:3], iop[3:]
-        if not np.isclose(np.linalg.norm(col), 1, atol=1e-4) or not np.isclose(np.linalg.norm(row), 1, atol=1e-4):
-            raise ValueError("Invalid patient axes")
-        if abs(float(np.dot(col, row))) > 1e-4:
-            raise ValueError("Nonorthogonal patient axes")
+        col, row = axes
         matrix = np.eye(4, dtype=np.float64)
         matrix[:3, 0] = col * col_spacing
         matrix[:3, 1] = row * row_spacing
@@ -227,7 +224,9 @@ def _sample_mpr(service, view, series):
         pixel_view, volume.shape, plane.output_shape, SimpleNamespace(matrix=np.eye(3)), pose_context=context,
     )
     pixel_to_patient = inverse @ plane_matrix(plane)
-    center = (pixel_to_patient @ [crosshair.center_x, crosshair.center_y, 0, 1])[:3]
+    # The legacy overlay uses image-edge coordinates; a numeric slice affine
+    # addresses pixel centers. Publish the shared physical cursor directly.
+    center = (inverse @ [*context.cursor.center_world, 1])[:3]
     crosshair_world = {"center": center.tolist()}
     for name in ("horizontal", "vertical"):
         angle = getattr(crosshair, f"{name}_angle_rad")
@@ -322,6 +321,7 @@ def _sample_fusion(service, view):
         group.fusion_mip_pseudocolor_preset if role == FUSION_PANE_PET_CORONAL_MIP else group.fusion_pet_pseudocolor_preset
     )
     metadata["petInfo"] = _pet_metadata(service, pet_series, pet_volume, pet_view)
+    metadata["fusionSourceUids"] = {"ct": ct_series.series_instance_uid, "pet": pet_series.series_instance_uid}
     metadata["fusionInfo"] = {
         "paneRole": role, "ctSeriesId": ct_series.series_id, "petSeriesId": pet_series.series_id,
         "alpha": group.fusion_alpha, "petUnit": group.fusion_pet_unit,
@@ -381,6 +381,14 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
         geometry = stack_geometry(dataset, pixels.shape)
         layers = [("image", pixels, dataset)]
         metadata = _base_metadata(service, view, series, dataset, view.current_index, len(series.instances))
+        # These are sampled source-image vertices, not editable spline controls.
+        if series.presentation_states_by_sop_uid and int(getattr(dataset, "NumberOfFrames", 1) or 1) == 1:
+            states = series.presentation_states_by_sop_uid.get(metadata["sourceSopInstanceUid"], ())
+            paths = [{"measurementId": m.measurement_id, "pixelPoints": [(p.x, p.y) for p in m.points],
+                      "labelLines": list(m.label_lines)}
+                     for state in states for m in state.measurements if m.tool_type == "polyline"]
+            if paths:
+                metadata["presentationPolylines"] = paths
         if service._is_pet_series(series):
             metadata["petInfo"] = _pet_metadata(service, series, service._get_series_native_slice_volume(series), view, native=True)
     binary = bytearray()

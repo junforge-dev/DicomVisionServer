@@ -20,6 +20,7 @@ from app.services.segmentation import nrrd
 MAX_TEMP_BYTES = 4 * 1024**3
 MAX_MASK_BYTES = 512 * 1024**2
 LIMITS = nrrd.ExchangeLimits(256_000_000, MAX_TEMP_BYTES, 1024**2)
+RENAL_CYST_ORGANS = ('kidney_cyst_left', 'kidney_cyst_right')
 
 
 def _organ_color(organ: str) -> str:
@@ -114,7 +115,7 @@ def _safe_file(path):
             raise _invalid('result-changed')
 
 
-def _document(path):
+def _document(path, *, limit=65536):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -123,8 +124,8 @@ def _document(path):
             result[key] = value
         return result
     with _safe_file(path) as stream:
-        value = stream.read(65537)
-    if len(value) > 65536:
+        value = stream.read(limit + 1)
+    if len(value) > limit:
         raise _invalid()
     return json.loads(value, object_pairs_hook=unique)
 
@@ -137,11 +138,11 @@ class ValidatedResults:
 
 def validate_results(root, source, *, organs, config_generation, device, engine_version,
                      max_temp_bytes=MAX_TEMP_BYTES, max_decoded_bytes=MAX_TEMP_BYTES,
-                     max_mask_bytes=MAX_MASK_BYTES):
+                     max_mask_bytes=MAX_MASK_BYTES, allow_empty=False):
     try:
         return _validate(root, source, organs=organs, config_generation=config_generation,
                          device=device, engine_version=engine_version, max_temp_bytes=max_temp_bytes,
-                         max_decoded_bytes=max_decoded_bytes, max_mask_bytes=max_mask_bytes)
+                         max_decoded_bytes=max_decoded_bytes, max_mask_bytes=max_mask_bytes, allow_empty=allow_empty)
     except SegmentationValidationError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
@@ -149,7 +150,7 @@ def validate_results(root, source, *, organs, config_generation, device, engine_
 
 
 def _validate(root, source, *, organs, config_generation, device, engine_version,
-              max_temp_bytes, max_decoded_bytes, max_mask_bytes):
+              max_temp_bytes, max_decoded_bytes, max_mask_bytes, allow_empty):
     check_job_budget(root, max_bytes=max_temp_bytes)
     if (not 1 <= len(organs) <= 128 or len(set(organs)) != len(organs)
             or any(not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', organ) for organ in organs)):
@@ -214,7 +215,7 @@ def _validate(root, source, *, organs, config_generation, device, engine_version
         if cropped_bytes > min(max_mask_bytes, MAX_MASK_BYTES):
             raise _invalid('mask-byte-limit')
         crops.append((organ, offset, crop.astype(np.bool_)))
-    if not crops:
+    if not crops and not (allow_empty is True and set(organs) == set(RENAL_CYST_ORGANS)):
         raise _invalid('all-empty-results')
     check_job_budget(root, max_bytes=max_temp_bytes)
     provenance = MaskProvenance('TotalSegmentator', 'total-fast-297', {'TotalSegmentator': engine_version},

@@ -379,6 +379,7 @@ def test_registered_four_d_phase_and_foreign_source(confirmed, tmp_path):
                    expected_collection_revision=store.list(source.key).revision)
     good = request(confirmed, payload)
     assert good.status_code == 200, good.text
+    assert good.json()['source_fingerprint'] == source.fingerprint
     assert good.json()['source_key']['phase_id'] == phases[0].series_id
     assert request(confirmed, {**payload, 'view_id': phase_views[1].view_id}).status_code == 409
     assert request(confirmed, {**payload, 'expected_source_revision': sources[1].key.data_revision}).status_code == 409
@@ -502,8 +503,10 @@ def test_issuance_never_captures_hu_and_protected_requests_reuse_source(confirme
         viewer_service.render_view_snapshot(viewer_service.snapshot_view_by_id_for_render(view.view_id))
     assert calls == []
     assert mod.mask_sampling.cache_info()['source_bytes'] == 0
-    assert request(confirmed).status_code == 200
-    assert request(confirmed).status_code == 200
+    for mask_ids in ([], None):
+        response = request(confirmed, {**payload_for(confirmed), 'mask_ids': mask_ids})
+        assert response.status_code == 200, response.text
+        assert response.json()['source_fingerprint'] == source.fingerprint
     assert calls == [True]
     assert mod.mask_sampling.cache_info()['source_bytes'] == source.hu_zyx.nbytes
     series_registry.clear(workspace_id=view.workspace_id)

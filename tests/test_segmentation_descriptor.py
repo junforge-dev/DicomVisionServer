@@ -33,6 +33,20 @@ def test_descriptor_identity_without_hu_or_inference(confirmed, monkeypatch):
     assert body['frame_id'] == frame.header.frame_id
     assert body['sample_id'] == frame.header.metadata['maskPlane']['sampleId']
     assert len(body['masks']) == 1
+    assert body['can_undo'] is True and body['can_redo'] is False
+
+
+def test_descriptor_tracks_history_even_after_removing_last_mask(confirmed):
+    from tests.test_segmentation_editing import history_command, send
+    undo = history_command(confirmed, 'undo-last')
+    receipt = send(confirmed, undo, 'undo')
+    assert receipt.status_code == 200
+    empty = descriptor(confirmed).json()
+    assert empty['masks'] == [] and not empty['can_undo'] and empty['can_redo']
+    redo = dict(undo, idempotency_key='redo-last', expected_collection_revision=empty['collection_revision'])
+    assert send(confirmed, redo, 'redo').status_code == 200
+    restored = descriptor(confirmed).json()
+    assert len(restored['masks']) == 1 and restored['can_undo'] and not restored['can_redo']
 
 
 @pytest.mark.parametrize('field,value', [('confirmation_id', 'wrong'), ('frame_id', 'wrong'),

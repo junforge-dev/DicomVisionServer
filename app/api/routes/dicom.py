@@ -109,6 +109,8 @@ def _dicom_artifact_headers(
     }
     if purpose:
         headers["X-DicomVision-Artifact-Purpose"] = purpose
+    if purpose == "deidentify":
+        headers["Cache-Control"] = "no-store"
     return headers
 
 
@@ -419,16 +421,17 @@ def get_dicom_tags(
 
 @router.post(
     "/deidentify",
-    summary="Create de-identified DICOM series artifact",
+    summary="Create a DICOM series copy with selected metadata fields processed",
     description=(
-        "Creates de-identified copies for every instance in a registered series. "
+        "Processes only the selected metadata fields and does not remove information from pixels. "
+        "The result is not guaranteed anonymous. "
         "Original files are never overwritten; the ZIP archive is returned to the client "
         "so desktop and web frontends can save it with the same export pipeline."
     ),
     responses={
         200: {
             "content": {"application/zip": {}},
-            "description": "A ZIP archive containing de-identified DICOM copies for the series.",
+            "description": "A ZIP archive of field-selective DICOM copies.",
         }
     },
 )
@@ -436,14 +439,14 @@ def deidentify_dicom_series(
     payload: DicomDeidentifyRequest,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> Response:
-    """Return a ZIP artifact with de-identified DICOM copies for the series."""
+    """Return a ZIP of field-selective copies; pixels are unchanged."""
     artifact = dicom_deidentify_service.deidentify_series(payload, workspace_id=workspace_id)
     return Response(
         content=artifact.content,
         media_type=artifact.media_type,
         headers=_dicom_artifact_headers(
             artifact_kind=artifact.artifact_kind,
-            fallback_file_name="dicom-deidentified.zip",
+            fallback_file_name="dicom-metadata-copy.zip",
             file_name=artifact.file_name,
             modified_count=artifact.modified_count,
             purpose="deidentify",
@@ -458,7 +461,7 @@ def deidentify_dicom_series(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Start an asynchronous DICOM de-identification job",
     description=(
-        "Starts a background job that creates de-identified copies for every instance in a registered series. "
+        "Creates DICOM copies with the selected metadata fields processed. Pixels are unchanged. "
         "Use the returned statusUrl to poll progress until the ZIP artifact is ready."
     ),
 )
@@ -505,7 +508,7 @@ def get_deidentify_dicom_series_job_artifact(
         filename=artifact.file_name,
         headers=_dicom_artifact_headers(
             artifact_kind=artifact.artifact_kind,
-            fallback_file_name="dicom-deidentified.zip",
+            fallback_file_name="dicom-metadata-copy.zip",
             file_name=artifact.file_name,
             modified_count=artifact.modified_count,
             purpose="deidentify",

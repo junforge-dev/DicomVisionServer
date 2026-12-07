@@ -3,8 +3,16 @@ from __future__ import annotations
 """Hover, measurement, annotation, and operation entry points."""
 
 import math
+from dataclasses import replace
+from datetime import datetime, timezone
 
 from app.models.measurement import MeasurementMetrics
+from app.schemas.ramp import RampRequest, RampResponse, RampSourceRequest, RampSourceResponse, RampReferenceRequest, RampReferenceResponse
+from app.services.ramp_reference import reference_png
+from app.schemas.view import QaStackSliceIdentity
+from app.services.qa_source import qa_source_fingerprint
+from app.services.ramp_qa import measure_ramp
+from app.services.measurement_geometry import freeform_pixel_boundary
 from app.services.mr_display import is_mr, scalar_unit, without_padding
 from app.services.viewer.shared import *  # noqa: F403
 
@@ -287,13 +295,86 @@ class ViewerInteractionMixin:
         compat.view_registry.get(payload.view_id, workspace_id=workspace_id)
         return self._mtf_analysis_service.analyze(payload)
 
+    def _ramp_source(self, view_id, index, workspace_id, expected=None):
+        view = compat.view_registry.get(view_id, workspace_id=workspace_id)
+        if view.view_type != "Stack":
+            raise HTTPException(status_code=422, detail="Wire-ramp QA requires an original grayscale Stack.")
+        series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+        if index >= len(series.instances) or not series.instances[index].sop_instance_uid:
+            raise HTTPException(status_code=409, detail="The requested ramp source no longer matches this view.")
+        instance = series.instances[index]
+        target = QaStackSliceIdentity(seriesId=view.series_id,index=index,sopInstanceUid=instance.sop_instance_uid)
+        if expected is not None and expected != target:
+            raise HTTPException(status_code=409, detail="The requested ramp source no longer matches this view.")
+        cached = compat.dicom_cache.get(target.sop_instance_uid, instance.path)
+        ds = cached.dataset
+        spacing = self._get_stack_spacing_xy(ds)
+        pixels = cached.source_pixels
+        if (spacing is None or pixels.ndim != 2 or getattr(ds, "SamplesPerPixel", None) != 1
+                or getattr(ds, "PhotometricInterpretation", None) not in ("MONOCHROME1", "MONOCHROME2")):
+            raise HTTPException(status_code=422, detail="Wire-ramp QA needs monochrome pixels with valid patient PixelSpacing.")
+        if hasattr(ds, "PixelPaddingValue"):
+            pixels = without_padding(pixels, ds)
+        if cached.ramp_source_fingerprint is None:
+            domain = f"ramp-source-v1:{ds.PhotometricInterpretation}:{scalar_unit(ds)}:{getattr(ds, 'Units', '')}"
+            cached.ramp_source_fingerprint = qa_source_fingerprint(ds, pixels, spacing, domain=domain)
+        return pixels, RampSourceResponse(sourceSlice=target, fingerprint=cached.ramp_source_fingerprint,
+                                          width=pixels.shape[1], height=pixels.shape[0], spacingXyMm=spacing), cached
+
+    def identify_qa_ramp(self, payload: RampSourceRequest, workspace_id: str) -> RampSourceResponse:
+        return self._ramp_source(payload.view_id, payload.index, workspace_id)[1]
+
+    def render_qa_ramp_reference(self, payload: RampReferenceRequest, workspace_id: str) -> RampReferenceResponse:
+        pixels, source, cached = self._ramp_source(payload.view_id, payload.source_slice.index, workspace_id, payload.source_slice)
+        if source.fingerprint != payload.fingerprint:
+            raise HTTPException(status_code=409, detail="Reference pixels or geometry no longer match the measured frame.")
+        window = payload.window
+        png = reference_png(pixels, window.ww if window else cached.window_width,
+                            window.wl if window else cached.window_center,
+                            cached.dataset.PhotometricInterpretation == "MONOCHROME1", payload.preset)
+        return RampReferenceResponse(**source.model_dump(by_alias=True), png=png)
+
+    def analyze_qa_ramp(self, payload: RampRequest, workspace_id: str) -> RampResponse:
+        pixels, source, _ = self._ramp_source(payload.view_id, payload.source_slice.index, workspace_id, payload.source_slice)
+        cols, rows = zip(*payload.pixel_corners)
+        if not (-.5 <= min(cols) <= max(cols) <= pixels.shape[1]-.5
+                and -.5 <= min(rows) <= max(rows) <= pixels.shape[0]-.5):
+            raise HTTPException(status_code=422, detail="Ramp rectangle extends outside the source frame.")
+        left, right = math.ceil(min(cols)), math.floor(max(cols))
+        top, bottom = math.ceil(min(rows)), math.floor(max(rows))
+        roi = pixels[top:bottom+1, left:right+1]
+        try:
+            result = measure_ramp(roi, source.spacing_xy_mm, payload.direction, payload.method, payload.angle_degrees)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return RampResponse(**result.model_dump(by_alias=True), sourceSlice=source.source_slice,
+                            sourceFingerprint=source.fingerprint, algorithmVersion="ramp-v1", computedAt=datetime.now(timezone.utc).isoformat(),
+                            pixelBounds=(left, top, right, bottom), sampleCount=roi.size, requestedMethod=payload.method)
+
     def analyze_qa_water(
         self,
         payload: ViewQaWaterAnalyzeRequest,
         workspace_id: str | None = None,
     ) -> ViewQaWaterAnalyzeResponse:
-        compat.view_registry.get(payload.view_id, workspace_id=workspace_id)
-        return self._water_phantom_qa_service.analyze(payload)
+        view = compat.view_registry.get(payload.view_id, workspace_id=workspace_id)
+        series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+        if not series.instances or not all(item.ct_hu_supported for item in series.instances):
+            raise HTTPException(status_code=422, detail="Water phantom QA requires a calibrated HU CT series.")
+        target = payload.source_slice
+        if (payload.air_placement is not None or payload.air_placements is not None) and (target is None or payload.metrics != ["air"]):
+            raise HTTPException(status_code=422, detail="Manual air placement requires a source slice and the external air task.")
+        if target is not None:
+            if (view.view_type != "Stack" or target.series_id != view.series_id
+                    or target.index >= len(series.instances)
+                    or series.instances[target.index].sop_instance_uid != target.sop_instance_uid):
+                raise HTTPException(status_code=409, detail="The requested QA slice no longer matches this view.")
+        sample_view = replace(view, current_index=target.index if target else view.current_index)
+        dataset = None
+        if sample_view.view_type == "Stack":
+            instance = series.instances[sample_view.current_index]
+            if instance.sop_instance_uid:
+                dataset = compat.dicom_cache.get(instance.sop_instance_uid, instance.path).dataset
+        return self._water_phantom_qa_service.analyze(payload, sample_view, source_dataset=dataset)
 
     def _resolve_hover_row_col(self, view: ViewRecord, normalized_x: float, normalized_y: float) -> tuple[int, int]:
         return self._resolve_hover_row_col_for_workspace(view, normalized_x, normalized_y)
@@ -353,9 +434,6 @@ class ViewerInteractionMixin:
         if not np.isfinite(pixel_value):
             return (row, col, None, value_label, value_unit)
 
-        if modality == "CT":
-            value_label = "CT"
-            value_unit = "HU"
         return (row, col, pixel_value, value_label, value_unit)
 
     def _get_hover_source_context(
@@ -403,8 +481,6 @@ class ViewerInteractionMixin:
         else:
             source_pixels = np.empty((0, 0), dtype=np.float32)
 
-        if modality == "CT":
-            return np.asarray(source_pixels), dataset, modality, "CT", "HU"
         unit = scalar_unit(dataset)
         return np.asarray(source_pixels), dataset, modality, modality or "Value", unit
 
@@ -436,19 +512,16 @@ class ViewerInteractionMixin:
             pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(
                 self._get_stack_spacing_xy(cached.dataset if cached is not None else None)
             )
-        render_plan = self._build_render_plan_for_shape(
-            view,
-            image_height,
-            image_width,
-            pixel_aspect_x=pixel_aspect_x,
-            pixel_aspect_y=pixel_aspect_y,
-        )
+        # MPR projects measurement handles with the full viewport, not its encoded preview size.
+        mapping_view = view if self._is_mpr_view_type(view.view_type) else self._build_render_plan_for_shape(
+            view, image_height, image_width, pixel_aspect_x=pixel_aspect_x, pixel_aspect_y=pixel_aspect_y,
+        ).render_view
         image_transform = compat.viewport_transformer.build_image_to_canvas_transform(
             image_width=image_width,
             image_height=image_height,
-            canvas_width=render_plan.render_view.width or 0,
-            canvas_height=render_plan.render_view.height or 0,
-            view=render_plan.render_view,
+            canvas_width=mapping_view.width or 0,
+            canvas_height=mapping_view.height or 0,
+            view=mapping_view,
             pixel_aspect_x=pixel_aspect_x,
             pixel_aspect_y=pixel_aspect_y,
         )
@@ -456,8 +529,8 @@ class ViewerInteractionMixin:
             image_width,
             image_height,
             image_transform,
-            render_plan.render_view.width or 0,
-            render_plan.render_view.height or 0,
+            mapping_view.width or 0,
+            mapping_view.height or 0,
         )
 
     def _get_hover_source_dimensions(self, view: ViewRecord, workspace_id: str | None = None) -> tuple[int, int]:
@@ -512,9 +585,13 @@ class ViewerInteractionMixin:
             target_viewport = self._resolve_mpr_viewport(view)
             plane_pixels, current_index, _ = self._extract_mpr_plane(view, volume, target_viewport)
             pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
+            # An identity fallback plane is a display grid, not millimeter calibration.
+            transform = self._get_series_patient_transform(series)
+            spacing = (self._get_mpr_spacing_xy_from_pose(pose_context.poses[target_viewport])
+                       if transform is not None and transform.shape == volume.shape else None)
             return (
                 plane_pixels,
-                self._get_mpr_spacing_xy_from_pose(pose_context.poses[target_viewport]),
+                spacing,
                 MeasurementSliceContext(kind="mpr", slice_index=current_index),
             )
 
@@ -524,7 +601,7 @@ class ViewerInteractionMixin:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
         cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
         source_pixels = cached.source_pixels
-        if is_mr(cached.dataset):
+        if is_mr(cached.dataset) or (instance.ct_hu_supported and hasattr(cached.dataset, "PixelPaddingValue")):
             source_pixels = without_padding(source_pixels, cached.dataset)
         if self._is_pet_series(series):
             pet_display = self._build_fusion_pet_display_volume(
@@ -567,10 +644,10 @@ class ViewerInteractionMixin:
                 requested_unit,
                 **({"source_kind": "native"} if is_native_stack else {}),
             ).unit_label
-        if str(getattr(series, "modality", None) or "").upper() == "MR":
+        if str(getattr(series, "modality", None) or "").upper() in {"MR", "CT"}:
             _, cached = self._get_indexed_instance_and_cache(series, view.current_index if not self._is_mpr_view_type(view.view_type) else 0)
-            return scalar_unit(cached.dataset)
-        return "HU" if str(getattr(series, "modality", "") or "").strip().upper() == "CT" else None
+            return scalar_unit(cached.dataset) if cached is not None else None
+        return None
 
     def _resolve_mpr_measurement_plane_pose(self, view: ViewRecord) -> PlanePose:
         series = compat.series_registry.get(view.series_id)
@@ -613,6 +690,20 @@ class ViewerInteractionMixin:
             world_points.append(tuple(float(value) for value in source_world))
         return tuple(world_points)
 
+    def _project_mpr_measurement_points(self, view, world_points, plane_pose):
+        rotation, pivot = self._resolve_mpr_measurement_model_transform(
+            view,
+            fallback_pivot_world=plane_pose.cursor_center_world,
+        )
+        projected_points: list[MeasurementPoint] = []
+        for source_world_value in world_points:
+            source_world = np.asarray(source_world_value, dtype=np.float64)
+            displayed_world = pivot + rotation @ (source_world - pivot)
+            x, y = world_point_to_plane_image(plane_pose, displayed_world)
+            projected_points.append(MeasurementPoint(x=x, y=y))
+
+        return tuple(projected_points)
+
     def _project_mpr_measurement_to_current_plane(
         self,
         view: ViewRecord,
@@ -620,26 +711,15 @@ class ViewerInteractionMixin:
     ) -> MeasurementRecord:
         if not measurement.world_points:
             return measurement
-
-        plane_pose = self._resolve_mpr_measurement_plane_pose(view)
-        rotation, pivot = self._resolve_mpr_measurement_model_transform(
-            view,
-            fallback_pivot_world=plane_pose.cursor_center_world,
-        )
-        projected_points: list[MeasurementPoint] = []
-        for source_world_value in measurement.world_points:
-            source_world = np.asarray(source_world_value, dtype=np.float64)
-            displayed_world = pivot + rotation @ (source_world - pivot)
-            x, y = world_point_to_plane_image(plane_pose, displayed_world)
-            projected_points.append(MeasurementPoint(x=x, y=y))
-
-        next_points = tuple(projected_points)
+        plane = self._resolve_mpr_measurement_plane_pose(view)
+        next_points = self._project_mpr_measurement_points(view, measurement.world_points, plane)
         source_pixels, spacing_xy, current_context = self._resolve_measurement_source_context(view)
         metrics, label_lines = build_measurement_metrics(
             measurement.tool_type,
             next_points,
             source_pixels,
             spacing_xy,
+            freeform_mode=measurement.freeform_mode,
             intensity_unit=self._resolve_measurement_intensity_unit(view),
         )
         next_context = (
@@ -691,6 +771,7 @@ class ViewerInteractionMixin:
             "width": metrics.width,
             "height": metrics.height,
             "area": metrics.area,
+            **({"perimeter": metrics.perimeter} if metrics.perimeter is not None else {}),
             "angleDegrees": metrics.angle_degrees,
             "mean": metrics.mean,
             "sd": metrics.standard_deviation,
@@ -720,6 +801,15 @@ class ViewerInteractionMixin:
         if metrics is not None:
             payload["metrics"] = self._serialize_measurement_metrics(metrics)
         return payload
+
+    @staticmethod
+    def _freeform_mode(view, payload):
+        if payload.sub_op_type != "freeform":
+            return "polygon"
+        for previous in view.measurements:
+            if previous.measurement_id == payload.measurement_id:
+                return previous.freeform_mode
+        return payload.freeform_mode or "smooth"
 
     def _build_measurement_preview(self, view: ViewRecord, payload: ViewOperationRequest) -> dict[str, object] | None:
         tool_type = self._resolve_measurement_tool_type(payload)
@@ -772,6 +862,7 @@ class ViewerInteractionMixin:
             image_points,
             source_pixels,
             spacing_xy,
+            freeform_mode=self._freeform_mode(view,payload),
             intensity_unit=self._resolve_measurement_intensity_unit(view),
         )
         return self._build_measurement_preview_payload(
@@ -803,6 +894,7 @@ class ViewerInteractionMixin:
 
         source_pixels, spacing_xy, slice_context = self._resolve_measurement_source_context(view)
         slice_context = self._with_operation_slice_index(slice_context, payload.slice_index)
+        freeform_mode = self._freeform_mode(view,payload)
         if self._is_alignment_measurement(tool_type) and not self._has_alignment_physical_context(view, spacing_xy):
             metrics, label_lines = self._build_alignment_spacing_unavailable_metrics()
         else:
@@ -811,8 +903,11 @@ class ViewerInteractionMixin:
                 image_points,
                 source_pixels,
                 spacing_xy,
+                freeform_mode=freeform_mode,
                 intensity_unit=self._resolve_measurement_intensity_unit(view),
             )
+            if tool_type == "freeform" and metrics.area is None:
+                raise HTTPException(status_code=422, detail="Invalid or overly complex freeform ROI")
         world_points = self._capture_mpr_measurement_world_points(view, image_points)
 
         label_anchor = image_points[1] if tool_type != "angle" else image_points[1]
@@ -821,6 +916,7 @@ class ViewerInteractionMixin:
             measurement_id=measurement_id,
             tool_type=tool_type,
             points=image_points,
+            freeform_mode=freeform_mode,
             slice_context=slice_context,
             metrics=metrics,
             label_anchor=label_anchor,
@@ -1018,6 +1114,7 @@ class ViewerInteractionMixin:
                     measurement.points,
                     source_pixels,
                     spacing_xy,
+                    freeform_mode=measurement.freeform_mode,
                     intensity_unit=self._resolve_measurement_intensity_unit(view),
                 )
         except Exception:
@@ -1088,9 +1185,15 @@ class ViewerInteractionMixin:
                 measurementId=measurement.measurement_id,
                 toolType=measurement.tool_type,
                 points=[serialize_point(point) for point in measurement.points],
+                **({"freeformMode":measurement.freeform_mode,
+                    "pixelToViewport":(matrix[0,0]/width, matrix[1,0]/height, matrix[0,1]/width,
+                                       matrix[1,1]/height, matrix[0,2]/width, matrix[1,2]/height),
+                    "outlinePoints":[serialize_point(MeasurementPoint(*p)) for p in freeform_pixel_boundary(
+                        tuple((v.x,v.y) for v in measurement.points),measurement.freeform_mode)]}
+                   if measurement.tool_type == "freeform" else {}),
                 labelLines=list(measurement.label_lines),
                 scope=getattr(measurement, "scope", "image"),
-                sliceIndex=getattr(measurement.slice_context, "slice_index", None),
+                sliceIndex=getattr(getattr(measurement, "slice_context", None), "slice_index", None),
             )
             for measurement in measurements
         ]
@@ -1156,7 +1259,7 @@ class ViewerInteractionMixin:
                 color=annotation.color,
                 size=annotation.size,
                 scope=getattr(annotation, "scope", "image"),
-                sliceIndex=getattr(annotation.slice_context, "slice_index", None),
+                sliceIndex=getattr(getattr(annotation, "slice_context", None), "slice_index", None),
             )
             for annotation in annotations
         ]
@@ -1179,11 +1282,9 @@ class ViewerInteractionMixin:
     @staticmethod
     def _get_stack_spacing_xy(dataset: Dataset | None) -> tuple[float, float] | None:
         pixel_spacing = getattr(dataset, "PixelSpacing", None) if dataset is not None else None
-        if pixel_spacing is None or len(pixel_spacing) < 2:
-            return None
         try:
-            row_spacing = abs(float(pixel_spacing[0]))
-            col_spacing = abs(float(pixel_spacing[1]))
+            row, col = pixel_spacing
+            row_spacing, col_spacing = float(row), float(col)
         except (TypeError, ValueError):
             return None
         if not all(math.isfinite(value) and value > 0.0 for value in (row_spacing, col_spacing)):

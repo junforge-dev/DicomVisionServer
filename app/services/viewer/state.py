@@ -3,6 +3,7 @@ from __future__ import annotations
 """View initialization, reset, PET, and shared state handling."""
 
 from app.services.viewer.shared import *  # noqa: F403
+from app.services.four_d_service import PHASE_GEOMETRY_REQUIRED, compatible_phase_geometry
 
 
 class ViewerStateMixin:
@@ -444,6 +445,12 @@ class ViewerStateMixin:
             if workspace_id is None
             else compat.series_registry.get(target_view.series_id, workspace_id=workspace_id)
         )
+        cross_series = source_series.series_id != target_series.series_id
+        if cross_series and (
+            not source_series.study_instance_uid or source_series.study_instance_uid != target_series.study_instance_uid
+            or not compatible_phase_geometry((source_series.instances, target_series.instances))
+        ):
+            raise HTTPException(status_code=422, detail=PHASE_GEOMETRY_REQUIRED)
         logger.info(
             "mpr state sync source_view_id=%s source_series_id=%s target_view_id=%s target_series_id=%s",
             source_view.view_id,
@@ -455,6 +462,17 @@ class ViewerStateMixin:
         target_volume = self._get_series_volume(target_series)
         source_context = self._build_mpr_pose_context(source_view, source_volume.shape, series=source_series)
         target_geometry = self._get_series_volume_geometry(target_series, target_volume.shape)
+        if cross_series:
+            for series, volume in ((source_series, source_volume), (target_series, target_volume)):
+                transform = self._get_series_patient_transform(series)
+                if transform is None or transform.shape != volume.shape:
+                    raise HTTPException(status_code=422, detail=PHASE_GEOMETRY_REQUIRED)
+            # The cursor is in displayed world space; bounds apply to the sampled patient point.
+            center = source_context.cursor.center_world
+            rotation, pivot = self._resolve_mpr_measurement_model_transform(source_view, fallback_pivot_world=center)
+            target_ijk = world_to_ijk_point(target_geometry, pivot + rotation.T @ (center - pivot))
+            if not np.all((target_ijk >= -1e-6) & (target_ijk <= np.asarray(target_volume.shape) - 1 + 1e-6)):
+                raise HTTPException(status_code=422, detail="The source patient point lies outside the target phase.")
         source_group = source_view.view_group
         target_group = target_view.view_group
 
@@ -736,7 +754,9 @@ class ViewerStateMixin:
         with self._cache_index_lock:
             context = self._pet_quantification_context_cache.get(volume_cache_key)
             if context is None:
-                context = build_pet_quantification_context(dataset)
+                references = {getattr(instance, "pet_start_reference", None) for instance in pet_series.instances}
+                reference = next(iter(references), None) if len(references) <= 1 else ""
+                context = build_pet_quantification_context(dataset, series_reference=reference)
                 self._pet_quantification_context_cache[volume_cache_key] = context
         if context.support_status == "unsupported":
             raise HTTPException(

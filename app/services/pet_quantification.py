@@ -192,7 +192,47 @@ def _parse_dicom_datetime(
         return None
 
 
-def resolve_decay_corrected_dose_bq(dataset: Dataset | None) -> tuple[float | None, str | None]:
+def _whole_body_start(dataset: Dataset) -> bool:
+    types = getattr(dataset, "SeriesType", ())
+    first = types.split("\\")[0] if isinstance(types, str) else next(iter(types), "")
+    return str(first).strip().upper() == "WHOLE BODY" and getattr(dataset, "DecayCorrection", "") == "START"
+
+
+def _start_candidate(dataset: Dataset, *, allow_series: bool) -> datetime | None:
+    offset = _parse_timezone_offset(getattr(dataset, "TimezoneOffsetFromUTC", None))
+
+    def date_time(date_tag: str, time_tag: str):
+        date, time = getattr(dataset, date_tag, None), getattr(dataset, time_tag, None)
+        return _parse_dicom_datetime(date, time, default_timezone=offset) if date and time else None
+
+    acquisition = (_parse_dicom_datetime(getattr(dataset, "AcquisitionDateTime", None), default_timezone=offset)
+                   or date_time("AcquisitionDate", "AcquisitionTime"))
+    series = date_time("SeriesDate", "SeriesTime")
+    explicit = getattr(dataset, "DecayCorrectionDateTime", None)
+    reference = _parse_dicom_datetime(explicit, default_timezone=offset) if explicit else None
+    try:
+        if explicit and (reference is None or (acquisition is not None and reference > acquisition)):
+            return None
+        if series is not None and acquisition is not None and series <= acquisition:
+            if reference is not None and series != reference:
+                return None
+            if allow_series or reference is not None:
+                return series
+    except TypeError:  # A time without an offset cannot be ordered against a UTC time.
+        return None
+    return reference
+
+
+def whole_body_reference_key(dataset: Dataset) -> str | None:
+    if not _whole_body_start(dataset):
+        return None
+    candidate = _start_candidate(dataset, allow_series=True)
+    if candidate is None:
+        return ""
+    return (candidate.astimezone(timezone.utc) if candidate.tzinfo else candidate).isoformat()
+
+
+def resolve_decay_corrected_dose_bq(dataset: Dataset | None, *, series_reference: str | None = None) -> tuple[float | None, str | None]:
     radiopharmaceutical = _first_sequence_item(dataset, "RadiopharmaceuticalInformationSequence")
     if dataset is None or radiopharmaceutical is None:
         return None, "Missing Radiopharmaceutical Information Sequence"
@@ -246,9 +286,20 @@ def resolve_decay_corrected_dose_bq(dataset: Dataset | None) -> tuple[float | No
             or getattr(dataset, "StudyTime", None),
             default_timezone=dataset_timezone,
         )
+    if _whole_body_start(dataset) or getattr(dataset, "DecayCorrectionDateTime", None) or series_reference is not None:
+        scan_datetime = _start_candidate(dataset, allow_series=bool(series_reference))
+        if (scan_datetime is None or (series_reference is not None
+                and (not series_reference or series_reference != whole_body_reference_key(dataset)))):
+            return None, "Missing or inconsistent PET decay reference time"
+        if not getattr(radiopharmaceutical, "RadiopharmaceuticalStartDateTime", None):
+            injection_datetime = _parse_dicom_datetime(scan_datetime.strftime("%Y%m%d"),
+                getattr(radiopharmaceutical, "RadiopharmaceuticalStartTime", None),
+                default_timezone=dataset_timezone) if getattr(radiopharmaceutical, "RadiopharmaceuticalStartTime", None) else None
     if injection_datetime is None or scan_datetime is None:
         return None, "Missing injection or acquisition time"
-    if injection_datetime > scan_datetime:
+    if (injection_datetime.tzinfo is None) != (scan_datetime.tzinfo is None):
+        return None, "Injection and reference time offsets are inconsistent"
+    if injection_datetime > scan_datetime and not getattr(radiopharmaceutical, "RadiopharmaceuticalStartDateTime", None):
         injection_datetime -= timedelta(days=1)
 
     elapsed_seconds = (scan_datetime - injection_datetime).total_seconds()
@@ -341,7 +392,7 @@ def _is_fdg_name(value: str | None) -> bool:
     return "FDG" in normalized or "FLUORODEOXYGLUCOSE" in normalized or "18FFDG" in normalized
 
 
-def build_pet_quantification_context(dataset: Dataset | None) -> PetQuantificationContext:
+def build_pet_quantification_context(dataset: Dataset | None, *, series_reference: str | None = None) -> PetQuantificationContext:
     source_units = str(getattr(dataset, "Units", "") or "").strip().upper() if dataset is not None else ""
     suv_type = str(getattr(dataset, "SUVType", "") or "").strip().upper() or None if dataset is not None else None
     source_label = source_units or "stored value"
@@ -422,7 +473,7 @@ def build_pet_quantification_context(dataset: Dataset | None) -> PetQuantificati
     elif rwvm_unit == PET_UNIT_KBQML:
         bqml_mapping = PetLinearMapping(rwvm_scale * 1000.0, rwvm_offset * 1000.0, "Bq/ml", "Real World Value Mapping")
 
-    dose_bq, dose_reason = resolve_decay_corrected_dose_bq(dataset)
+    dose_bq, dose_reason = resolve_decay_corrected_dose_bq(dataset, series_reference=series_reference)
     weight_kg = safe_float(getattr(dataset, "PatientWeight", None)) if dataset is not None else None
     height_m = safe_float(getattr(dataset, "PatientSize", None)) if dataset is not None else None
     sex = str(getattr(dataset, "PatientSex", "") or "").strip().upper() if dataset is not None else ""

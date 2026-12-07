@@ -244,6 +244,10 @@ def _resize_plane_to_cover_extent(
     min_height_pixels = int(np.ceil(max(float(height_mm), 1e-6) / max(float(plane.pixel_spacing_row_mm), 1e-6)))
     next_width = max(int(plane.output_shape[1]), min_width_pixels)
     next_height = max(int(plane.output_shape[0]), min_height_pixels)
+    # Preserve CT pixel centers: expanding a centered grid by an odd number
+    # of samples would shift the stationary CT lattice by half a pixel.
+    next_width += (next_width - plane.output_shape[1]) % 2
+    next_height += (next_height - plane.output_shape[0]) % 2
     return replace(plane, output_shape=(next_height, next_width))
 
 

@@ -114,12 +114,14 @@ def test_rendered_mr_roi_preserves_valid_lut_collision_and_zero(tmp_path):
     assert metrics.maximum == 20
 
 
-@pytest.mark.parametrize("rgb", [False, True], ids=["CT", "RGB"])
-def test_rendered_non_mr_roi_preserves_cached_source_semantics(tmp_path, rgb):
+@pytest.mark.parametrize(("rgb", "padding"), [(False, False), (False, True), (True, True)],
+                         ids=["CT", "CT-marked-padding", "RGB"])
+def test_rendered_roi_respects_scalar_ct_padding_without_masking_rgb(tmp_path, rgb, padding):
     expected = np.array([[-1024, -824], [-524, -24]], dtype=np.float32)
     phantom = write_ct_series(tmp_path, expected[None], rescale_slope=2, rescale_intercept=-1024)
     dataset = pydicom.dcmread(phantom.paths[0])
-    dataset.add_new(0x00280120, "US" if rgb else "SS", 0)
+    if padding:
+        dataset.add_new(0x00280120, "US" if rgb else "SS", 0)
     if rgb:
         from pydicom.uid import SecondaryCaptureImageStorage
 
@@ -136,12 +138,14 @@ def test_rendered_non_mr_roi_preserves_cached_source_semantics(tmp_path, rgb):
     dataset.save_as(phantom.paths[0], enforce_file_format=True)
     view = create_view(load(tmp_path).series_id, "Stack")
     source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
+    if not rgb and padding:
+        expected[0, 0] = np.nan  # Stored zero, explicitly marked before the HU conversion.
     np.testing.assert_array_equal(source, expected)
     assert source.dtype == expected.dtype
     metrics, _ = build_measurement_metrics(
         "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)), source, spacing,
     )
-    assert metrics.mean == pytest.approx(55 if rgb else -599)
+    assert metrics.mean == pytest.approx(np.nanmean(expected))
 
 
 @pytest.mark.parametrize("unit,expected_mean", [("source", 3750), ("kBqml", 3.75)])

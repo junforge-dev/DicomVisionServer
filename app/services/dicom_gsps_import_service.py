@@ -166,6 +166,8 @@ def _resolve_measurement_tool_and_points(graphic: _GraphicRecord) -> tuple[str |
         return None, ()
     if len(points) == 2:
         return "line", points
+    if points[0] != points[-1]:
+        return "polyline", points
     if _is_axis_aligned_closed_rectangle(points):
         return "rect", (points[0], points[2])
     return "freeform", points

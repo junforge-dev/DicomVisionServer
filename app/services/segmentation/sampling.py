@@ -79,6 +79,7 @@ class MaskLayer:
 @dataclass(frozen=True)
 class MaskSlice:
     source_key: SourceKey
+    source_fingerprint: str
     frame_id: str
     sample_id: str
     confirmation_id: str
@@ -90,6 +91,7 @@ class MaskSlice:
     thickness_mm: float
     layers: tuple[MaskLayer, ...]
     mask_epoch: int = 0
+    stable_phase_key: str | None = None
 
 
 def sampling_thickness(source: SourceSnapshot, pixel_to_lps) -> float:
@@ -103,10 +105,21 @@ def sampling_thickness(source: SourceSnapshot, pixel_to_lps) -> float:
     return float(1 / rate)
 
 
-def _slice(plane, layers, revision=0, mask_epoch=0):
-    return MaskSlice(plane.source_key, plane.frame_id, plane.sample_id, plane.confirmation_id,
+def native_slice_index(pixel_to_ijk):
+    """Return the fixed source index for a native-axis plane, independent of display orientation."""
+    xy = pixel_to_ijk[:3, :2]
+    scale = np.linalg.norm(xy, axis=0)
+    fixed = np.flatnonzero(np.all(np.abs(xy) <= scale * 1e-10, axis=1))
+    if len(fixed) != 1:
+        return None
+    axis = int(fixed[0])
+    return axis, int(np.floor(pixel_to_ijk[axis, 3] + .5 + 1e-10))
+
+
+def _slice(source, plane, layers, revision=0, mask_epoch=0, stable_phase_key=None):
+    return MaskSlice(source.key, source.fingerprint, plane.frame_id, plane.sample_id, plane.confirmation_id,
                      plane.geometry_revision, revision, plane.width, plane.height,
-                     plane.pixel_to_lps, plane.thickness_mm, tuple(layers), mask_epoch)
+                     plane.pixel_to_lps, plane.thickness_mm, tuple(layers), mask_epoch, stable_phase_key)
 
 
 def sample_masks(source: SourceSnapshot, masks: tuple[MaskRecord, ...], plane: ConfirmedMaskPlane) -> MaskSlice:
@@ -117,6 +130,7 @@ def sample_masks(source: SourceSnapshot, masks: tuple[MaskRecord, ...], plane: C
     for mask in masks:
         _validate_mask(source, mask)
     transform = np.linalg.solve(source.ijk_to_lps, np.asarray(plane.pixel_to_lps))
+    native = native_slice_index(transform)
     output = [np.zeros((plane.height, plane.width), np.uint8) for _ in masks]
     # Bound coordinate temporaries independently of plane height and organ count.
     for start in range(0, plane.height, 64):
@@ -124,12 +138,14 @@ def sample_masks(source: SourceSnapshot, masks: tuple[MaskRecord, ...], plane: C
         yy, xx = np.mgrid[start:stop, :plane.width]
         ijk = transform[:3, 0, None, None] * xx + transform[:3, 1, None, None] * yy + transform[:3, 3, None, None]
         indices = np.floor(ijk + .5).astype(np.int64)[::-1]
+        if native is not None:
+            indices[2 - native[0]].fill(native[1])
         inside = np.all((indices >= 0) & (indices < np.asarray(source.hu_zyx.shape)[:, None, None]), axis=0)
         for mask, layer in zip(masks, output):
             local = indices - np.asarray(mask.offset_zyx)[:, None, None]
             valid = inside & np.all((local >= 0) & (local < np.asarray(mask.voxels_zyx.shape)[:, None, None]), axis=0)
             layer[start:stop][valid] = mask.voxels_zyx[tuple(local[:, valid])]
-    return _slice(plane, [MaskLayer(m.id, m.revision, data.tobytes()) for m, data in zip(masks, output)])
+    return _slice(source, plane, [MaskLayer(m.id, m.revision, data.tobytes()) for m, data in zip(masks, output)])
 
 
 def _ticket(series):
@@ -237,9 +253,14 @@ class MaskSamplingService:
                 self._releasing.discard(workspace)
 
     @contextmanager
-    def mutation(self, view):
+    def mutation(self, view, *, presented_frame=None):
         key = view.view_group.group_id if view.view_group else view.view_id
         with self._lock:
+            if presented_frame is not None:
+                confirmation, revision = presented_frame
+                if not confirmation:
+                    _conflict('mask-plane-unconfirmed')
+                self._lookup(view, view.view_id, revision, confirmation)
             self._mutating[key] = self._mutating.get(key, 0) + 1
         try:
             yield
@@ -373,16 +394,19 @@ class MaskSamplingService:
         with self._lock:
             cached = {key: self._layers[key] for key in keys if key in self._layers}
         missing = tuple(m for m, key in zip(masks, keys) if key not in cached)
-        sampled = sample_masks(source, missing, plane) if missing else _slice(plane, ())
+        sampled = sample_masks(source, missing, plane) if missing else _slice(source, plane, ())
         by_id = {layer.mask_id: layer for layer in sampled.layers}
         layers = tuple(cached[key] if key in cached else by_id[m.id] for m, key in zip(masks, keys))
-        result = _slice(plane, layers, collection.revision, mask_epoch)
         # Recheck content after expensive work, then pin ownership through cache publication.
         series = series_registry.get(source.key.series_id, workspace_id=access.workspace_id)
         assert_source_current(source, series)
+        view = view_registry.get(request.view_id, workspace_id=access.workspace_id)
+        version, phase_key = view_registry.phase_key_for_sample(view, series)
         with self._lock, self.store.publication_guard(access.workspace_id), \
                 series_registry.publication_guard(), view_registry.publication_guard():
             self._check(frame.start)
+            if phase_key and version is not series_registry.registration_version(access.workspace_id):
+                phase_key = None
             if (self.store.list(source.key).revision != collection.revision
                     or self.store.workspace_revision(access.workspace_id) != mask_epoch):
                 _conflict('collection-revision-conflict')
@@ -398,7 +422,7 @@ class MaskSamplingService:
                     self._sources.move_to_end(frame.start.ticket)
                 while len(self._sources) > MAX_SOURCES or sum(s.hu_zyx.nbytes for s in self._sources.values()) > MAX_SOURCE_CACHE_BYTES:
                     self._sources.popitem(last=False)
-                return result
+                return _slice(source, plane, layers, collection.revision, mask_epoch, phase_key)
 
     def descriptor(self, app, access, view_id, confirmation_id, frame_id, expected_geometry_revision):
         with local_ai_access_guard(app, access):
@@ -416,7 +440,8 @@ class MaskSamplingService:
                 series_registry.publication_guard(), view_registry.publication_guard():
             self._check(frame.start)
             with local_ai_access_guard(app, access):
-                return key, self.store.list(key), self.store.workspace_revision(access.workspace_id), frame.reference
+                return (key, self.store.list(key), self.store.workspace_revision(access.workspace_id),
+                        frame.reference, self.store.history_availability(key))
 
     def list(self, app, access, view_id, expected_source_revision):
         with local_ai_access_guard(app, access):

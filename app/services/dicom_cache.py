@@ -31,6 +31,7 @@ class CachedDicom:
     pixel_min: float
     pixel_max: float
     byte_size: int
+    ramp_source_fingerprint: str | None = None
 
 
 class DicomCache:

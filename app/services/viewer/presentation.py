@@ -3,6 +3,7 @@ from __future__ import annotations
 """DICOM export, corner overlays, orientation, and formatting."""
 
 from app.services.webp_3d_encoder import encode_lossless_3d_webp
+from app.services.dicom_geometry import stack_patient_axes
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -1221,12 +1222,14 @@ class ViewerPresentationMixin:
         rotation_degrees: int,
     ) -> tuple[np.ndarray, np.ndarray]:
         normalized_rotation = compat.viewport_transformer.normalize_rotation_degrees(rotation_degrees)
+        # Pixels rotate image -> canvas. To label screen right/down, trace those
+        # directions back into the already flipped source basis (inverse rotation).
         if normalized_rotation == 90:
-            return y_vector, -x_vector
+            return -y_vector, x_vector
         if normalized_rotation == 180:
             return -x_vector, -y_vector
         if normalized_rotation == 270:
-            return -y_vector, x_vector
+            return y_vector, -x_vector
         return x_vector, y_vector
 
     @staticmethod
@@ -1389,16 +1392,11 @@ class ViewerPresentationMixin:
         )
 
     def _build_stack_orientation_overlay(self, view: ViewRecord, dataset: Dataset | None) -> OrientationOverlay | None:
-        orientation = self._get_dataset_orientation(dataset)
-        if orientation is None:
+        axes = stack_patient_axes(dataset)
+        if axes is None:
             return None
-
-        row_direction = self._normalize_vector(orientation[:3])
-        column_direction = self._normalize_vector(orientation[3:6])
-        if row_direction is None or column_direction is None:
-            return None
-
-        return self._build_direction_orientation_overlay(view, column_direction, row_direction)
+        col, row = axes
+        return self._build_direction_orientation_overlay(view, row, col)
 
     def _build_mpr_orientation_overlay(
         self,

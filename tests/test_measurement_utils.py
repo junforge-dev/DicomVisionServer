@@ -7,6 +7,29 @@ from app.models.measurement import MeasurementPoint, MeasurementToolType
 from app.services.measurement_utils import build_measurement_metrics
 
 
+@pytest.mark.parametrize("tool", ["rect", "ellipse", "freeform"])
+def test_roi_uses_drawn_geometry_and_inclusive_pixel_centers(tool):
+    y, x = np.mgrid[:5, :5]
+    pixels = (10*y+x).astype(np.float32)
+    pixels[1, 1] = np.nan
+    triangle = tool == "freeform"
+    points = [(0, 0), (2, 0), (0, 2)] if triangle else [(.49, .49), (2.51, 2.51)]
+    metrics, _ = build_measurement_metrics(tool, tuple(MeasurementPoint(x,y) for x,y in points), pixels, (.5, 2))
+    selected = [0, 1, 2, 10, 20] if triangle else [12, 21, 22]
+    assert metrics.area == pytest.approx(2 if triangle else 2.02**2 * (math.pi/4 if tool == "ellipse" else 1))
+    assert metrics.mean == pytest.approx(np.mean(selected))
+    assert metrics.standard_deviation == pytest.approx(np.std(selected))
+    assert (metrics.minimum, metrics.maximum) == (min(selected), max(selected))
+
+
+def test_rgb_ellipse_masks_pixels_before_computing_channel_statistics():
+    pixels = np.arange(27).reshape(3, 3, 3)
+    metrics, _ = build_measurement_metrics("ellipse", (MeasurementPoint(0,0), MeasurementPoint(2,2)), pixels, None)
+    selected = pixels[[0,1,1,1,2],[1,0,1,2,1]].ravel()
+    assert metrics.mean == np.mean(selected)
+    assert metrics.standard_deviation == pytest.approx(np.std(selected))
+
+
 @pytest.mark.parametrize("tool_type", ["rect", "ellipse", "freeform"])
 @pytest.mark.parametrize("valid", [True, False], ids=["mixed", "all-invalid"])
 def test_roi_statistics_exclude_invalid_samples(tool_type, valid):
@@ -24,6 +47,50 @@ def test_roi_statistics_exclude_invalid_samples(tool_type, valid):
         assert metrics.standard_deviation == 0
     else:
         assert (metrics.mean, metrics.minimum, metrics.maximum, metrics.standard_deviation) == (None,) * 4
+
+
+@pytest.mark.parametrize(("mode","area","count","mean","perimeter"), [
+    ("polygon", 192., 417, 123.06954436450839, 68.84441020371192),
+    ("smooth", 302.38633455784293, 598, 122.6638795986622, 72.12958878155803),
+])
+def test_freeform_source_boundary_matches_voxplane(mode, area, count, mean, perimeter):
+    y,x = np.indices((64,64))
+    points = tuple(MeasurementPoint(a,b) for a,b in [(16,16),(48,40),(16,40)])
+    metrics, labels = build_measurement_metrics("freeform", points, x+3*y, (.5,1), freeform_mode=mode)
+    assert metrics.area == pytest.approx(area, abs=1e-8)
+    assert metrics.perimeter == pytest.approx(perimeter, rel=1e-13)
+    assert metrics.mean == pytest.approx(mean, abs=1e-8)
+    assert metrics.sample_count == count
+    assert labels[-1] == f"N {count}"
+
+
+def test_crossing_freeform_with_nonzero_signed_area_is_not_quantified():
+    points = tuple(MeasurementPoint(x,y) for x,y in ((0,0),(3,2),(0,2),(2,0)))
+    metrics, labels = build_measurement_metrics("freeform", points, np.ones((4,4)), None)
+    assert labels == ("Invalid ROI contour",)
+    assert metrics.mean is None and metrics.area is None
+    assert metrics.perimeter is None
+
+
+@pytest.mark.parametrize("mode", ["smooth", "polygon"])
+@pytest.mark.parametrize("spacing,unit", [((.5, 2), "mm"), (None, "px"), ((0, 2), "px"), ((1, np.nan), "px")])
+def test_freeform_perimeter_uses_closed_rendered_boundary_even_without_pixels(mode, spacing, unit):
+    from app.services.measurement_geometry import freeform_pixel_boundary
+    vertices = ((16,16), (48,40), (16,40))
+    outline = np.array(freeform_pixel_boundary(vertices, mode))
+    steps = np.roll(outline, -1, axis=0) - outline
+    expected = np.linalg.norm(steps * (spacing if unit == "mm" else (1,1)), axis=1).sum()
+    points = tuple(MeasurementPoint(*p) for p in (*vertices, vertices[0]))
+    metrics, labels = build_measurement_metrics("freeform", points, np.zeros((1,1)), spacing, freeform_mode=mode)
+    assert metrics.perimeter == pytest.approx(expected, abs=1e-10)
+    assert metrics.unit == unit and f"Perimeter {expected:.1f} {unit}" in labels
+    assert metrics.sample_count == 0
+
+
+def test_explicitly_closed_polygon_with_duplicate_sample_is_quantified():
+    points = tuple(MeasurementPoint(x,y) for x,y in ((0,0),(0,2),(0,2),(2,0),(0,0)))
+    metrics, _ = build_measurement_metrics("freeform", points, np.ones((4,4)), None)
+    assert metrics.mean == 1 and metrics.area == 2
 
 
 def test_rect_measurement_metrics_tolerate_points_outside_image() -> None:
@@ -216,7 +283,23 @@ def test_angle_and_curve_measurements_have_known_geometric_truth() -> None:
 
     assert angle_metrics.angle_degrees == pytest.approx(90.0)
     assert curve_metrics.unit == "mm"
-    assert curve_metrics.length == pytest.approx(3.0 + 8.0)
+    assert curve_metrics.length == pytest.approx(11.390183865615008)
+
+
+@pytest.mark.parametrize("spacing, expected", [((.5, 2), 107.62312278965402), (None, 70.68274010339813)])
+def test_curve_length_follows_the_displayed_spline(spacing, expected):
+    points = tuple(MeasurementPoint(x,y) for x,y in ((0,0),(12,18),(26,4),(45,24)))
+    metrics, _ = build_measurement_metrics("curve", points, np.zeros((1,1)), spacing)
+    assert metrics.length == pytest.approx(expected, abs=1e-8)
+    assert metrics.unit == ("mm" if spacing else "px")
+
+
+def test_open_curve_tightens_overshoot_but_never_quantifies_crossing_controls():
+    def length(coords):
+        return build_measurement_metrics("curve",tuple(MeasurementPoint(x,y) for x,y in coords),
+                                         np.zeros((1,1)),(.4,.9))[0].length
+    assert length([(0,0),(10,0),(10,10),(9.9,.1),(0,10)]) == pytest.approx(31.842519666729718)
+    assert length([(0,0),(10,10),(0,10),(10,0)]) is None
 
 
 def test_angle_measurement_uses_anisotropic_dicom_pixel_spacing() -> None:

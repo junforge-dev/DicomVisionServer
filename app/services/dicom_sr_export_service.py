@@ -157,7 +157,10 @@ def _build_sr_measurement_group_item(
         numeric = Dataset()
         numeric.RelationshipType = "CONTAINS"
         numeric.ValueType = "NUM"
-        numeric.ConceptNameCodeSequence = _private_code_sequence(quantity.name)
+        numeric.ConceptNameCodeSequence = (
+            _code_sequence("131191004", "SCT", "Perimeter")
+            if quantity.name.strip().casefold() == "perimeter" else _private_code_sequence(quantity.name)
+        )
         numeric.MeasuredValueSequence = Sequence([value])
         content_items.append(numeric)
 
@@ -215,6 +218,9 @@ def _build_sr_graphic_data(
         points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
     elif measurement.tool_type == "ellipse" and len(points) >= 2:
         points = _ellipse_outline_points(points[0], points[1])
+    elif measurement.tool_type == "curve":
+        from app.services.measurement_geometry import open_curve_pixel_path
+        points = open_curve_pixel_path(tuple(points))
     elif measurement.tool_type == "freeform" and len(points) > 2 and points[0] != points[-1]:
         points = [*points, points[0]]
 

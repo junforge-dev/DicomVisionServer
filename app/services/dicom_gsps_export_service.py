@@ -269,6 +269,9 @@ def _build_graphic_data(
         pixel_points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
     elif tool_type == "ellipse" and len(pixel_points) >= 2:
         pixel_points = _ellipse_outline_points(pixel_points[0], pixel_points[1])
+    elif tool_type == "curve":
+        from app.services.measurement_geometry import open_curve_pixel_path
+        pixel_points = open_curve_pixel_path(tuple(pixel_points))
     elif tool_type == "freeform" and len(pixel_points) > 2 and pixel_points[0] != pixel_points[-1]:
         pixel_points = [*pixel_points, pixel_points[0]]
 

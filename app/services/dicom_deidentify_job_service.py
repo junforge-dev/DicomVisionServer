@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import os
+import stat
 import tempfile
 import threading
 from typing import Literal
@@ -12,6 +14,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from app.core.logging import get_logger
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.schemas.dicom import DicomDeidentifyRequest, DicomTagModifyJobStatusResponse
 from app.services.dicom_deidentify_service import DicomDeidentifyArtifact, dicom_deidentify_service
@@ -25,6 +28,55 @@ from app.services.dicom_job_utils import (
 
 
 DicomDeidentifyJobState = Literal["pending", "running", "succeeded", "failed"]
+logger = get_logger(__name__)
+
+
+def _prepare_spool(path: Path, *, managed: bool) -> Path:
+    if os.name != "posix":
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return path
+
+    if not managed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass  # Inspect the entry itself, not the destination of a link.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise PermissionError("DICOM copy spool is not owned by the current user")
+        if managed and stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _default_spool() -> Path | None:
+    name = "dicomvision-deidentify-jobs"
+    if os.name != "posix":
+        return _prepare_spool(Path(tempfile.gettempdir()) / name, managed=True)
+
+    uid = os.geteuid()
+    try:
+        parent = Path(tempfile.gettempdir()).resolve(strict=True)
+        # Later writes/cleanup use paths. Other users must not be able to
+        # replace an owned directory after the descriptor check (e.g. sticky /tmp).
+        for ancestor in (*reversed(parent.parents), parent):
+            info = ancestor.stat()
+            if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+                raise PermissionError("Untrusted temporary directory")
+        for candidate in (name, f"{name}-{uid}"):
+            try:
+                return _prepare_spool(parent / candidate, managed=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    logger.warning("Private DICOM metadata copy spool unavailable; asynchronous copies disabled")
+    return None
 
 
 @dataclass(frozen=True)
@@ -59,8 +111,7 @@ class DicomDeidentifyJobService:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dicom-deidentify")
         self._jobs: dict[str, DicomDeidentifyJob] = {}
         self._lock = threading.Lock()
-        self._temp_root = temp_root or Path(tempfile.gettempdir()) / "dicomvision-deidentify-jobs"
-        self._temp_root.mkdir(parents=True, exist_ok=True)
+        self._temp_root = _default_spool() if temp_root is None else _prepare_spool(temp_root, managed=False)
         self._delete_stale_temp_files()
 
     def create_job(
@@ -68,6 +119,8 @@ class DicomDeidentifyJobService:
         payload: DicomDeidentifyRequest,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> DicomTagModifyJobStatusResponse:
+        if self._temp_root is None:
+            raise HTTPException(status_code=503, detail="Private DICOM metadata copy storage is unavailable")
         job_id = uuid4().hex
         normalized_workspace_id = normalize_workspace_id(workspace_id)
         job = DicomDeidentifyJob(
@@ -80,7 +133,7 @@ class DicomDeidentifyJobService:
             self._jobs[job_id] = job
             self._prune_locked()
 
-        self._executor.submit(self._run_job, job_id, payload)
+        self._executor.submit(self._run_job, job_id, normalized_workspace_id, payload)
         return self.get_status(job_id, workspace_id=normalized_workspace_id)
 
     def get_status(
@@ -118,8 +171,9 @@ class DicomDeidentifyJobService:
         for artifact in artifacts:
             self._delete_artifact(artifact)
 
-    def _run_job(self, job_id: str, payload: DicomDeidentifyRequest) -> None:
-        self._mark_running(job_id)
+    def _run_job(self, job_id: str, workspace_id: str, payload: DicomDeidentifyRequest) -> None:
+        if not self._mark_running(job_id):
+            return
         try:
             artifact = dicom_deidentify_service.deidentify_series(
                 payload,
@@ -128,24 +182,26 @@ class DicomDeidentifyJobService:
                     processed_count,
                     total_count,
                 ),
-                workspace_id=self._get_job_workspace_id(job_id),
+                workspace_id=workspace_id,
             )
             stored_artifact = self._store_artifact(job_id, artifact)
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
             self._mark_failed(job_id, detail)
             return
-        except Exception as exc:
-            self._mark_failed(job_id, str(exc) or "DICOM de-identification job failed")
+        except Exception:
+            self._mark_failed(job_id, "Could not create the DICOM metadata copy")
             return
 
         self._mark_succeeded(job_id, stored_artifact)
 
-    def _mark_running(self, job_id: str) -> None:
+    def _mark_running(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                job.status = "running"
+            if job is None:
+                return False
+            job.status = "running"
+            return True
 
     def _update_progress(self, job_id: str, processed_count: int, total_count: int) -> None:
         with self._lock:
@@ -166,17 +222,27 @@ class DicomDeidentifyJobService:
     def _mark_succeeded(self, job_id: str, artifact: DicomDeidentifyJobArtifact) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                job.status = "succeeded"
-                job.artifact = artifact
-                job.total_count = max(job.total_count, artifact.modified_count)
-                job.processed_count = artifact.modified_count
-                job.completed_at = utc_now()
+            if job is None:
+                self._delete_artifact(artifact)
+                return
+            job.status = "succeeded"
+            job.artifact = artifact
+            job.total_count = max(job.total_count, artifact.modified_count)
+            job.processed_count = artifact.modified_count
+            job.completed_at = utc_now()
             self._prune_locked()
 
     def _store_artifact(self, job_id: str, artifact: DicomDeidentifyArtifact) -> DicomDeidentifyJobArtifact:
+        if self._temp_root is None:
+            raise RuntimeError("Private DICOM metadata copy storage is unavailable")
         artifact_path = self._temp_root / f"{job_id}.zip"
-        artifact_path.write_bytes(artifact.content)
+        fd = os.open(artifact_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(artifact.content)
+        except OSError:
+            artifact_path.unlink(missing_ok=True)
+            raise
         return DicomDeidentifyJobArtifact(
             path=artifact_path,
             file_name=artifact.file_name,
@@ -246,11 +312,6 @@ class DicomDeidentifyJobService:
             return None
         return job
 
-    def _get_job_workspace_id(self, job_id: str) -> str:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            return job.workspace_id if job is not None else DEFAULT_WORKSPACE_ID
-
     @staticmethod
     def _workspace_query(workspace_id: str) -> str:
         if normalize_workspace_id(workspace_id) == DEFAULT_WORKSPACE_ID:
@@ -273,6 +334,8 @@ class DicomDeidentifyJobService:
             pass
 
     def _delete_stale_temp_files(self) -> None:
+        if self._temp_root is None:
+            return
         delete_stale_temp_files(
             self._temp_root,
             max_age_seconds=self._ARTIFACT_MAX_AGE_SECONDS,

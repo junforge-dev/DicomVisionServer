@@ -14,6 +14,19 @@ class LocalAiCapabilitiesResponse(BaseModel):
     reason: str | None
 
 
+class RadiomicsRuntimeResponse(BaseModel):
+    preset: Literal['CT-native-25HU-v1']
+    versions: dict[str, str]
+
+
+class NoduleRuntimeResponse(BaseModel):
+    model: Literal['lung_nodule_ct_detection']
+    bundle_version: Literal['0.6.10']
+    torch_version: str
+    monai_version: str
+    devices: tuple[Literal['cpu', 'cuda'], ...]
+
+
 class LocalAiStartRequest(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
@@ -22,6 +35,7 @@ class LocalAiStartRequest(BaseModel):
     phase_id: str | None = Field(default=None, min_length=1, max_length=256)
     data_revision: str = Field(min_length=1, max_length=128)
     organs: list[str] = Field(min_length=1, max_length=128)
+    analysis_kind: Literal['organs', 'renal_cysts'] = 'organs'
     device: Literal['auto', 'cpu', 'gpu', 'mps']
     config_generation: StrictInt = Field(ge=0, le=2**53 - 1)
     submission_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r'^\S+$')
@@ -29,6 +43,8 @@ class LocalAiStartRequest(BaseModel):
 
     @model_validator(mode='after')
     def paired_submission(self):
+        if self.analysis_kind == 'renal_cysts' and set(self.organs) != {'kidney_cyst_left', 'kidney_cyst_right'}:
+            raise ValueError('renal_cysts requires both and only the renal cyst labels')
         if (self.submission_id is None) != (self.submission_epoch is None):
             raise ValueError('submission_id and submission_epoch must be supplied together')
         return self
@@ -67,11 +83,30 @@ class LocalAiTargetResponse(BaseModel):
     source_key: SourceKeyResponse | None
     collection_revision: int | None
     submission_epoch: str | None = None
+    # Presence advertises detailed withdrawal receipts. Only a fresh epoch plus
+    # an idle workspace can fence a receipt stranded by a replaced backend.
+    withdrawal_idle: bool | None = None
+
+
+class LocalAiWithdrawalReceipt(BaseModel):
+    submission_id: str
+    job_id: str | None
+    settled: bool
+
+
+class RenalLesionSummary(BaseModel):
+    mask_id: str
+    side: Literal['left', 'right']
+    number: int = Field(gt=0)
+    center_lps_mm: tuple[float, float, float]
+    volume_ml: float = Field(gt=0, allow_inf_nan=False)
+    voxel_count: int = Field(gt=0)
 
 
 class LocalAiResultSummary(BaseModel):
     organs: tuple[str, ...]
     empty_organs: tuple[str, ...]
+    renal_lesions: tuple[RenalLesionSummary, ...] | None = None
 
 
 class LocalAiJobResponse(BaseModel):

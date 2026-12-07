@@ -22,6 +22,7 @@ RUN sed -i \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
       ca-certificates \
+      fonts-noto-cjk \
       libegl1 \
       libgl1 \
       libglib2.0-0 \

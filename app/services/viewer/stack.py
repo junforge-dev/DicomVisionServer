@@ -3,6 +3,17 @@ from __future__ import annotations
 """Stack and standalone PET rendering."""
 
 from app.services.viewer.shared import *  # noqa: F403
+from app.schemas.view import MtfPlane
+
+
+def _mtf_plane(instance, index, shape, transform, canvas, spacing_xy):
+    if not instance.sop_instance_uid:
+        return None
+    h, w = shape[:2]
+    cw, ch = canvas.width, canvas.height
+    m = transform.matrix
+    return MtfPlane(sopInstanceUid=instance.sop_instance_uid, sliceIndex=index, width=w, height=h, spacingXyMm=spacing_xy,
+                    matrix=(m[0,0]*w/cw, m[1,0]*w/ch, m[0,1]*h/cw, m[1,1]*h/ch, m[0,2]/cw, m[1,2]/ch))
 
 
 class ViewerStackMixin:
@@ -174,6 +185,7 @@ class ViewerStackMixin:
 
         return RenderedImageResult(
             meta=ViewImageResponse(
+                mtfPlane=_mtf_plane(instance, view.current_index, source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
                 slice_info=SliceInfo(current=view.current_index, total=len(series.instances)),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
@@ -341,6 +353,7 @@ class ViewerStackMixin:
                 viewId=view.view_id,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 scaleBar=scale_bar,
+                mtfPlane=_mtf_plane(instance, view.current_index, cached.source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
                 cornerInfo=self._serialize_corner_info_overlay(slice_corner_info),
                 measurements=[] if not include_stack_overlay_payloads else self._serialize_measurements(
                     (*visible_measurements, *visible_presentation_measurements),

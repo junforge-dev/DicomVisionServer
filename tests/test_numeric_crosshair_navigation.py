@@ -40,6 +40,55 @@ def assert_conflict(function):
     assert exc.value.status_code == 409
 
 
+def locate(view, frame, point, **overrides):
+    ref = frame.header.metadata['maskPlane']
+    values = dict(viewId=view.view_id, opType='crosshair', subOpType='locatePatient',
+                  coordinateSpace='patient-lps', patientPoint=point,
+                  expectedMprSamplingRevision=ref['geometryRevision'], confirmationId=ref['confirmationId'])
+    return viewer_service.handle_view_operation(ViewOperationRequest(**(values | overrides)),
+                                                view.workspace_id, defer_render=True)
+
+
+@pytest.mark.parametrize('rotated', [False, True])
+def test_locate_off_plane_preserves_pose_and_refreshes_all_slices(scene, rotated):
+    from app.services.mpr import axis_angle_rotation_matrix
+    views, _, _, _ = scene
+    v = views['AX']
+    group = v.view_group
+    rotation = axis_angle_rotation_matrix(np.array([0.,1.,0.]), .41) if rotated else np.eye(3)
+    viewer_service._set_mpr_model_rotation_matrix(group, rotation, pivot_world=np.array([1.,5.,6.]))
+    frame = request_slice(viewer_service, SliceRequest(viewId=v.view_id), v.workspace_id)
+    pt = [2.4,3.7,8.2]
+    result = locate(v, frame, pt)
+    assert set(result.broadcast_view_ids) == {view.view_id for view in views.values()}
+    for view in views.values():
+        after = request_slice(viewer_service, SliceRequest(viewId=view.view_id), v.workspace_id)
+        np.testing.assert_allclose(after.header.metadata['crosshairPatient']['center'],pt,atol=1e-6)
+        z = np.asarray(after.header.geometry.patient_to_pixel)[2] @ [*pt,1.]
+        assert abs(z) < 1e-6
+    np.testing.assert_allclose(viewer_service._get_mpr_model_rotation_matrix(group),rotation)
+    assert_conflict(lambda: locate(v, frame, [1,1,1]))
+
+
+def test_locate_rejects_foreign_plane_outside_volume_and_active_drag(scene):
+    views, frames, center, _ = scene
+    v, f = views['COR'], frames['COR']
+    before = v.view_group.mpr_cursor
+    assert_conflict(lambda: locate(v,frames['AX'],[1,1,1]))
+    with pytest.raises(HTTPException) as exc:
+        locate(v,f,[1e6,1,1])
+    assert exc.value.status_code == 422
+    with pytest.raises(HTTPException) as exc:
+        locate(v,f,None)
+    assert exc.value.status_code == 422
+    v.view_group._numeric_model_rotation_drag = object()
+    assert_conflict(lambda: locate(v,f,[1,1,1]))
+    v.view_group._numeric_model_rotation_drag = None
+    operate(v,'start',center,f.header.metadata['mprRevision'])
+    assert_conflict(lambda: locate(v,f,[1,1,1]))
+    assert v.view_group.mpr_cursor == before and v.mpr_crosshair_drag_active
+
+
 def test_numeric_drag_keeps_origin_revision_until_final_three_plane_confirmation(scene):
     views, frames, center, matrix = scene
     view = views['COR']

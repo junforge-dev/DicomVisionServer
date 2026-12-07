@@ -33,7 +33,8 @@ def gate(monkeypatch):
     revoke_local_ai(fastapi_app)
 
 
-@pytest.mark.parametrize('method,path', [('GET', '/api/v1/ai/capabilities'), ('POST', '/api/v1/ai/probe')])
+@pytest.mark.parametrize('method,path', [('GET', '/api/v1/ai/capabilities'), ('POST', '/api/v1/ai/probe'),
+                                         ('POST', '/api/v1/ai/radiomics/probe'), ('POST', '/api/v1/ai/nodules/probe')])
 @pytest.mark.parametrize('change', [
     {'X-DicomVision-AI-Capability': None}, {'X-DicomVision-AI-Capability': 'wrong'},
     {'Host': 'evil.test:8000'}, {'Host': '127.0.0.1:9000'},
@@ -93,6 +94,51 @@ def test_duplicates_and_public_path_arguments_denied(gate):
     assert gate[1] == []
 
 
+def test_radiomics_probe_refuses_runtime_arguments_and_requires_configured_tool(gate, monkeypatch):
+    client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1', 1))
+    url = '/api/v1/ai/radiomics/probe'
+    assert client.post(url, headers=HEADERS, json={'python': '/tmp/override'}).status_code == 400
+    monkeypatch.delenv('DICOMVISION_RADIOMICS_PYTHON', raising=False)
+    response = client.post(url, headers=HEADERS)
+    assert response.status_code == 409 and response.json()['detail'] == 'radiomics-runtime-unavailable'
+    assert not gate[1]
+
+
+def test_nodules_probe_is_separate_from_totalseg_and_has_no_public_runtime_arguments(gate,monkeypatch):
+    client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1',1))
+    url='/api/v1/ai/nodules/probe'
+    assert client.post(url,headers=HEADERS,json={'bundle':'/not-used'}).status_code == 400
+    assert client.post(url+'?python=override',headers=HEADERS).status_code == 400
+    monkeypatch.delenv('DICOMVISION_NODULE_BUNDLE',raising=False)
+    response=client.post(url,headers=HEADERS)
+    assert response.status_code==409 and response.json()['detail']=='nodule-runtime-unavailable'
+    assert not gate[1]
+
+
+@pytest.mark.skipif(not os.environ.get('DICOMVISION_NODULE_PYTHON'),reason='Requires local pinned MONAI runtime')
+def test_nodule_readiness_detects_synthetic_target_without_any_registered_series(gate):
+    client=TestClient(fastapi_app,base_url='http://127.0.0.1:8000',client=('127.0.0.1',1))
+    response=client.post('/api/v1/ai/nodules/probe',headers=HEADERS)
+    assert response.status_code==200,response.text
+    payload=response.json()
+    assert set(payload)=={'model','bundle_version','torch_version','monai_version','devices'}
+    assert payload['model']=='lung_nodule_ct_detection' and payload['bundle_version']=='0.6.10'
+    assert 'cpu' in payload['devices'] and payload['torch_version'] and payload['monai_version']
+    assert response.headers['cache-control']=='no-store' and not gate[1]
+
+
+@pytest.mark.skipif(not os.environ.get('DICOMVISION_RADIOMICS_PYTHON'), reason='Requires local PyRadiomics')
+def test_radiomics_readiness_exercises_native_features_without_models_or_patient_data(gate):
+    client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1', 1))
+    response = client.post('/api/v1/ai/radiomics/probe', headers=HEADERS)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['preset'] == 'CT-native-25HU-v1'
+    assert set(result['versions']) == {'PyRadiomics', 'SimpleITK', 'numpy'} and all(result['versions'].values())
+    assert response.headers['cache-control'] == 'no-store' and not gate[1]
+    assert os.environ['DICOMVISION_RADIOMICS_PYTHON'] not in response.text
+
+
 def test_stale_generation_and_revoked_probe_never_publish(gate, monkeypatch):
     from app.api.routes import local_ai
     from app.api.local_ai_access import revoke_local_ai
@@ -134,6 +180,53 @@ def test_probe_errors_redacted_and_threadpool(gate, monkeypatch, caplog):
         assert response.status_code == 503
         assert TOKEN not in response.text + caplog.text
         assert '/private/model' not in response.text + caplog.text
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(('endpoint', 'hook'), [('probe','probe_environment'), ('nodules/probe','probe_nodule_runtime')])
+def test_loopback_disconnect_cancels_only_the_admitted_probe(gate, monkeypatch, endpoint, hook):
+    import asyncio
+    import socket
+    import uvicorn
+    from app.api.local_ai_access import start_local_ai
+    from app.api.routes import local_ai
+    from app.services.local_ai.process import WorkerCancelled
+
+    started, cancelled = threading.Event(), threading.Event()
+    def wait_for_disconnect(*args, cancel, **kwargs):
+        started.set()
+        if cancel.wait(5):
+            cancelled.set()
+        raise WorkerCancelled('cancelled')
+    monkeypatch.setattr(local_ai, hook, wait_for_disconnect)
+
+    async def exercise():
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+            state = start_local_ai(fastapi_app, Settings(APP_PORT=port, LOCAL_AI_CAPABILITY=TOKEN, LOCAL_AI_ALLOWED_ORIGINS=[ORIGIN]))
+            server = uvicorn.Server(uvicorn.Config(fastapi_app, lifespan='off', log_config=None, access_log=False))
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(5):
+                    while not server.started:
+                        if task.done(): await task
+                        await asyncio.sleep(.01)
+                _, writer = await asyncio.open_connection('127.0.0.1', port)
+                try:
+                    headers = {**HEADERS, 'Host':f'127.0.0.1:{port}', 'Content-Length':'0'}
+                    lines = [f'POST /api/v1/ai/{endpoint} HTTP/1.1', *(f'{k}: {v}' for k,v in headers.items()), '', '']
+                    writer.write('\r\n'.join(lines).encode('ascii'))
+                    await writer.drain()
+                    assert await asyncio.to_thread(started.wait, 3)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                assert await asyncio.to_thread(cancelled.wait, 3)
+            finally:
+                server.should_exit = True
+                await asyncio.wait_for(task, 8)
+            assert state.capabilities is None and not state._operations
     asyncio.run(exercise())
 
 
@@ -188,11 +281,12 @@ def test_queued_probe_rejects_invalidated_original_authority_before_invocation(g
             return result
         monkeypatch.setattr(workspace_activity_service, 'touch', invalidate_on_touch)
     else:
-        dispatch = local_ai.run_in_threadpool
+        from app.api import local_ai_disconnect
+        dispatch = local_ai_disconnect.run_in_threadpool
         async def invalidate_before_dispatch(function, *args, **kwargs):
             invalidate_access(change, state)
             return await dispatch(function, *args, **kwargs)
-        monkeypatch.setattr(local_ai, 'run_in_threadpool', invalidate_before_dispatch)
+        monkeypatch.setattr(local_ai_disconnect, 'run_in_threadpool', invalidate_before_dispatch)
     client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1', 1))
     response = client.post('/api/v1/ai/probe', headers=HEADERS)
     assert calls == [], 'revoked/replaced requests must never invoke the probe'
@@ -316,12 +410,13 @@ def test_spawn_and_revocation_are_linearized_then_cancel_without_holding_executi
 def test_probe_post_await_still_rejects_original_authority_replacement(gate, monkeypatch, change, status):
     from app.api.routes import local_ai
     state, calls = gate
-    dispatch = local_ai.run_in_threadpool
+    from app.api import local_ai_disconnect
+    dispatch = local_ai_disconnect.run_in_threadpool
     async def invalidate_after_dispatch(function, *args, **kwargs):
         result = await dispatch(function, *args, **kwargs)
         invalidate_access(change, state)
         return result
-    monkeypatch.setattr(local_ai, 'run_in_threadpool', invalidate_after_dispatch)
+    monkeypatch.setattr(local_ai_disconnect, 'run_in_threadpool', invalidate_after_dispatch)
     client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1', 1))
     response = client.post('/api/v1/ai/probe', headers=HEADERS)
     assert len(calls) == 1

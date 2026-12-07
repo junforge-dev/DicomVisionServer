@@ -212,7 +212,10 @@ def test_stack_window_reuses_the_latest_move_operation_queue() -> None:
     assert handlers._should_queue_mpr_operation(
         "Stack",
         handlers.ViewOperationRequest(viewId="stack", opType="zoom", actionType="move", x=0, y=-4),
-    ) is False
+    ) is True
+    for op_type in ("zoom", "pan", "rotate3d"):
+        assert not handlers._should_queue_mpr_operation(
+            "3D", handlers.ViewOperationRequest(viewId="volume", opType=op_type, actionType="move"))
 
 
 def test_3d_rotate_start_marks_latest_interaction(monkeypatch) -> None:
@@ -393,6 +396,7 @@ def test_pan_zoom_start_marks_interaction_and_end_debounces_final(monkeypatch) -
                 },
             ) == {"ok": True}
 
+        await _wait_for(lambda: len(scheduled) == 2)
         return marked, scheduled
 
     marked, scheduled = asyncio.run(run())

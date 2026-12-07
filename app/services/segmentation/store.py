@@ -117,6 +117,12 @@ class SegmentationStore:
             return dict(bytes=history.retained_bytes((state.undo, state.redo, state.requests)),
                         undo_count=len(state.undo), redo_count=len(state.redo), replay_count=len(state.requests))
 
+    def history_availability(self, key: SourceKey) -> tuple[bool, bool]:
+        state = self._workspace(key.workspace_id)
+        with state.lock:
+            return (any(e.source_key == key for e in reversed(state.undo)),
+                    any(e.source_key == key for e in reversed(state.redo)))
+
     @staticmethod
     def _command(expected_collection_revision, idempotency_key):
         if (type(expected_collection_revision) is not int or expected_collection_revision < 0
@@ -178,7 +184,7 @@ class SegmentationStore:
         if changes and moving is None:
             entry = history.HistoryEntry(source.key, tuple(deltas), revision)
             undo.append(entry)
-            redo.clear()
+            redo = [e for e in redo if e.source_key != source.key]
         elif moving is not None:
             direction, entry = moving
             origin, target = (undo, redo) if direction == 'undo' else (redo, undo)

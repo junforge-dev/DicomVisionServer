@@ -1,5 +1,7 @@
+from dataclasses import dataclass, replace
 from threading import RLock
 from uuid import uuid4
+from weakref import ReferenceType, ref
 
 from fastapi import HTTPException
 
@@ -14,9 +16,11 @@ from app.core import (
 )
 from app.core.logging import get_logger
 from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
-from app.models.viewer import ViewRecord
+from app.models.viewer import SeriesRecord, ViewRecord
 from app.schemas.view import ViewCreateRequest, ViewCreateResponse
 from app.services.dicom_compatibility import get_series_volume_compatibility
+from app.services.four_d_service import four_d_service
+from app.services.legacy_export_frames import ExportFrame, ExportFrameCache
 from app.services.series_registry import series_registry
 from app.services.view_group_registry import view_group_registry
 
@@ -38,6 +42,25 @@ FUSION_VIEW_TYPE_TO_PANE_ROLE = {
     "FusionPETCoronalMip": FUSION_PANE_PET_CORONAL_MIP,
 }
 VOLUME_VIEW_TYPES = {"MPR", "AX", "COR", "SAG", "3D"}
+
+
+@dataclass(frozen=True)
+class _PhaseBinding:
+    view: ReferenceType[ViewRecord]
+    root_id: str
+    member_id: str
+    root_owner: ReferenceType[SeriesRecord]
+    member_owner: ReferenceType[SeriesRecord]
+    key: str
+    version: object
+    verified: bool
+
+
+def _registration_owner(record: SeriesRecord, records: list[SeriesRecord]) -> SeriesRecord | None:
+    # Manifest/preview requests rematerialize virtual members of the same registration.
+    if not record.is_virtual:
+        return record
+    return next((r for r in records if r.series_id == record.source_series_id and not r.is_virtual), None)
 
 
 def _is_ct_series(series) -> bool:
@@ -66,6 +89,8 @@ class ViewRegistry:
     def __init__(self) -> None:
         self._publication_lock = RLock()
         self._view_by_id: dict[str, ViewRecord] = {}
+        self._phase_bindings: dict[str, _PhaseBinding] = {}
+        self._export_frames = ExportFrameCache()
         self._lock = RLock()
 
     def create(self, payload: ViewCreateRequest, workspace_id: str = DEFAULT_WORKSPACE_ID) -> ViewCreateResponse:
@@ -95,6 +120,17 @@ class ViewRegistry:
             create_series_id = payload.series_id
             create_secondary_series_id = payload.secondary_series_id
 
+        root_owner = member_owner = None
+        key = None
+        if (payload.view_type in {"MPR", "AX", "COR", "SAG"}
+                and payload.four_d_source_series_id and payload.expected_stable_phase_key):
+            version, records = series_registry.registration_snapshot(normalized_workspace_id)
+            root = next((r for r in records if r.series_id == payload.four_d_source_series_id), None)
+            if root is not None and any(r is series for r in records):
+                key = four_d_service.resolve_stable_phase_key(root.series_id, series.series_id, records)
+                root_owner = _registration_owner(root, records)
+                member_owner = _registration_owner(series, records)
+
         with self._publication_lock, self._lock:
             view = ViewRecord(
                 view_id=str(uuid4()),
@@ -120,6 +156,9 @@ class ViewRegistry:
                     workspace_id=normalized_workspace_id,
                 )
             self._view_by_id[view.view_id] = view
+            if root_owner and member_owner and version is not None and key and key == payload.expected_stable_phase_key:
+                self._phase_bindings[view.view_id] = _PhaseBinding(
+                    ref(view), root.series_id, series.series_id, ref(root_owner), ref(member_owner), key, version, True)
         logger.info(
             "create view view_id=%s series_id=%s view_type=%s workspace_id=%s view_group_key=%s group_id=%s",
             view.view_id,
@@ -131,6 +170,31 @@ class ViewRegistry:
         )
         return ViewCreateResponse(viewId=view.view_id)
 
+    def phase_key_for_sample(self, view: ViewRecord, member: SeriesRecord) -> tuple[object | None, str | None]:
+        """Resolve outside publication locks. Caller must pin and recheck the version."""
+        with self._lock:
+            binding = self._phase_bindings.get(view.view_id)
+        if (binding is None or binding.view() is not view or binding.member_id != member.series_id
+                or view.series_id != member.series_id or view.workspace_id != member.workspace_id):
+            return None, None
+        version = series_registry.registration_version(view.workspace_id)
+        if version is binding.version:
+            return version, binding.key if binding.verified else None
+        version, records = series_registry.registration_snapshot(view.workspace_id)
+        root = next((r for r in records if r.series_id == binding.root_id), None)
+        root_owner, member_owner = binding.root_owner(), binding.member_owner()
+        if version is None:
+            return None, None
+        verified = (root is not None and root_owner is not None and member_owner is not None
+                    and any(r is member for r in records)
+                    and _registration_owner(root, records) is root_owner
+                    and _registration_owner(member, records) is member_owner
+                    and four_d_service.resolve_stable_phase_key(root.series_id, member.series_id, records) == binding.key)
+        with self._lock:
+            if self._phase_bindings.get(view.view_id) is binding:
+                self._phase_bindings[view.view_id] = replace(binding, version=version, verified=verified)
+        return version, binding.key if verified else None
+
     def get(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
         with self._lock:
             view = self._view_by_id.get(view_id)
@@ -141,10 +205,29 @@ class ViewRegistry:
                 raise HTTPException(status_code=404, detail="viewId not found")
             return view
 
+    def publish_export_frame(self, frame: ExportFrame) -> str | None:
+        # create() allocates a fresh UUID per view. A late render cannot
+        # repopulate a closed view or attach to a replacement view.
+        with self._lock:
+            if frame.view_id not in self._view_by_id:
+                return None
+            return self._export_frames.put(frame)
+
+    def get_export_frame(self, view_id: str, workspace_id: str | None, token: str) -> tuple[ExportFrame, str]:
+        workspace = normalize_workspace_id(workspace_id)
+        with self._lock:
+            frame = self._export_frames.frames.get(token)
+            view = self._view_by_id.get(view_id)
+            if frame is None or frame.view_id != view_id or view is None or view.workspace_id != workspace:
+                raise HTTPException(409, "Export frame unavailable; present a new settled frame")
+            return frame, view.view_type
+
     def delete(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
         with self._publication_lock, self._lock:
             view = self.get(view_id, workspace_id=workspace_id)
             self._view_by_id.pop(view_id, None)
+            self._phase_bindings.pop(view_id, None)
+            self._export_frames.discard_view(view_id)
             return view
 
     def list_all(self, workspace_id: str | None = None) -> list[ViewRecord]:
@@ -173,6 +256,8 @@ class ViewRegistry:
             views = [view for view in self._view_by_id.values() if view.workspace_id == normalized_workspace_id]
             for view in views:
                 self._view_by_id.pop(view.view_id, None)
+                self._phase_bindings.pop(view.view_id, None)
+                self._export_frames.discard_view(view.view_id)
             return views
 
 

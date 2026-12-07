@@ -141,6 +141,8 @@ def build_bundle(args: argparse.Namespace) -> Path:
         "vtk",
         "--collect-data",
         "vtk",
+        "--add-data",
+        f"{server_root / 'app/services/local_ai/managed_assets'}:app/services/local_ai/managed_assets",
         "--collect-all",
         "jpeg_ls",
         "--collect-all",

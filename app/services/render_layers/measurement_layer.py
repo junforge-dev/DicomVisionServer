@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from app.models.measurement import MeasurementPoint, MeasurementRecord
-from app.services.measurement_geometry import build_smooth_path_points
+from app.services.measurement_geometry import build_smooth_path_points, freeform_pixel_boundary
 from app.services.render_layers.render_context import LayerSpace, RenderContext
 
 
@@ -38,7 +38,13 @@ class MeasurementLayer:
             screen_points = tuple(self._transform_point(point, context, scale=scale) for point in measurement.points)
             if not screen_points:
                 continue
-            self._draw_measurement(draw, font, measurement, screen_points, width * scale, height * scale, scale=scale)
+            outline = ()
+            if measurement.tool_type == "freeform":
+                boundary = freeform_pixel_boundary(tuple((p.x,p.y) for p in measurement.points),measurement.freeform_mode)
+                if not boundary:
+                    continue
+                outline = tuple(self._transform_point(MeasurementPoint(*p),context,scale=scale) for p in (*boundary,boundary[0]))
+            self._draw_measurement(draw, font, measurement, screen_points, width * scale, height * scale, scale=scale, outline=outline)
         return image.resize((width, height), resample=Image.Resampling.LANCZOS)
 
     @staticmethod
@@ -57,6 +63,7 @@ class MeasurementLayer:
         height: int,
         *,
         scale: int,
+        outline=(),
     ) -> None:
         if measurement.tool_type in {"line", "alignment-horizontal", "alignment-vertical"} and len(points) >= 2:
             self._draw_line(draw, points[:2], scale=scale)
@@ -69,7 +76,7 @@ class MeasurementLayer:
         elif measurement.tool_type == "curve" and len(points) >= 2:
             self._draw_curve(draw, points, scale=scale)
         elif measurement.tool_type == "freeform" and len(points) >= 3:
-            self._draw_freeform(draw, points, scale=scale)
+            self._draw_polyline(draw, outline, scale=scale)
         else:
             return
 
@@ -101,9 +108,6 @@ class MeasurementLayer:
 
     def _draw_curve(self, draw: ImageDraw.ImageDraw, points: tuple[tuple[float, float], ...], *, scale: int) -> None:
         self._draw_polyline(draw, build_smooth_path_points(points), scale=scale)
-
-    def _draw_freeform(self, draw: ImageDraw.ImageDraw, points: tuple[tuple[float, float], ...], *, scale: int) -> None:
-        self._draw_polyline(draw, build_smooth_path_points(points, close_path=True), scale=scale)
 
     def _draw_polyline(self, draw: ImageDraw.ImageDraw, points: Iterable[tuple[float, float]], *, scale: int) -> None:
         point_list = list(points)

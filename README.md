@@ -23,10 +23,12 @@ Server 是 DICOM 发现、渲染、视图状态、导出和计算密集型分析
 - 缩略图、角标、DICOM Tag、序列、实例、4D phase 和视图 metadata 服务。
 - PACS DICOMweb QIDO/WADO 与 DIMSE C-ECHO/C-FIND/C-GET。
 - 2D、Compare、Layout、MPR、斜切 MPR、MIP、3D VR、3D Surface、4D phase 和 PET/CT Fusion。
+- 4D MPR 在切相时保留患者坐标（LPS）和切面方向，不追踪随呼吸移动的组织。已识别的各相须分别支持 MPR；同一有效参考系内，只要标准化后的体轴方向兼容、目标体覆盖当前患者位置，原点、像素间距和层数可以不同。所有切片都缺少参考系 UID 时，仅保留同网格切换。不做跨参考系配准或不同采集方向的面内旋转校正。
+- 对以 `Gated, n%` 描述关联的 CT，相同描述和网格不能覆盖采集 UID、重建核或重建算法的冲突。每个序列汇总所有切片上的已知标记，仅关联标记一致的序列；均未提供标记的旧数据仍可按显式时相描述分组。采集时间和内容时间都不是相位标记，时间差本身不能证明属于同一次或不同次采集。
 - 3D 自适应模板、Surface 参数、去床板、自由裁剪、相机重置和移动端视口适配。
 - 测量 ROI 指标、MTF/FWHM、水模 QA 和实时 hover/draft 交互。
 - MPR 阈值分割、VOI、分割 overlay metadata 和导入/导出数据流。
-- DICOM Tag 修改、批量任务、脱敏任务、DICOM SR/GSPS 和图像导出。
+- DICOM Tag 修改、批量任务、DICOM 元数据副本、DICOM SR/GSPS 和图像导出。字段副本不处理像素内的烧录文字，不保证匿名。
 - Socket.IO 实时图像推送、view ack、进度事件、错误事件和播放状态同步。
 
 ## 产品截图
@@ -65,6 +67,8 @@ uv run python run.py
 - 健康检查: `http://127.0.0.1:8000/health`
 
 ## 配置
+
+PNG 和 DICOM Secondary Capture 的角标、测量文字及注释由服务端写入像素。需要中文时请在**运行后端**的机器上保留中文字体：macOS 可用冬青黑体简体，Windows 可用微软雅黑，Debian 可安装 `fonts-noto-cjk`（Dockerfile 已声明）。找不到可绘制所选文字的字体时，导出返回 422，不会用方框替代文字。取消相应叠加也可以导出底图。
 
 常用环境变量：
 

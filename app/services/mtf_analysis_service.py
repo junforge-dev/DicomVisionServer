@@ -40,7 +40,7 @@ class MtfAnalysisService:
                 message="MTF point-source analysis is only available for original 2D Stack or PET views.",
                 suggestion="Open the original 2D series and select the point-source ROI there.",
             )
-        if len(payload.points) < 2:
+        if payload.source_region is None and len(payload.points) < 2:
             self._raise_analysis_error(
                 code="mtf-roi-points-missing",
                 message="MTF analysis requires two ROI corner points.",
@@ -48,6 +48,9 @@ class MtfAnalysisService:
             )
 
         view_snapshot = deepcopy(view)
+        if payload.source_region is not None and payload.source_slice_index is None:
+            self._raise_analysis_error(code="mtf-source-slice-unavailable", message="Source index required.",
+                                       suggestion="Redraw on the current source image.")
         if payload.source_slice_index is not None:
             series = series_registry.get(
                 view_snapshot.series_id,
@@ -60,12 +63,16 @@ class MtfAnalysisService:
                     suggestion="Return to the source slice and select the point-source ROI again.",
                 )
             view_snapshot.current_index = payload.source_slice_index
+            if payload.source_region and payload.source_region.sop_instance_uid != series.instances[view_snapshot.current_index].sop_instance_uid:
+                raise HTTPException(status_code=409, detail={"code":"mtf-source-slice-unavailable",
+                    "message":"Source SOP instance has changed.", "suggestion":"Redraw on the current source image."})
 
         try:
-            image_points = tuple(
+            image_points = (tuple(MeasurementPoint(x=x, y=y) for x,y in payload.source_region.pixel_corners)
+                            if payload.source_region else tuple(
                 self._context._resolve_normalized_point_to_image_point(view_snapshot, point.x, point.y)
                 for point in payload.points[:2]
-            )
+            ))
             source_pixels, spacing_xy, _ = self._context._resolve_measurement_source_context(view_snapshot)
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else "The source image could not be read."
@@ -91,26 +98,29 @@ class MtfAnalysisService:
                 suggestion="Use a source image with a larger pixel matrix.",
             )
 
-        left = max(0, min(math.floor(image_points[0].x), math.floor(image_points[1].x)))
-        right = min(image_width - 1, max(math.ceil(image_points[0].x), math.ceil(image_points[1].x)))
-        top = max(0, min(math.floor(image_points[0].y), math.floor(image_points[1].y)))
-        bottom = min(image_height - 1, max(math.ceil(image_points[0].y), math.ceil(image_points[1].y)))
-        left, right, expanded_w = self._ensure_minimum_interval(left, right, image_width)
-        top, bottom, expanded_h = self._ensure_minimum_interval(top, bottom, image_height)
-
-        roi = np.asarray(source_pixels[top : bottom + 1, left : right + 1], dtype=np.float64)
-        if roi.size == 0:
+        # Select pixel centers before asking for the extra context needed for the FFT.
+        x0, x1 = sorted(point.x for point in image_points)
+        y0, y1 = sorted(point.y for point in image_points)
+        left, right = max(0, math.ceil(x0)), min(image_width - 1, math.floor(x1))
+        top, bottom = max(0, math.ceil(y0)), min(image_height - 1, math.floor(y1))
+        if left > right or top > bottom:
             self._raise_analysis_error(
                 code="mtf-roi-empty",
-                message="The selected MTF ROI does not overlap the source image.",
+                message="The selected MTF ROI contains no source pixel centers.",
                 suggestion="Select the point source again inside the image bounds.",
             )
 
+        sample_left, sample_right, expanded_w = self._ensure_minimum_interval(left, right, image_width)
+        sample_top, sample_bottom, expanded_h = self._ensure_minimum_interval(top, bottom, image_height)
+        roi = source_pixels[sample_top:sample_bottom + 1, sample_left:sample_right + 1]
+        source_bounds = (left - sample_left, top - sample_top, right - sample_left, bottom - sample_top)
         sample_count = int(roi.size)
         try:
             from app.services.mtf import MtfAnalyzer
 
-            analysis = MtfAnalyzer.analyze_roi(roi, spacing_xy=spacing_xy)
+            analysis = MtfAnalyzer.analyze_roi(roi, spacing_xy=spacing_xy, source_bounds=source_bounds,
+                                               method=payload.analysis_method, context=(source_pixels,sample_top,sample_left),
+                                               check_stability=payload.check_stability)
         except ValueError as exc:
             self._raise_value_error(exc)
 
@@ -119,10 +129,11 @@ class MtfAnalysisService:
         def rounded(value: float | None) -> float | None:
             return None if value is None else round(float(value), 4)
 
-        curve = [
-            MtfCurvePointPayload(frequency=round(float(freq), 6), value=round(float(value), 6))
-            for freq, value in zip(analysis.frequencies, analysis.values)
-        ]
+        def curve(frequencies: np.ndarray, values: np.ndarray) -> list[MtfCurvePointPayload]:
+            return [
+                MtfCurvePointPayload(frequency=round(float(freq), 6), value=round(float(value), 6))
+                for freq, value in zip(frequencies, values, strict=True)
+            ]
 
         quality_warnings = [
             MtfQualityWarningPayload(code=warning.code, message=warning.message)
@@ -138,10 +149,21 @@ class MtfAnalysisService:
             )
 
         return ViewMtfAnalyzeResponse(
+            analysisMethod=payload.analysis_method,
+            actualMethod=analysis.actual_method,
             viewId=view_snapshot.view_id,
             viewportKey=payload.viewport_key,
             points=payload.points[:2],
             metrics=MtfMetricsPayload(
+                sensitivity=analysis.sensitivity,
+                fitQuality=analysis.fit_quality,
+                sampling=({
+                    "center":(sample_left+analysis.center_x,sample_top+analysis.center_y),
+                    "integrationSize":tuple(w*8.8*s for w,s in zip(analysis.support_xy,spacing_xy or (1.,1.))),
+                    "backgroundInnerSize":tuple(w*8*s for w,s in zip(analysis.support_xy,spacing_xy or (1.,1.))),
+                    "backgroundOuterSize":tuple(w*12*s for w,s in zip(analysis.support_xy,spacing_xy or (1.,1.))),
+                    "contextPixels":math.prod(analysis.context_shape),
+                } if analysis.support_xy is not None else None),
                 mtf50=rounded(analysis.mtf50),
                 mtf10=rounded(analysis.mtf10),
                 mtf50W=rounded(analysis.mtf50_w),
@@ -158,7 +180,9 @@ class MtfAnalysisService:
                 unit=unit,
                 sourceSizeCorrected=False,
             ),
-            curve=curve,
+            curve=curve(analysis.frequencies, analysis.values),
+            curveW=curve(analysis.frequencies_w, analysis.values_w),
+            curveH=curve(analysis.frequencies_h, analysis.values_h),
             qualityWarnings=quality_warnings,
             isPlaceholder=False,
         )
@@ -186,6 +210,23 @@ class MtfAnalysisService:
     @classmethod
     def _raise_value_error(cls, error: ValueError) -> NoReturn:
         message = str(error)
+        if message.startswith("Gaussian sidelobe fallback") and "Insufficient real background" in message:
+            cls._raise_analysis_error(code="mtf-fallback-background-incomplete", message=message,
+                suggestion="Select an isolated point source with enough acquired background on all sides.")
+        if "Insufficient real background" in message:
+            cls._raise_analysis_error(code="mtf-background-incomplete", message=message,
+                suggestion="Choose a point source with enough acquired background on every side.")
+        if "signed DC" in message:
+            cls._raise_analysis_error(
+                code="mtf-unstable-direct-dc", message=message,
+                suggestion="Check the isolated point and surrounding background, or compare the legacy estimator.",
+            )
+        if "outside the selected ROI" in message:
+            cls._raise_analysis_error(
+                code="mtf-source-outside-selection",
+                message=message,
+                suggestion="Draw the ROI around the point source itself with background on all sides.",
+            )
         if "non-finite" in message:
             cls._raise_analysis_error(
                 code="mtf-non-finite-roi",

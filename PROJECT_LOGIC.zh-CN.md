@@ -409,7 +409,7 @@ HTTP 入口：`POST /api/v1/view/qa/water/analyze`
 | Socket `image_update` | `ViewSocketHub._emit_render_message()` | 推送 `ViewImageResponse` meta 和 PNG/JPEG bytes。 | JPEG 多用于拖拽快速预览；PNG 用于稳定最终帧。 |
 | `POST /view/mtf/analyze` | `MtfAnalysisService.analyze()` | 将 ROI 映射到图像像素并计算 MTF50/MTF10/FWHM。 | 依赖 2D 图像和 ROI，有 spacing 时输出 `lp/mm`。 |
 | `POST /view/qa/water/analyze` | `WaterPhantomQaService.analyze()` | 自动检测水模 ROI 并计算准确性、均匀性、噪声。 | 检测失败时返回 error 状态，前端应展示失败原因。 |
-| `POST /view/export` | `ViewerService.export_view_by_id()` | 按当前 view 状态重渲染并打包 PNG/DICOM。 | 前端 overlay 默认不在后端图像中，导出时需通过 request 传入。 |
+| `POST /view/export` | `ViewerService.export_view_by_id()` | 按请求来源导出已呈现帧或当前 view。 | legacy PNG 的已呈现帧协议见第 10 节。 |
 
 ## 7. Socket API 注释
 
@@ -493,7 +493,7 @@ HTTP 入口：`POST /api/v1/view/qa/water/analyze`
 
 入口：`POST /api/v1/view/export`
 
-`ViewerService.export_view_by_id()` 会按当前 view 状态重新渲染图像，然后根据请求导出：
+旧请求不带 `exportFrameToken` 或 numeric `clientSnapshot` 时，按当前 view 状态导出：
 
 | 格式 | 说明 |
 | --- | --- |
@@ -501,6 +501,18 @@ HTTP 入口：`POST /api/v1/view/qa/water/analyze`
 | DICOM | 生成 Secondary Capture DICOM。 |
 
 `_apply_export_overlays()` 会把前端传入的部分叠加层绘制到导出图片上。注意日常浏览时，多数叠加层在前端显示；导出时才需要后端把它们烘焙到图片里。
+
+**已呈现的 legacy PNG。** 客户端在无损静帧实际呈现后，使用该次 `image_update` 的 `viewId` 和 `exportFrameToken`。服务端只使用该 workspace、该 view 的缓存帧，不重新渲染。帧过期或来源不匹配返回 409，不能去掉 token 重试。测量和标注按 ID、类型从同一缓存帧取值。
+
+开启角标时，`overlays.cornerInfo` 传点击时可见的四角文字，`overlays.cornerInfoFrameToken` 传展示层随这些角标独立保存的来源 token。它必须与底图 token 相同，不能在组装请求时从当前 view 补填。此协议与 numeric 展示快照一样信任客户端捕获的显示值，并不把 token 当作文字的数字签名。服务端保留本地化、分组、位置和顺序；关闭角标时传 null，不附角标 token。旧的带底图 token、但未提供角标来源的请求只能选择该缓存帧能核实的角标行；不能核实则返回 409，不静默删行。
+
+临时悬停读数只可来自该帧已冻结的显示快照；尚不可用时保留当时的显示状态，不读取之后的 hover 响应或其他帧的值。无法确认正在呈现的图像来源时，不应发起该次导出。
+
+**普通 PNG 尺寸。** 可选的 `pngLongEdge` 只接受 512 至 8192 的整数。缺省、null 或匹配原长边时不缩放；其他格式不接受非空值。服务端在原尺寸合成整帧后再缩放，不裁剪或重绘叠加层。尺寸遵循 Qt 6.11.1 的 KeepAspectRatio 整数分支（包括近方形特例），放大用 bilinear，缩小用 FFmpeg AREA 加权平均。需缩放且输入或输出超过 16 Mi 像素时，同一进程只允许一个这样的任务，忙时返回 503 和 Retry-After。
+
+与 Qt Smooth 的像素比较不要求逐字节一致：实测 4 倍灰阶阶跃 64→192 的过渡一致，无过冲；2.5 倍缩小的单像素细线在 Qt RGB32 中为 50/51，本实现为 51/51（8 位灰度容差 1）。这是上述基准的容差，不是对所有图像的误差上界；Qt 对一些较小的 ARGB32 图像使用不同滤波路径，本实现固定采用面积缩小。
+
+普通不透明 2D Qt Quick 捕获以实际的 RGB32（或不透明的预乘格式）为对照。彩色纹理 823×607→512×377 及竖版 607×823→377×512 的全帧回归中，R/G/B 三通道相对 Qt 6.11.1 的最大绝对误差均为 1，整体平均约 0.39。直接缩放 RGB888 不是该捕获路径。此对照不代表匿名导出重绘的直通 ARGB32，也不代表 VoxPlane 独立 3D viewport 的 RGB888 快照。
 
 ## 11. 常见开发定位
 

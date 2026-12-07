@@ -2,6 +2,7 @@ import asyncio
 import gc
 import io
 import os
+import shutil
 import time
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError, replace
@@ -213,6 +214,44 @@ def test_derived_secondary_with_explicit_us_remains_rejected(tmp_path):
     assert caught.value.code == "unsupported-derived-ct"
 
 
+def test_explicit_local_derived_approval_binds_every_file_and_does_not_change_dicom(tmp_path, monkeypatch):
+    import hashlib
+    from app.services.segmentation.source import _file_content_key, _json_bytes, verification_candidate
+    from shutil import copytree
+    root = tmp_path / 'original'
+    files = _phantom(root)
+    for path in files.paths:
+        ds = pydicom.dcmread(path)
+        ds.ImageType = ['DERIVED', 'SECONDARY', 'AXIAL']
+        ds.save_as(path, enforce_file_format=True)
+    original = _load(root)
+    with pytest.raises(SegmentationValidationError, match='ORIGINAL'):
+        capture_source(original, phase_id=None)
+    candidate, digest = verification_candidate(original)
+    legacy = hashlib.sha256(_json_bytes(["derived-axial-hu-ct-v1",
+                            sorted(_file_content_key(i) for i in original.instances)])).hexdigest()
+    monkeypatch.setenv('DICOMVISION_VERIFIED_DERIVED_CT_SHA256', legacy)
+    with pytest.raises(SegmentationValidationError, match='verified locally'):
+        capture_source(original, phase_id=None)
+    monkeypatch.setenv('DICOMVISION_VERIFIED_DERIVED_CT_SHA256', digest)
+    copytree(root, tmp_path / 'uploaded')
+    uploaded = _load(tmp_path / 'uploaded', workspace='imported')
+    assert capture_source(uploaded, phase_id=None).fingerprint == candidate.fingerprint
+    path = uploaded.instances[0].path
+    ds = pydicom.dcmread(path)
+    assert ds.ImageType[0] == 'DERIVED'
+    ds.SeriesDescription = 'Same UID and geometry, but different source bytes'
+    ds.save_as(path, enforce_file_format=True)
+    with pytest.raises(SegmentationValidationError) as exc:
+        capture_source(uploaded, phase_id=None)
+    assert exc.value.code == 'unsupported-derived-ct'
+    for tag, val in [('RescaleType','US'),('ImageType',['DERIVED','SECONDARY','MIP'])]:
+        ds = pydicom.dcmread(path); ds.RescaleType='HU'; setattr(ds,tag,val)
+        ds.save_as(path, enforce_file_format=True)
+        with pytest.raises(SegmentationValidationError):
+            verification_candidate(uploaded)
+
+
 def test_rejects_2d_duplicate_references_and_nonfinite_pixels(tmp_path):
     _phantom(tmp_path)
     series = _load(tmp_path)
@@ -327,6 +366,26 @@ def test_replacement_with_same_uids_invalidates_results(tmp_path, change):
     assert caught.value.code == "source-not-current"
 
 
+def test_fingerprint_survives_workspace_reopen_but_binds_sop_uid(tmp_path):
+    original, reopened = tmp_path / "original", tmp_path / "reopened"
+    phantom = _phantom(original)
+    first = capture_source(_load(original), phase_id=None)
+    series_registry.clear()
+    dicom_cache.clear()
+    shutil.copytree(original, reopened)
+    second = capture_source(_load(reopened, workspace="reopened"), phase_id=None)
+    assert second.key.workspace_id != first.key.workspace_id
+    assert second.key.data_revision != first.key.data_revision
+    assert second.fingerprint == first.fingerprint
+
+    path = reopened / phantom.paths[0].relative_to(original)
+    ds = pydicom.dcmread(path)
+    ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+    ds.save_as(path, enforce_file_format=True)
+    changed = capture_source(_load(reopened, workspace="reopened"), phase_id=None)
+    assert changed.fingerprint != second.fingerprint
+
+
 def test_virtual_phases_have_distinct_native_sources(tmp_path):
     study_uid, series_uid, frame_uid = generate_uid(), generate_uid(), generate_uid()
     for phase in (1, 2):
@@ -355,6 +414,14 @@ def test_virtual_phases_have_distinct_native_sources(tmp_path):
     with pytest.raises(SegmentationValidationError) as caught:
         capture_source(phases[0], phase_id=phases[1].series_id)
     assert caught.value.code == "phase-mismatch"
+
+    reopened = _load(tmp_path, workspace="reopened")
+    reopened_phases = sorted((s for s in series_registry.list_all(workspace_id=reopened.workspace_id)
+                              if s.is_virtual), key=lambda s: s.four_d_phase_sort_value)
+    for previous, phase in zip(snapshots, reopened_phases, strict=True):
+        current = capture_source(reopened, phase_id=phase.series_id)
+        assert current.fingerprint == previous.fingerprint
+        assert current.key.phase_id != previous.key.phase_id
 
 
 def test_wrong_workspace_and_unrelated_phase_rejected(tmp_path):

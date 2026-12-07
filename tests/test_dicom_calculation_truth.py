@@ -127,21 +127,21 @@ def test_rotated_acquisition_mpr_four_edge_labels_follow_screen_rotation(tmp_pat
     expected_by_viewport = {
         MPR_VIEWPORT_AXIAL: {
             0: ("A", "L", "P", "R"),
-            90: ("L", "P", "R", "A"),
+            90: ("R", "A", "L", "P"),
             180: ("P", "R", "A", "L"),
-            270: ("R", "A", "L", "P"),
+            270: ("L", "P", "R", "A"),
         },
         MPR_VIEWPORT_CORONAL: {
             0: ("S", "L", "I", "R"),
-            90: ("L", "I", "R", "S"),
+            90: ("R", "S", "L", "I"),
             180: ("I", "R", "S", "L"),
-            270: ("R", "S", "L", "I"),
+            270: ("L", "I", "R", "S"),
         },
         MPR_VIEWPORT_SAGITTAL: {
             0: ("S", "P", "I", "A"),
-            90: ("P", "I", "A", "S"),
+            90: ("A", "S", "P", "I"),
             180: ("I", "A", "S", "P"),
-            270: ("A", "S", "P", "I"),
+            270: ("P", "I", "A", "S"),
         },
     }
 

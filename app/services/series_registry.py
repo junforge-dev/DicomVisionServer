@@ -23,15 +23,18 @@ from pydicom.uid import (
 )
 
 from app.core.logging import get_logger
+from app.core.source_file import FileStamp
 from app.core.upload_lease import UploadLease
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import DicomCompatibilityIssue, LoadFolderRequest, LoadFolderResponse, SeriesSummary
 from app.services.dicom_cache import dicom_cache
-from app.services.mr_display import is_mr, mr_image_error, mr_volume_signature, without_padding
+from app.services.mr_display import ct_hu_supported, is_mr, mr_image_error, mr_volume_signature, without_padding
+from app.services.pet_quantification import whole_body_reference_key
 from app.services.dicom_compatibility import build_dicom_compatibility_issues, build_series_view_capabilities
 from app.services.dicom_gsps_import_service import is_gsps_dataset, parse_gsps_dataset
 from app.services.four_d_service import four_d_service
+from app.services.gated_ct import source_from_header
 from app.services.pet_quantification import derive_pet_auto_range
 from app.services.pseudocolor import (
     DEFAULT_PSEUDOCOLOR_PRESET,
@@ -129,6 +132,10 @@ SCAN_HEADER_TAGS = (
     "ComplexImageComponent",
     "MRDiffusionSequence",
     "RescaleType",
+    "MultienergyCTAcquisition", "DerivationDescription", "DerivationCodeSequence", "SourceImageSequence",
+    "SeriesType", "DecayCorrection", "DecayCorrectionDateTime", "AcquisitionDateTime",
+    "AcquisitionDate", "AcquisitionTime", "SeriesDate", "SeriesTime", "TimezoneOffsetFromUTC",
+    "AcquisitionUID", "ConvolutionKernel", "ReconstructionAlgorithm",
 )
 
 
@@ -144,6 +151,7 @@ class SeriesRegistry:
     def __init__(self) -> None:
         self._publication_lock = RLock()
         self._series_by_id: dict[str, SeriesRecord] = {}
+        self._registration_versions: dict[str, object] = {}
         self._series_id_by_key: dict[str, str] = {}
         self._series_id_by_instance_path: dict[str, str] = {}
         self._montage_tile_cache: OrderedDict[tuple[object, ...], bytes] = OrderedDict()
@@ -169,15 +177,12 @@ class SeriesRegistry:
         except ValueError:
             relative_parent_text = path.parent.name
 
-        for value in (
+        phase = four_d_service.extract_phase_from_text(
             getattr(dataset, "SeriesDescription", None),
             relative_parent_text,
             path.stem,
-        ):
-            phase = four_d_service.extract_phase_from_text(value)
-            if phase is not None:
-                return phase.label_value
-        return ""
+        )
+        return phase.label_value if phase is not None else ""
 
     @classmethod
     def _build_series_key(cls, folder: Path, series_instance_uid: str | None, fallback_path: Path, dataset) -> str:
@@ -484,18 +489,15 @@ class SeriesRegistry:
         instance_keys_by_series_key: dict[str, set[str]],
         path: Path,
         dataset,
+        registered_stamp: FileStamp | None = None,
     ) -> None:
         instance_key = self._build_series_instance_key(path, dataset)
         if instance_key in instance_keys_by_series_key[series_key]:
             return
         instance_keys_by_series_key[series_key].add(instance_key)
-        series.instances.append(
-            self._build_instance_record(
-                path,
-                dataset,
-                len(series.instances) + 1,
-            )
-        )
+        instance = self._build_instance_record(path, dataset, len(series.instances) + 1)
+        instance.registered_stamp = registered_stamp
+        series.instances.append(instance)
 
     @staticmethod
     def _build_instance_record(path: Path, dataset, default_instance_number: int) -> InstanceRecord:
@@ -508,6 +510,8 @@ class SeriesRegistry:
         )
         return InstanceRecord(
             path=path,
+            gated_ct_source=source_from_header(dataset),
+            frame_of_reference_uid=str(getattr(dataset, "FrameOfReferenceUID", "") or "") or None,
             sop_instance_uid=getattr(dataset, "SOPInstanceUID", None),
             instance_number=instance_number,
             rows=getattr(dataset, "Rows", None),
@@ -537,6 +541,8 @@ class SeriesRegistry:
             has_window_center=SeriesRegistry._has_header_value(dataset, "WindowCenter"),
             number_of_frames=SeriesRegistry._safe_positive_int(getattr(dataset, "NumberOfFrames", None)),
             mr_volume_signature=mr_volume_signature(dataset),
+            pet_start_reference=whole_body_reference_key(dataset),
+            ct_hu_supported=ct_hu_supported(dataset),
             mr_image_error=mr_image_error(dataset),
             mr_localizer=is_mr(dataset) and bool({"LOCALIZER", "SCOUT"}.intersection(getattr(dataset, "ImageType", ()))),
         )
@@ -561,7 +567,11 @@ class SeriesRegistry:
         gsps_datasets: list[tuple[Path, object]] = []
 
         for path in scan_paths:
-
+            # Bind the header to its file version without hashing during import.
+            try:
+                stamp = FileStamp.from_stat(path.stat())
+            except OSError:
+                continue
             dataset = self._read_dataset_header(path)
             if dataset is None:
                 continue
@@ -609,6 +619,7 @@ class SeriesRegistry:
                 instance_keys_by_series_key=instance_keys_by_series_key,
                 path=path,
                 dataset=dataset,
+                registered_stamp=stamp,
             )
 
         attached_gsps_paths = self._attach_presentation_states(grouped.values(), gsps_datasets)
@@ -691,7 +702,7 @@ class SeriesRegistry:
         series.instances[:] = self._sort_instances(series.instances)
         if series.source_lease is not None:
             series.source_lease.mark_published()
-        self._series_by_id[series.series_id] = series
+        self._publish_registration(series)
         self._series_id_by_key[self._build_workspace_scoped_key(series.workspace_id, series_key)] = series.series_id
         self._index_series_instances(series)
 
@@ -1149,7 +1160,7 @@ class SeriesRegistry:
                     instances=self._sort_instances(instances),
                     source_lease=series.source_lease,
                 )
-                self._series_by_id[virtual_series.series_id] = virtual_series
+                self._publish_registration(virtual_series)
                 virtual_series_records.append(virtual_series)
 
         return virtual_series_records
@@ -1213,6 +1224,7 @@ class SeriesRegistry:
                          if s.is_virtual and s.source_series_id in replaced_ids}
             # A removed phase must not survive with the replacement parent's generation.
             for series_id in phase_ids:
+                self._registration_versions[normalized_workspace_id] = object()
                 self._series_by_id.pop(series_id)
             if replaced_ids:
                 segmentation_store.retire_series(normalized_workspace_id, replaced_ids | phase_ids)
@@ -1220,6 +1232,20 @@ class SeriesRegistry:
             self._apply_loaded_four_d_metadata(series_list, normalized_workspace_id)
             series_list.sort(key=lambda item: (not item.is_image_series, item.series_id))
             return LoadFolderResponse(seriesId=series_list[0].series_id, seriesList=series_list)
+
+    def _publish_registration(self, series: SeriesRecord) -> None:
+        # All writes run under the publication and registry locks. Tokens cannot
+        # be reused by a workspace that is released and subsequently reopened.
+        self._registration_versions[series.workspace_id] = object()
+        self._series_by_id[series.series_id] = series
+
+    def registration_version(self, workspace_id: str) -> object | None:
+        with self._lock:
+            return self._registration_versions.get(workspace_id)
+
+    def registration_snapshot(self, workspace_id: str) -> tuple[object | None, list[SeriesRecord]]:
+        with self._lock:
+            return self.registration_version(workspace_id), self.list_all(workspace_id=workspace_id)
 
     def get(self, series_id: str, workspace_id: str | None = None) -> SeriesRecord:
         with self._lock:
@@ -1256,6 +1282,7 @@ class SeriesRegistry:
         with self._publication_lock, self._lock:
             if workspace_id is not None:
                 normalized_workspace_id = normalize_workspace_id(workspace_id)
+                self._registration_versions.pop(normalized_workspace_id, None)
                 series_ids = {
                     series.series_id
                     for series in self._series_by_id.values()
@@ -1292,6 +1319,7 @@ class SeriesRegistry:
                 )
                 return
             self._series_by_id.clear()
+            self._registration_versions.clear()
             self._series_id_by_key.clear()
             self._series_id_by_instance_path.clear()
             self._montage_tile_cache.clear()

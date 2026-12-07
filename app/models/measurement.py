@@ -17,6 +17,7 @@ MeasurementToolType = Literal[
 MeasurementUnit = Literal["mm", "px"]
 MeasurementAreaUnit = Literal["mm2", "px2"]
 DrawingScope = Literal["image", "series"]
+FreeformMode = Literal["polygon", "smooth"]
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,8 @@ class MeasurementMetrics:
     standard_deviation: float | None = None
     minimum: float | None = None
     maximum: float | None = None
+    sample_count: int | None = None
+    perimeter: float | None = None
 
 
 @dataclass(frozen=True)
@@ -58,3 +61,4 @@ class MeasurementRecord:
     world_points: tuple[tuple[float, float, float], ...] = field(default_factory=tuple)
     label_lines: tuple[str, ...] = field(default_factory=tuple)
     scope: DrawingScope = "image"
+    freeform_mode: FreeformMode = "polygon"

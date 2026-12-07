@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 import importlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,55 @@ def test_tiny_stroke_on_mask_larger_than_candidate_budget(monkeypatch, operation
     assert api().brush_mask(source, result, plane, [[3., 3., 3.]], .5, operation) is result
 
 
+@pytest.mark.parametrize('axis', range(3))
+@pytest.mark.parametrize('sign', [-1,1])
+def test_half_layer_brush_paints_the_displayed_native_voxel_with_either_normal(axis, sign):
+    from app.services.segmentation.sampling import sample_masks
+    affine = np.array([[0.,-2.,0.,16.],[.5,0.,0.,-3.],[0.,0.,-3.,20.],[0.,0.,0.,1.]])
+    source = SourceSnapshot(SourceKey('test','ct',None,'r'),'rev',np.zeros((4,4,4)),affine,'1',(),())
+    other = [(axis+1)%3,(axis+2)%3]
+    ijk = np.full(3,1.); ijk[axis] = 1.5
+    origin = (affine @ [*ijk,1])[:3]
+    matrix = np.eye(4)
+    matrix[:3,0] = affine[:3,other[0]]; matrix[:3,1] = affine[:3,other[1]]*sign
+    normal = np.cross(matrix[:3,0],matrix[:3,1])
+    matrix[:3,2] = normal/np.linalg.norm(normal); matrix[:3,3] = origin
+    plane = ConfirmedMaskPlane('v',source.key,'f',1,1,1,matrix,np.linalg.norm(affine[:3,axis]))
+    mask = _mask(source, voxels_zyx=np.zeros((1,1,1),bool), manual_empty=True,
+                 provenance=replace(_mask(source).provenance, manually_edited=True))
+    painted = api().brush_mask(source,mask,plane,[origin],.1,'paint')
+    expected = np.floor(ijk+.5).astype(int)[::-1]
+    np.testing.assert_array_equal(painted.offset_zyx, expected)
+    assert sample_masks(source,(painted,),plane).layers[0].data == bytes([1])
+    assert api().brush_mask(source,painted,plane,[origin],.1,'erase').manual_empty
+
+
+def test_swept_sphere_uses_physical_radius_across_slices_with_confirmed_centers():
+    affine = np.array([[0.,-1.5,0.,12.],[.75,0.,0.,-8.],[0.,0.,-2.,20.],[0.,0.,0.,1.]])
+    shape = (6,7,8)
+    source = SourceSnapshot(SourceKey('sphere','ct',None,'r'),'rev',np.zeros(shape),affine,'1',(),())
+    path = np.array([[4.5,-6.5,14.], [7.5,-4.25,14.]])
+    plane_matrix = np.eye(4); plane_matrix[:3,3] = path[0]
+    plane = ConfirmedMaskPlane('v',source.key,'f',1,5,5,plane_matrix,2.)
+    blank = _mask(source, voxels_zyx=np.zeros((1,1,1),bool), manual_empty=True,
+                  provenance=replace(_mask(source).provenance, manually_edited=True))
+    actual = api().brush_mask(source,blank,plane,path,5.,'paint',brush_shape='sphere')
+    voxels = {tuple(row) for row in np.argwhere(actual.voxels_zyx) + actual.offset_zyx}
+    expected = set()
+    for k,j,i in np.ndindex(shape):
+        point = (affine @ [i,j,k,1.])[:3]
+        segment = path[1] - path[0]
+        position = np.clip(np.dot(point-path[0],segment) / np.dot(segment,segment),0,1)
+        if np.linalg.norm(point-(path[0]+position*segment)) <= 2.5:
+            expected.add((k,j,i))
+    assert voxels == expected and {row[0] for row in voxels} == {2,3,4}
+    flat = api().brush_mask(source,blank,plane,path,5.,'paint')
+    assert flat.voxels_zyx.shape[0] == 1
+    assert api().brush_mask(source,actual,plane,path,5.,'erase',brush_shape='sphere').manual_empty
+    with pytest.raises(SegmentationValidationError, match='confirmed plane'):
+        api().brush_mask(source,blank,plane,path+[0,0,.1],5.,'paint',brush_shape='sphere')
+
+
 def test_brush_output_limit_checked_before_allocating_union(monkeypatch):
     import app.models.segmentation as models
     source = SourceSnapshot(SourceKey('large-brush', 'ct', None, 'r'), 'fp',
@@ -63,10 +113,11 @@ def test_brush_output_limit_checked_before_allocating_union(monkeypatch):
 
 
 @pytest.mark.parametrize('case', CASES, ids=lambda c: c['name'])
-def test_oblique_swept_disk_edits_voxel_centers(case):
+@pytest.mark.parametrize('normal_sign', [-1, 1])
+def test_oblique_swept_disk_edits_voxel_centers(case, normal_sign):
     source = SourceSnapshot(SourceKey('brush', 'ct', None, 'r'), 'fp',
         np.zeros(case['shape_kji']), np.array(case['ijk_to_lps']), '1.2', (), ())
-    normal = np.array(case['normal_lps'])
+    normal = normal_sign * np.array(case['normal_lps'])
     u = np.cross(normal, [0, 1, 0]); u /= np.linalg.norm(u)
     matrix = np.eye(4)
     matrix[:3, :3] = np.column_stack((u, np.cross(normal, u), normal))
@@ -226,12 +277,38 @@ def test_style_delete_history_routes_and_stale_stroke_aba(confirmed):
     assert store.list(source.key).masks[0].label == 'Renamed'
 
 
-@pytest.mark.parametrize('route', ['style', 'delete', 'undo', 'redo', 'statistics'])
+@pytest.mark.parametrize('route', ['style', 'delete', 'undo', 'redo', 'statistics', 'radiomics'])
 def test_all_new_routes_require_original_access_and_explicit_source(confirmed, route):
     payload = history_command(confirmed, 'guard') if route in ('undo', 'redo') else metadata_command(confirmed)
     assert send(confirmed, payload, route, {'Forwarded': 'for=127.0.0.1'}).status_code == 403
     payload['source_key']['workspace_id'] = 'other'
     assert send(confirmed, payload, route).status_code == 409
+
+
+@pytest.mark.skipif(not os.environ.get('DICOMVISION_RADIOMICS_PYTHON'), reason='Local PyRadiomics not configured')
+def test_radiomics_protected_ct_report(confirmed):
+    _, _, source, full, *_ = confirmed
+    result = send(confirmed, metadata_command(confirmed), 'radiomics')
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert result.headers['cache-control'] == 'no-store'
+    assert report['source_key'] == asdict(source.key)
+    assert report['source_fingerprint'] == source.fingerprint
+    assert report['voxel_count'] == int(full.sum())
+    features = {row['name']: row['value'] for row in report['features']}
+    assert len(features) == 14
+    assert features['Mean'] == pytest.approx(np.mean(source.hu_zyx[full], dtype=np.float64))
+
+
+def test_radiomics_rechecks_mask_after_worker_returns(confirmed, monkeypatch):
+    from app.services.segmentation import radiomics
+    def change_during_run(*args, **kwargs):
+        assert send(confirmed, metadata_command(confirmed, label='changed'), 'style').status_code == 200
+        return {}
+    monkeypatch.setattr(radiomics, 'calculate_reserved', change_during_run)
+    result = send(confirmed, metadata_command(confirmed), 'radiomics')
+    assert result.status_code == 409
+    assert result.json()['detail'] == 'collection-revision-conflict'
 
 
 def test_noop_preserves_geometry_history_and_redo(confirmed):
@@ -248,9 +325,70 @@ def test_noop_preserves_geometry_history_and_redo(confirmed):
     assert (now['undo_count'], now['redo_count']) == (history['undo_count'], history['redo_count'])
 
 
+def test_candidate_edit_starts_empty_and_reopens_painted_mask_without_a_new_revision(confirmed):
+    from app.services.segmentation.nodule_masks import candidate_ref
+    mod, _, source, _, _, _, _ = confirmed
+    store = mod.mask_sampling.store
+    ref = candidate_ref(source, [0., 0., 0., 3., 3., 3.])
+    payload = dict(history_command(confirmed, 'open'), edit_ref=ref, label='Lesion 1')
+    post = lambda data: send(confirmed, data, 'nodules/mask')
+    assert send(confirmed,payload,'nodules/mask',{'Forwarded':'for=127.0.0.1'}).status_code == 403
+    foreign = replace(source, key=replace(source.key, phase_id='other'))
+    assert post(dict(payload,edit_ref=candidate_ref(foreign,[0.,0.,0.,3.,3.,3.]))).status_code == 409
+    assert post(dict(payload,frame_id='other')).status_code == 409
+    reply = post(payload)
+    assert reply.status_code == 200, reply.text
+    receipt = reply.json()
+    assert post(payload).json() == receipt
+    mask = store.list(source.key).masks[-1]
+    assert mask.id == receipt['mask_id'] and mask.manual_empty and not mask.voxels_zyx.any()
+    assert mask.provenance.manually_edited and mask.label == 'Lesion 1'
+    stroke = command(confirmed,mask_id=mask.id,expected_mask_revision=mask.revision,
+                     expected_collection_revision=receipt['collection_revision'])
+    assert send(confirmed, stroke).status_code == 200
+    collection = store.list(source.key)
+    assert collection.masks[-1].voxels_zyx.any()
+    n = store.history_info(source.key.workspace_id)['undo_count']
+    reopen = dict(payload,idempotency_key='reopen',expected_collection_revision=collection.revision,label='Renamed by caller')
+    assert post(reopen).json() == dict(receipt,collection_revision=collection.revision)
+    assert store.list(source.key) is collection and collection.masks[-1].label == 'Lesion 1'
+    assert store.history_info(source.key.workspace_id)['undo_count'] == n
+    hide = metadata_command(confirmed, 'hide', mask_id=mask.id,
+        expected_collection_revision=collection.revision, expected_mask_revision=collection.masks[-1].revision,
+        visible=False)
+    assert send(confirmed, hide, 'style').status_code == 200
+    hidden = store.list(source.key)
+    assert not hidden.masks[-1].visible
+    reopen.update(expected_collection_revision=hidden.revision,idempotency_key='reopen-hidden')
+    shown = post(reopen)
+    assert shown.status_code == 200 and shown.json()['mask_id'] == mask.id
+    visible = store.list(source.key).masks[-1]
+    assert visible.visible and visible.label == mask.label
+    np.testing.assert_array_equal(visible.voxels_zyx, hidden.masks[-1].voxels_zyx)
+    reopen['expected_collection_revision'] = shown.json()['collection_revision']
+    assert post(dict(reopen,idempotency_key='second',edit_ref=candidate_ref(source,[0.,0.,0.,4.,3.,3.]))).json()['mask_id'] != mask.id
+
+
+def test_nodule_detection_is_frame_bound_and_cannot_select_an_executable(confirmed, monkeypatch):
+    from app.services.local_ai import nodules
+    payload = {k:v for k,v in history_command(confirmed,'test').items()
+               if k in ('view_id','confirmation_id','frame_id','source_key','expected_source_revision','expected_geometry_revision')}
+    assert send(confirmed, payload, 'nodules', {'Forwarded':'for=127.0.0.1'}).status_code == 403
+    assert send(confirmed, dict(payload,python='/tmp/other'), 'nodules').status_code == 422
+    monkeypatch.delenv('DICOMVISION_NODULE_PYTHON', raising=False)
+    assert send(confirmed, payload, 'nodules').json()['detail'] == 'nodule-runtime-unavailable'
+    stale = dict(payload, expected_source_revision='stale')
+    assert send(confirmed, stale, 'nodules').json()['detail'] == 'source-not-current'
+    def switch_view(*args, **kwargs):
+        confirmed[1].series_id = 'another-ct'
+        return {}
+    monkeypatch.setattr(nodules,'detect',switch_view)
+    assert send(confirmed, payload, 'nodules').status_code == 409
+
+
 @pytest.mark.parametrize('change', [dict(diameter_mm=0.), dict(diameter_mm=201.),
     dict(points_lps=[[0., 0.]]), dict(points_lps=[[0., 0., 0.]] * 2049),
-    dict(operation='select')])
+    dict(operation='select'), dict(brush_shape='cube')])
 def test_stroke_shape_limits_before_publication(confirmed, change):
     before = confirmed[0].mask_sampling.store.list(confirmed[2].key)
     assert send(confirmed, command(confirmed, **change)).status_code == 422

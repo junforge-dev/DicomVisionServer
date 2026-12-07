@@ -120,13 +120,19 @@ def handle_view_operation(
 
     from app.services.segmentation.sampling import mask_sampling
     # Mark the mutation interval, but hold no sampling/ownership lock while handlers run.
-    with mask_sampling.mutation(view):
+    locate = payload.op_type == VIEW_OP_TYPE_CROSSHAIR and payload.sub_op_type == 'locatePatient'
+    frame = (payload.confirmation_id, payload.expected_mpr_sampling_revision) if locate else None
+    with mask_sampling.mutation(view, presented_frame=frame):
         if payload.numeric_slice_context is not None:
             from app.services.slice_service import apply_numeric_slice_context
             apply_numeric_slice_context(service, view, payload.numeric_slice_context)
 
         is_crosshair = payload.op_type == VIEW_OP_TYPE_CROSSHAIR
-        active_viewport_changed = _sync_mpr_active_viewport(service, view) if is_mpr_view and not is_crosshair else False
+        # State sync copies the source focus itself, after checking the target geometry.
+        active_viewport_changed = (
+            _sync_mpr_active_viewport(service, view)
+            if is_mpr_view and not is_crosshair and payload.op_type != VIEW_OP_TYPE_MPR_STATE_SYNC else False
+        )
         operation_handler = _get_operation_handler(payload)
         render_decision = operation_handler(service, view, series, payload, is_mpr_view)
         # A rejected crosshair gesture must not steal another viewport's focus.

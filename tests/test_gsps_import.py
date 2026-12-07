@@ -101,6 +101,27 @@ def test_load_folder_attaches_gsps_to_source_series_without_extra_series(tmp_pat
     assert states[0].measurements[0].label_lines == ("210.2 mm",)
 
 
+def test_open_graphic_preserves_all_vertices_in_legacy_overlay(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from app.services.viewer_service import ViewerService
+
+    source = _create_test_dicom(tmp_path / "source.dcm")
+    path = tmp_path / "state.dcm"
+    _create_gsps(path, source)
+    dataset = dcmread(path)
+    graphic = dataset.GraphicAnnotationSequence[0].GraphicObjectSequence[0]
+    graphic.NumberOfGraphicPoints = 4
+    graphic.GraphicData = [1.5, 2.5, 8.5, 5.5, 10.5, 9.5, 12.5, 4.5]
+    record = parse_gsps_dataset(dataset, path)[0].measurements[0]
+    assert record.tool_type == "polyline"
+    payload, = ViewerService._serialize_measurements(
+        (record,), image_transform=SimpleNamespace(matrix=np.eye(3)), canvas_width=16, canvas_height=12,
+    )
+    assert payload.tool_type == "polyline"
+    assert [(p.x*16, p.y*12) for p in payload.points] == [(1,2),(8,5),(10,9),(12,4)]
+    assert payload.slice_index is None
+
+
 def test_old_dicomvision_one_based_centers_remain_compatible(tmp_path: Path) -> None:
     source = _create_test_dicom(tmp_path / "source.dcm")
     path = tmp_path / "old-gsps.dcm"

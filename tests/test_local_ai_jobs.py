@@ -179,6 +179,95 @@ def test_task7_submission_never_admitted_retry_and_epoch_guard(setup, monkeypatc
     assert stale.value.detail == 'workspace-released'
 
 
+def test_withdraw_is_idempotent_and_late_start_cannot_create_a_worker(setup):
+    _, access, series, view_id, _, create = setup
+    svc = create(max_retained_jobs=1)
+    request = submission_for(svc, access, series, view_id)
+    assert svc.withdraw(access, request) and svc.withdraw(access, request)
+    with pytest.raises(HTTPException, match='submission-withdrawn'):
+        svc.start(access, request)
+    with pytest.raises(HTTPException, match='idempotency-conflict'):
+        svc.withdraw(access, request.model_copy(update={'organs':['liver']}))
+    with pytest.raises(HTTPException, match='workspace-released'):
+        svc.withdraw(access, request.model_copy(update={'submission_epoch':'another-epoch'}))
+    with pytest.raises(HTTPException, match='job-retention-limit'):
+        svc.withdraw(access, request.model_copy(update={'submission_id':'other'}))
+    assert not svc._jobs
+
+
+def test_withdraw_receipt_distinguishes_tombstone_from_worker_exit_and_clean_scratch(setup):
+    app, access, series, view_id, _, create = setup
+    running, finish = threading.Event(), threading.Event()
+
+    def worker(config, **kwargs):
+        running.set()
+        assert finish.wait(5)
+        return WorkerResult(0, '')
+
+    svc = create(worker)
+    client, headers = api_client(app, access, svc)
+    url = '/api/v1/ai/submissions/withdraw?receipt=true'
+    command = submission_for(svc, access, series, view_id)
+    def withdraw(cmd):
+        response = client.post(url, headers=headers, json=cmd.model_dump())
+        assert response.status_code == 200
+        return response.json()
+
+    absent = command.model_copy(update={'submission_id':'never-started'})
+    tombstone = dict(submission_id=absent.submission_id, job_id=None, settled=True)
+    assert withdraw(absent) == withdraw(absent) == tombstone
+    with pytest.raises(HTTPException, match='submission-withdrawn'):
+        svc.start(access, absent)
+    try:
+        job = svc.start(access, command)
+        assert running.wait(5)
+        active = dict(submission_id=command.submission_id, job_id=job.id, settled=False)
+        assert withdraw(command) == active
+        assert svc._jobs[job.id].cancel.is_set()
+    finally:
+        finish.set()
+    entry = svc._jobs[job.id]
+    entry.thread.join(5)
+    assert not entry.thread.is_alive()
+    with svc._lock:
+        for flag in ('cleanup_pending', 'quarantined'):
+            setattr(entry, flag, True)
+            assert svc.withdraw(access, command, receipt=True) == active
+            setattr(entry, flag, False)
+    assert withdraw(command) == {**active, 'settled':True}
+
+
+def test_withdraw_after_lost_start_receipt_cancels_only_an_exact_command(setup):
+    _, access, series, view_id, _, create = setup
+    svc = create()
+    request = submission_for(svc, access, series, view_id)
+    completed = wait_job(svc, access, svc.start(access, request).id)
+    assert completed.state == 'ready'
+    with pytest.raises(HTTPException, match='idempotency-conflict'):
+        svc.withdraw(access, request.model_copy(update={'organs':['liver']}))
+    assert svc.get(access, completed.id).state == 'ready'
+    assert svc.withdraw(access, request)
+    assert svc.get(access, completed.id).state == 'cancelled'
+    with pytest.raises(HTTPException, match='submission-withdrawn'):
+        svc.start(access, request)
+
+
+def test_withdrawal_requires_workspace_authority_and_the_issued_epoch(setup):
+    app, access, series, view_id, _, create = setup
+    svc = create()
+    request = submission_for(svc, access, series, view_id)
+    client, headers = api_client(app, access, svc)
+    url, body = '/api/v1/ai/submissions/withdraw', request.model_dump()
+    assert client.post(url, json=body).status_code == 403
+    assert client.post(url, headers={**headers, 'X-DicomVision-Workspace-Id':'other'}, json=body).status_code == 409
+    assert client.post(url, headers=headers, json={**body,'submission_id':None,'submission_epoch':None}).status_code == 422
+    assert not svc._submissions
+    reply = client.post(url, headers=headers, json=body)
+    assert reply.json() is True and reply.headers['cache-control'] == 'no-store'
+    assert client.post('/api/v1/ai/jobs', headers=headers, json=body).json()['detail'] == 'submission-withdrawn'
+    assert not svc._jobs
+
+
 @pytest.mark.parametrize('live_state', ['clear', 'pending', 'quarantined'])
 def test_task7_cleanup_status_preserves_history_and_reports_live_ownership(setup, monkeypatch, live_state):
     from app.services.local_ai.process import WorkerCleanupError
@@ -317,6 +406,80 @@ def test_real_stage_order_and_ready_apply(setup):
     assert service.get(access, job.id).state == 'applied'
     assert len(store.list(job.source_key).masks) == 2
     assert not list(service.scratch_root.iterdir())
+
+
+@pytest.mark.parametrize('empty', [False, True])
+def test_renal_job_publishes_individual_lesions_only_after_apply(setup, empty):
+    from app.schemas.local_ai import LocalAiStartRequest
+    from app.services.segmentation.nrrd import NrrdVolume, write_nrrd
+    from tests.test_local_ai_results import LIMITS
+    app, access, series, view_id, store, create = setup
+    sides = ['kidney_cyst_left', 'kidney_cyst_right']
+    access._state.capabilities = replace(access._state.capabilities, organs=tuple(sides))
+    snapshot = capture_source(series, phase_id=None)
+    def worker(config, *, manifest_path, **kwargs):
+        root = manifest_path.parent
+        assert json.loads(manifest_path.read_text())['organs'] == sides
+        outputs(root, snapshot, sides)
+        for i, organ in enumerate(sides):
+            grid = np.zeros(snapshot.hu_zyx.shape, np.uint8)
+            if not empty and not i:
+                grid[0, 0, 0] = grid[1, 1, 1] = grid[2, 3, 4] = 1
+            write_nrrd(root / (organ + '.nrrd'), NrrdVolume(grid, snapshot.ijk_to_lps, {}), limits=LIMITS)
+        return WorkerResult(0, '')
+    service = create(worker)
+    params = request_for(series, view_id).model_dump() | dict(analysis_kind='renal_cysts', organs=sides)
+    job = wait_job(service, access, service.start(access, LocalAiStartRequest(**params)).id)
+    assert job.state == 'ready', job.error
+    assert not store.list(job.source_key).masks
+    lesions = job.result_summary.renal_lesions
+    if empty:
+        assert list(lesions) == []
+        with pytest.raises(HTTPException, match='no-renal-lesions'):
+            apply(service, access, job, view_id)
+        assert not store.list(job.source_key).masks
+        assert service.discard(access, job.id).state == 'discarded'
+    else:
+        assert [(m.side, m.number, m.voxel_count) for m in lesions] == [('left', 1, 2), ('left', 2, 1)]
+        expected = (snapshot.ijk_to_lps @ [.5, .5, .5, 1])[:3]
+        np.testing.assert_allclose(lesions[0].center_lps_mm, expected)
+        apply(service, access, job, view_id)
+        masks = store.list(job.source_key).masks
+        assert [m.id for m in masks] == [r.mask_id for r in lesions]
+        assert len(apply(service, access, job, view_id).changes) == 2
+        assert len(store.list(job.source_key).masks) == 2
+
+
+def test_renal_job_requires_both_sides_without_unrelated_labels(setup):
+    from pydantic import ValidationError
+    from app.schemas.local_ai import LocalAiStartRequest
+    _, _, series, view_id, _, _ = setup
+    params = request_for(series, view_id).model_dump() | dict(analysis_kind='renal_cysts')
+    for organs in (['kidney_cyst_right'], ['kidney_cyst_left','kidney_cyst_right','liver']):
+        with pytest.raises(ValidationError):
+            LocalAiStartRequest(**(params | dict(organs=organs)))
+    assert LocalAiStartRequest(**(params | dict(organs=['kidney_cyst_right', 'kidney_cyst_left']))).analysis_kind == 'renal_cysts'
+
+
+def test_totalseg_worker_receives_air_only_for_calibrated_source_padding(setup, monkeypatch):
+    from app.services.local_ai import jobs
+    from app.services.segmentation.nrrd import read_nrrd
+    _, access, series, view_id, _, create = setup
+    snapshot = capture_source(series, phase_id=None)
+    value = float(snapshot.hu_zyx[1, 0, 0])
+    snapshot = replace(snapshot, padding_hu_ranges=(None, (value, value), None))
+    monkeypatch.setattr(jobs, 'capture_source', lambda *a, **kw: snapshot)
+    exchanged = []
+    def worker(config, *, manifest_path, **kwargs):
+        exchanged.append(read_nrrd(manifest_path.parent / 'source.nrrd', limits=jobs.LIMITS).data)
+        return WorkerResult(1, 'model_unavailable')
+    service = create(worker)
+    job = wait_job(service, access, service.start(access, request_for(series, view_id)).id)
+    assert job.state == 'failed' and job.error == 'model_unavailable'
+    expected = snapshot.hu_zyx.copy()
+    expected[1, 0, 0] = -1024
+    np.testing.assert_array_equal(exchanged[0], expected)
+    assert snapshot.hu_zyx[1, 0, 0] == value
 
 
 def test_cancel_completion_race_never_publishes(setup):
@@ -839,7 +1002,10 @@ def test_job_original_grant_reaches_final_popen_admission(setup, monkeypatch, tm
     access = LocalAiAccess('jobs', state, state.config, state._revision)
     original = process._worker_environment
     calls = []
+    receipt = threading.Event()
     def before_spawn(root):
+        # Revoke after the start receipt, so this exercises final process admission.
+        assert receipt.wait(5)
         if change == 'revoke':
             revoke_local_ai(app)
         elif change == 'config':
@@ -850,7 +1016,10 @@ def test_job_original_grant_reaches_final_popen_admission(setup, monkeypatch, tm
     monkeypatch.setattr(process, '_worker_environment', before_spawn)
     monkeypatch.setattr(process.subprocess, 'Popen', lambda *a, **k: calls.append('spawned'))
     service = create(process.run_worker)
-    job = service.start(access, request_for(series, view_id))
+    try:
+        job = service.start(access, request_for(series, view_id))
+    finally:
+        receipt.set()
     entry = service._jobs[job.id]
     entry.thread.join(5)
     assert not entry.thread.is_alive()

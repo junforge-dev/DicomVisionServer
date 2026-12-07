@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import stat
@@ -161,18 +162,23 @@ def reserve_worker(*, admission=None):
 
 class _Output:
     """Discard arbitrary output (which may contain PHI); retain allowlisted events."""
-    def __init__(self):
+    def __init__(self, classify_uv_network=False):
         self.stages = queue.Queue(maxsize=16)
         self.reason = None
         self.suppressed = False
+        self.classify_uv_network = classify_uv_network
+        self.uv_transport_failure = False
 
     def drain(self, pipe, protocol):
         pending = b''
         dropping = False
+        tail = b''
         try:
             while chunk := pipe.read(8192):
                 if not protocol:
                     self.suppressed = True
+                    if self.classify_uv_network:
+                        tail = (tail + chunk)[-1024:]
                     continue
                 for part in chunk.splitlines(keepends=True):
                     ended = part.endswith(b'\n')
@@ -189,6 +195,13 @@ class _Output:
                         dropping = False
             if pending and not dropping:
                 self.line(pending)
+            if tail.strip():
+                # Only expose a category, never uv's URLs, paths or proxy diagnostics.
+                self.uv_transport_failure = bool(re.fullmatch(
+                    rb'caused by: (?:connection refused|connection reset by peer|operation timed out|'
+                    rb'connection closed before message completed|temporary failure in name resolution|'
+                    rb'nodename nor servname provided, or not known)(?: \(os error [0-9]+\))?',
+                    tail.strip().splitlines()[-1].strip().lower()))
         except (OSError, ValueError):
             self.suppressed = True
         finally:
@@ -221,6 +234,8 @@ class _Output:
             on_stage(stage)
 
     def diagnostic(self):
+        if self.uv_transport_failure:
+            return 'uv_transport_failure'
         return self.reason or ('worker_output_redacted' if self.suppressed else '')
 
 
@@ -236,20 +251,25 @@ def _group_exists(pid):
         return True
 
 
+def _signal_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # A signal racing group teardown is not proof of exit. The final
+        # existence check still has to observe ESRCH before releasing the slot.
+        pass
+
+
 def _stop_unix(process):
     if _group_exists(process.pid):
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        _signal_group(process.pid, signal.SIGTERM)
         deadline = time.monotonic() + .2
-        while _group_exists(process.pid) and time.monotonic() < deadline:
+        while _group_exists(process.pid):
+            if time.monotonic() >= deadline:
+                _signal_group(process.pid, signal.SIGKILL)
+                break
             process.poll()
             time.sleep(.01)
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
     process.wait(timeout=5)
     # poll()/wait() only accounts for the leader. Retain the slot until the
     # entire process group disappears, including children with closed pipes.
@@ -261,7 +281,7 @@ def _stop_unix(process):
 
 
 def _run_command(command, *, cancel, on_stage, timeout, cwd, env, admission=None,
-                 reservation=None, monitor=None):
+                 reservation=None, monitor=None, classify_uv_network=False):
     if cancel.is_set():
         raise WorkerCancelled('cancelled')
     guard = admission or nullcontext
@@ -274,7 +294,7 @@ def _run_command(command, *, cancel, on_stage, timeout, cwd, env, admission=None
     process = None
     job = None
     readers = []
-    output = _Output()
+    output = _Output(classify_uv_network)
     cleaned = False
     ipc_identity = None
     try:

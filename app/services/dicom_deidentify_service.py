@@ -1,8 +1,8 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from io import BytesIO
-from pathlib import Path
 import hashlib
+import os
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -15,6 +15,8 @@ from pydicom.tag import Tag
 from pydicom.uid import generate_uid
 
 from app.schemas.dicom import DicomDeidentifyFieldKey, DicomDeidentifyRequest
+from app.core.source_file import FileStamp
+from app.models.viewer import InstanceRecord
 from app.services.series_registry import series_registry
 
 
@@ -116,40 +118,31 @@ class DicomDeidentifyService:
         if not series.instances:
             raise HTTPException(status_code=404, detail="No instances found for seriesId")
 
-        total_count = len(series.instances)
+        instances = tuple(series.instances)
+        total_count = len(instances)
         if progress_callback is not None:
             progress_callback(0, total_count)
 
         field_keys = self._normalize_field_keys(payload.field_keys)
         replacement_prefix = self._normalize_replacement_prefix(payload.replacement_prefix)
-        uid_map = self._build_uid_map([instance.path for instance in series.instances]) if "uids" in field_keys else {}
-        modified_files: list[tuple[str, bytes]] = []
-        used_file_names: set[str] = set()
-        series_folder = f"{self._safe_file_name_part(series.series_id)[:24] or 'series'}-deidentified"
+        uid_map = self._build_uid_map(instances) if "uids" in field_keys else {}
+        series_folder = "dicom-metadata-copy"
         patient_token = self._build_patient_token(replacement_prefix, series.series_id)
 
-        for write_index, instance in enumerate(series.instances, start=1):
-            try:
-                dataset = pydicom.dcmread(str(instance.path), force=True)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Failed to read DICOM file: {exc}") from exc
-
-            self._apply_deidentification(dataset, field_keys=field_keys, patient_token=patient_token, uid_map=uid_map)
-            file_name = self._resolve_output_file_name(
-                source_path=instance.path,
-                instance_number=instance.instance_number,
-                fallback_index=write_index,
-                used_file_names=used_file_names,
-            )
-            modified_files.append((file_name, self._serialize_dataset(dataset)))
-            if progress_callback is not None:
-                progress_callback(write_index, total_count)
+        buffer = BytesIO()
+        with ZipFile(buffer, mode="w", compression=ZIP_DEFLATED) as archive:
+            for index, instance in enumerate(instances, start=1):
+                dataset = self._read_registered_dataset(instance)
+                self._apply_deidentification(dataset, field_keys=field_keys, patient_token=patient_token, uid_map=uid_map)
+                archive.writestr(f"{series_folder}/instance-{index:05d}.dcm", self._serialize_dataset(dataset))
+                if progress_callback is not None:
+                    progress_callback(index, total_count)
 
         return DicomDeidentifyArtifact(
-            content=self._create_zip_artifact(modified_files, series_folder=series_folder),
+            content=buffer.getvalue(),
             file_name=f"{series_folder}.zip",
             media_type="application/zip",
-            modified_count=len(modified_files),
+            modified_count=len(instances),
             artifact_kind="zip",
             series_folder=series_folder,
         )
@@ -164,13 +157,39 @@ class DicomDeidentifyService:
         normalized = self._safe_file_name_part(value).upper()[: self._MAX_PREFIX_LENGTH]
         return normalized or self._DEFAULT_REPLACEMENT_PREFIX
 
-    def _build_uid_map(self, paths: Iterable[Path]) -> dict[str, str]:
+    @staticmethod
+    def _read_registered_dataset(instance: InstanceRecord, *, header_only: bool = False) -> Dataset:
+        def changed() -> HTTPException:
+            return HTTPException(409, "Registered DICOM source changed or is unavailable; reload the series")
+
+        def opener(name, flags):
+            return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+        try:
+            with open(instance.path, "rb", opener=opener) as stream:
+                stamp = FileStamp.from_stat(os.fstat(stream.fileno()))
+                if instance.registered_stamp is not None and stamp != instance.registered_stamp:
+                    raise changed()
+                dataset = pydicom.dcmread(stream, force=True, stop_before_pixels=header_only,
+                                          specific_tags=list(DicomDeidentifyService._UID_TAGS) if header_only else None)
+                if stamp != FileStamp.from_stat(os.fstat(stream.fileno())) or stamp != FileStamp.from_stat(instance.path.stat()):
+                    raise changed()
+                if instance.sop_instance_uid and str(getattr(dataset, "SOPInstanceUID", "")) != instance.sop_instance_uid:
+                    raise changed()
+                if instance.registered_stamp is None and not instance.sop_instance_uid:
+                    raise changed()
+                return dataset
+        except OSError:
+            raise changed() from None
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(400, "Could not read registered DICOM data") from None
+
+    def _build_uid_map(self, instances: Iterable[InstanceRecord]) -> dict[str, str]:
         uid_map: dict[str, str] = {}
-        for path in paths:
-            try:
-                dataset = pydicom.dcmread(str(path), stop_before_pixels=True, force=True)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Failed to read DICOM UID headers: {exc}") from exc
+        for instance in instances:
+            dataset = self._read_registered_dataset(instance, header_only=True)
 
             for tag in self._UID_TAGS:
                 value = self._get_dataset_value(dataset, tag)
@@ -216,8 +235,10 @@ class DicomDeidentifyService:
             if "uids" in field_keys:
                 self._replace_uid_values(nested_dataset, uid_map)
 
-        dataset.PatientIdentityRemoved = "YES"
-        dataset.DeidentificationMethod = "DicomVision basic de-identification"
+        # PS3.3 C.7.1.1: identity removal covers attributes AND pixel data.
+        # Field selection cannot establish that status or validate an upstream claim.
+        for keyword in ("PatientIdentityRemoved", "DeidentificationMethod", "DeidentificationMethodCodeSequence"):
+            dataset.pop(keyword, None)
         self._sync_file_meta(dataset, uid_map)
 
     def _walk_datasets(self, dataset: Dataset) -> Iterable[Dataset]:
@@ -282,35 +303,9 @@ class DicomDeidentifyService:
         buffer = BytesIO()
         try:
             dataset.save_as(buffer, write_like_original=False)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to serialize de-identified DICOM file: {exc}") from exc
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not encode the DICOM metadata copy") from None
         return buffer.getvalue()
-
-    @staticmethod
-    def _create_zip_artifact(modified_files: list[tuple[str, bytes]], *, series_folder: str) -> bytes:
-        buffer = BytesIO()
-        with ZipFile(buffer, mode="w", compression=ZIP_DEFLATED) as archive:
-            for file_name, content in modified_files:
-                archive.writestr(f"{series_folder}/{file_name}", content)
-        return buffer.getvalue()
-
-    def _resolve_output_file_name(
-        self,
-        *,
-        source_path: Path,
-        instance_number: int,
-        fallback_index: int,
-        used_file_names: set[str],
-    ) -> str:
-        source_stem = self._safe_file_name_part(source_path.stem) or "dicom"
-        instance_label = instance_number if instance_number > 0 else fallback_index
-        candidate = f"{source_stem}-deidentified-i{instance_label}.dcm"
-        suffix = 1
-        while candidate in used_file_names:
-            candidate = f"{source_stem}-deidentified-i{instance_label}-{suffix}.dcm"
-            suffix += 1
-        used_file_names.add(candidate)
-        return candidate
 
     def _build_patient_token(self, prefix: str, series_id: str) -> str:
         digest = hashlib.sha1(series_id.encode("utf-8")).hexdigest()[:8].upper()

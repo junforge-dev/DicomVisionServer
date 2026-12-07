@@ -95,6 +95,8 @@ try {
     "vtk",
     "--collect-data",
     "vtk",
+    "--add-data",
+    "${serverRoot}\app\services\local_ai\managed_assets;app/services/local_ai/managed_assets",
     "--collect-all",
     "jpeg_ls",
     "--collect-all",

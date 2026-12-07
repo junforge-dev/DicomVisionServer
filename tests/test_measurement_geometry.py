@@ -12,8 +12,8 @@ def test_build_smooth_path_points_samples_curve_between_control_points() -> None
 
     assert len(sampled) == 5
     assert sampled[0] == points[0]
-    assert abs(sampled[1][0] - 0.275) < 1e-9
-    assert abs(sampled[1][1] - 0.40625) < 1e-9
+    assert abs(sampled[1][0] - 0.3) < 1e-9
+    assert abs(sampled[1][1] - 0.3625) < 1e-9
     assert sampled[-1] == points[-1]
 
 

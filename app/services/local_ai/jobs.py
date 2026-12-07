@@ -20,7 +20,7 @@ from fastapi import HTTPException
 
 from app.api.local_ai_access import LocalAiAccess, local_ai_access_guard, local_ai_operation
 from app.models.segmentation import SourceKey, SegmentationValidationError
-from app.schemas.local_ai import LocalAiResultSummary
+from app.schemas.local_ai import LocalAiResultSummary, LocalAiStartRequest
 from app.services.segmentation.nrrd import NrrdVolume, write_nrrd
 from app.services.segmentation.source import capture_source, assert_source_current
 from app.services.segmentation.store import segmentation_store
@@ -29,6 +29,7 @@ from app.services.view_registry import view_registry
 from .process import (ERROR_CODES, WorkerBusy, WorkerCancelled, WorkerCleanupError,
                       WorkerTimeout, reserve_worker, run_worker)
 from .results import LIMITS, MAX_TEMP_BYTES, check_job_budget, validate_results
+from .ct_pixels import inference_hu
 
 
 READY_SECONDS = 30 * 60
@@ -82,8 +83,14 @@ class _Entry:
     applied_command: tuple | None = None
     quarantined: bool = False
     cleanup_pending: bool = False
+    withdrawn: bool = False
     epoch: int = 0
     history: list[str] = field(default_factory=lambda: ['queued'])
+
+
+@dataclass(frozen=True)
+class _Withdrawal:
+    request: LocalAiStartRequest
 
 
 def _target(view_id, workspace_id):
@@ -195,7 +202,9 @@ class LocalAiJobService:
                             raise HTTPException(409, 'source-not-current')
                         return dict(eligible=True, reason=None, source_key=source.key,
                                     collection_revision=self.store.list(source.key).revision,
-                                    submission_epoch=self._submission_epoch(access))
+                                    submission_epoch=self._submission_epoch(access),
+                                    withdrawal_idle=all(self._settled(e) for e in self._jobs.values()
+                                                        if e.job.workspace_id == access.workspace_id))
         except SegmentationValidationError as exc:
             return dict(eligible=False, reason=exc.code, source_key=None, collection_revision=None)
         except HTTPException as exc:
@@ -207,6 +216,42 @@ class LocalAiJobService:
                 self._preflights.pop(done, None)
             done.set()
 
+    def _submission_key(self, access, request):
+        issued = self._submission_epochs.get(access.workspace_id)
+        if issued is None or request.submission_epoch != issued[0]:
+            raise HTTPException(409, 'workspace-released')
+        # An unseen command is still bound to the grant that issued its epoch.
+        with local_ai_access_guard(self.app, issued[1]):
+            return (access.workspace_id, request.submission_id)
+
+    @staticmethod
+    def _settled(entry):
+        return (entry.job.state in TERMINAL and not entry.thread.is_alive() and
+                not entry.quarantined and not entry.cleanup_pending and entry.root is None)
+
+    def withdraw(self, access, request, *, receipt=False):
+        if request.submission_id is None:
+            raise HTTPException(422, 'invalid-submission')
+        with self._lock:
+            with self._admission(access):
+                key = self._submission_key(access, request)
+                previous = self._submissions.get(key)
+                if previous is None:
+                    if len(self._submissions) >= self.max_retained_jobs:
+                        raise HTTPException(409, 'job-retention-limit')
+                    previous = self._submissions[key] = _Withdrawal(request.model_copy(deep=True))
+                if previous.request != request:
+                    raise HTTPException(409, 'idempotency-conflict')
+                if isinstance(previous, _Withdrawal):
+                    return dict(submission_id=request.submission_id, job_id=None, settled=True) if receipt else True
+                with local_ai_access_guard(self.app, previous.access):
+                    previous.withdrawn = True
+                    previous.cancel.set()
+            if previous.job.id in self._jobs:
+                self.cancel(access, previous.job.id)
+            return (dict(submission_id=request.submission_id, job_id=previous.job.id,
+                         settled=self._settled(previous)) if receipt else True)
+
     def start(self, access, request):
         # Freeze the validated public request before handing it to another thread.
         request = request.model_copy(deep=True)
@@ -215,18 +260,13 @@ class LocalAiJobService:
             with self._admission(access):
                 submission = None
                 if request.submission_id is not None:
-                    issued = self._submission_epochs.get(access.workspace_id)
-                    if issued is None or request.submission_epoch != issued[0]:
-                        raise HTTPException(409, 'workspace-released')
-                    # Issuance authority applies even if Start never arrived and
-                    # therefore has no retained submission entry yet.
-                    with local_ai_access_guard(self.app, issued[1]):
-                        pass
-                    submission = (access.workspace_id, request.submission_id)
+                    submission = self._submission_key(access, request)
                     previous = self._submissions.get(submission)
                     if previous is not None:
                         if previous.request != request:
                             raise HTTPException(409, 'idempotency-conflict')
+                        if isinstance(previous, _Withdrawal) or previous.withdrawn:
+                            raise HTTPException(409, 'submission-withdrawn')
                         with local_ai_access_guard(self.app, previous.access):
                             if previous.ticket is not None:
                                 _, current, phase = _target(request.view_id, access.workspace_id)
@@ -331,7 +371,7 @@ class LocalAiJobService:
                         # creates its sibling staging file; the source is raw float32.
                         check_job_budget(entry.root, max_bytes=self.max_temp_bytes,
                                          additional_bytes=source.hu_zyx.nbytes + LIMITS.max_header_bytes)
-                        write_nrrd(entry.root / 'source.nrrd', NrrdVolume(source.hu_zyx, source.ijk_to_lps, {}),
+                        write_nrrd(entry.root / 'source.nrrd', NrrdVolume(inference_hu(source), source.ijk_to_lps, {}),
                                    limits=LIMITS)
                         manifest = entry.root / 'manifest.json'
                         manifest.write_text(json.dumps(dict(protocol=1, config_generation=entry.request.config_generation,
@@ -350,9 +390,17 @@ class LocalAiJobService:
                             reason = result.diagnostic_tail if result.diagnostic_tail in ERROR_CODES else 'inference_failed'
                             raise SegmentationValidationError(reason, reason)
                         self._stage(entry, 'validating')
+                        renal = entry.request.analysis_kind == 'renal_cysts'
                         batch = validate_results(entry.root, source, organs=tuple(entry.request.organs),
                             config_generation=entry.request.config_generation, device=entry.device,
-                            engine_version=entry.version, max_temp_bytes=self.max_temp_bytes)
+                            engine_version=entry.version, max_temp_bytes=self.max_temp_bytes, allow_empty=renal)
+                        organs = tuple(mask.organ_code for mask in batch.masks)
+                        lesions = None
+                        if renal:
+                            from .renal_cysts import split_renal_cysts
+                            batch, lesions = split_renal_cysts(source, batch, cancelled=cancel.is_set)
+                        summary = LocalAiResultSummary(organs=organs, empty_organs=batch.empty_organs,
+                                                       renal_lesions=lesions)
                         assert_source_current(source, series_registry.get(source.key.series_id,
                                                                          workspace_id=source.key.workspace_id))
                         self._monitor(entry)
@@ -362,8 +410,7 @@ class LocalAiJobService:
                             entry.batch = batch
                             self._check_retention()
                             self._set(entry, 'ready', expires_at=self.clock() + READY_SECONDS,
-                                      result_summary=LocalAiResultSummary(organs=tuple(m.organ_code for m in batch.masks),
-                                                                           empty_organs=batch.empty_organs))
+                                      result_summary=summary)
                     except BaseException:
                         # Attempt cleanup before unlocking. Confirmed-dead scratch
                         # failures retain ownership for retry; process quarantine
@@ -511,6 +558,8 @@ class LocalAiJobService:
             self._sweep()
             if entry.job.state not in ('ready', 'applied'):
                 raise HTTPException(409, 'job-not-ready')
+            if entry.job.result_summary is not None and entry.job.result_summary.renal_lesions == ():
+                raise HTTPException(409, 'no-renal-lesions')
             source, batch = entry.source, entry.batch
         # File hashing deliberately outside service/registry/authorization locks.
         if source is not None:

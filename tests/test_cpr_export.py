@@ -1,0 +1,141 @@
+import os
+from unittest.mock import Mock
+
+import numpy as np
+import pydicom
+import pytest
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+from app.core.workspace import WORKSPACE_HEADER
+from app.main import fastapi_app
+from app.services.viewer_service import viewer_service
+from app.services.pixel_header_risk import HeaderUnavailable, classify_pixel_headers
+from app.services.series_registry import series_registry
+from app.schemas.dicom import LoadFolderRequest
+from tests.support.dicom_phantoms import write_ct_series
+from tests.test_numeric_slice import create_view
+from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("clear","noDeclaredRisk"),("missing","unmarked"),("burned","declaredRisk"),
+    ("face","declaredRisk"),("overlay","declaredRisk"),("unknownClass","notAdmitted"),
+    ("separate", "noDeclaredRisk"), ("late-bit", "declaredRisk"), ("isolated-bit", "declaredRisk"),
+    ("missing-bit", "declaredRisk"), ("missing-overlay-data", "declaredRisk"),
+    ("truncated-overlay", "declaredRisk"), ("split-groups", "declaredRisk"),
+    ("orphan-overlay-data", "declaredRisk"), ("bounded-overlay", "noDeclaredRisk"),
+    ("deflated", "unverifiable"), ("wrong-sop", "changed")])
+def test_export_checks_every_source_header_without_returning_patient_data(tmp_path, case, expected, monkeypatch):
+    _clear_viewer_state()
+    write_ct_series(tmp_path,volume_hu=np.arange(3*6*8,dtype=np.int16).reshape(3,6,8),spacing_zyx_mm=(1,1,1))
+    paths=sorted(tmp_path.rglob("*.dcm"))
+    assert len(paths)==3
+    for path in paths:
+        ds=pydicom.dcmread(path)
+        ds.BurnedInAnnotation="NO"
+        if case == "late-bit" and path == paths[0]:
+            del ds.BurnedInAnnotation
+        if path==paths[-1]:
+            if case=="missing": del ds.BurnedInAnnotation
+            if case=="burned": ds.BurnedInAnnotation="YES"
+            if case=="face": ds.RecognizableVisualFeatures="YES"
+            if case=="overlay": ds.add_new(0x60000100,"US",16)
+            if case=="unknownClass": ds.SOPClassUID="1.2.3.4.5.6"
+            # Use the last repeating group. Six 8-pixel rows occupy three 16-bit words.
+            if case in {"separate", "late-bit", "missing-bit", "missing-overlay-data", "truncated-overlay", "split-groups"}:
+                for element, vr, value in [(0x0010, "US", 6), (0x0011, "US", 8), (0x0040, "CS", "G"),
+                                           (0x0050, "SS", [1, 1]), (0x0100, "US", 1)]:
+                    ds.add_new((0x601E, element), vr, value)
+                if case != "missing-bit":
+                    ds.add_new((0x6000 if case == "split-groups" else 0x601E, 0x0102), "US",
+                               7 if case == "late-bit" else 0)
+                if case != "missing-overlay-data":
+                    ds.add_new((0x601E, 0x3000), "OW", bytes(2 if case == "truncated-overlay" else 6))
+            if case == "isolated-bit":
+                ds.add_new((0x601E, 0x0102), "US", 0)
+            if case == "orphan-overlay-data":
+                ds.add_new((0x601E, 0x3000), "OW", bytes(6))
+            if case == "bounded-overlay":
+                for element, vr, value in [(0x0010, "US", 256), (0x0011, "US", 256),
+                                           (0x0040, "CS", "G"), (0x0050, "SS", [1, 1]),
+                                           (0x0100, "US", 1), (0x0102, "US", 0), (0x3000, "OB", bytes(8192))]:
+                    ds.add_new((0x6000, element), vr, value)
+            if case == "deflated":
+                ds.file_meta.TransferSyntaxUID = pydicom.uid.DeflatedExplicitVRLittleEndian
+        ds.save_as(path)
+    try:
+        series=series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_list[0]
+        if expected=="notAdmitted":
+            with pytest.raises(HTTPException) as error:
+                create_view(series.series_id,"AX")
+            assert error.value.status_code==422
+            return
+        view=create_view(series.series_id,"AX")
+        version=viewer_service._build_series_volume_cache_key(series_registry.get(series.series_id))
+        if case == "bounded-overlay":
+            monkeypatch.setattr("app.services.pixel_header_risk._MAX_HEADER_BYTES", 4096)
+        if case == "wrong-sop":
+            replaced = pydicom.dcmread(paths[-1])
+            replaced.SOPInstanceUID = pydicom.uid.generate_uid()
+            replaced.save_as(paths[-1])
+        client=TestClient(fastapi_app)
+        def post(workspace=view.workspace_id,source=version):
+            return client.post("/api/v1/view/cpr/export-check",headers={WORKSPACE_HEADER:workspace},
+                               json={"viewId":view.view_id,"dataVersion":source})
+        assert post("other-workspace").status_code==404
+        assert post(source="old").status_code==409
+        response=post()
+        if expected == "unverifiable":
+            assert response.status_code == 422
+            assert response.json() == {"detail": "Could not verify CPR source headers"}
+            return
+        if expected == "changed":
+            assert response.status_code == 409
+            assert response.json() == {"detail": "CPR source instance has changed"}
+            return
+        assert response.status_code==200,response.text
+        assert response.json()=={"dataVersion":version,"pixelRisk":expected}
+        if case=="clear":
+            assert post().json() == response.json()
+            ds=pydicom.dcmread(paths[-1]);ds.PatientName="changed";ds.save_as(paths[-1])
+            assert post().status_code==409
+            paths[-1].unlink()
+            unavailable=post()
+            assert unavailable.status_code==422
+            assert str(tmp_path) not in unavailable.text
+    finally:
+        _clear_viewer_state()
+
+
+def test_multiframe_separate_overlay_is_packed_contiguously(tmp_path):
+    path, = write_ct_series(tmp_path, np.zeros((1, 3, 3))).paths
+    ds = pydicom.dcmread(path)
+    ds.NumberOfFrames = 3
+    ds.PixelData *= 3
+    ds.BurnedInAnnotation = "NO"
+    for element, vr, value in [(0x0010, "US", 3), (0x0011, "US", 3), (0x0015, "IS", "3"),
+                               (0x0040, "CS", "G"), (0x0050, "SS", [1, 1]), (0x0051, "US", 1),
+                               (0x0100, "US", 1), (0x0102, "US", 0), (0x3000, "OW", bytes(4))]:
+        ds.add_new((0x6000, element), vr, value)
+    ds.save_as(path)
+    assert classify_pixel_headers([(path, ds.SOPInstanceUID)]) == "noDeclaredRisk"
+
+
+def test_opened_header_must_be_regular_before_parsing(tmp_path, monkeypatch):
+    path = tmp_path / "source"
+    path.touch()
+    # A harmless regular file whose opened descriptor is reported as a directory.
+    directory_stat = tmp_path.stat()
+    opener = Mock(wraps=os.open)
+    parser = Mock()
+    monkeypatch.setattr(os, "open", opener)
+    monkeypatch.setattr(os, "fstat", lambda fd: directory_stat)
+    monkeypatch.setattr("app.services.pixel_header_risk.read_partial", parser)
+
+    with pytest.raises(HeaderUnavailable) as error:
+        classify_pixel_headers([(path, "unused")])
+    parser.assert_not_called()
+    opener.assert_called_once()
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    assert opener.call_args.args[1] & nonblock == nonblock
+    assert str(path) not in str(error.value)

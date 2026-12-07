@@ -38,6 +38,22 @@ def get_dataset_position(dataset: Any) -> np.ndarray | None:
     return position if np.all(np.isfinite(position)) else None
 
 
+def stack_patient_axes(dataset: Any) -> tuple[np.ndarray, np.ndarray] | None:
+    """IOP directions for increasing pixel column and row, independent of IPP."""
+    try:
+        iop = np.asarray(getattr(dataset, "ImageOrientationPatient", None), dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if iop.shape != (6,) or not np.isfinite(iop).all():
+        return None
+    col, row = iop[:3], iop[3:]
+    if (not np.isclose(np.linalg.norm(col), 1, atol=1e-4)
+            or not np.isclose(np.linalg.norm(row), 1, atol=1e-4)
+            or abs(float(np.dot(col, row))) > 1e-4):
+        return None
+    return col, row
+
+
 def normalize_vector(vector: np.ndarray) -> np.ndarray | None:
     norm = float(np.linalg.norm(vector))
     if norm <= 1e-6:

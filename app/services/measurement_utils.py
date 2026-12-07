@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from app.services.measurement_geometry import freeform_pixel_boundary
 
 from app.models.measurement import (
     MeasurementAreaUnit,
@@ -40,6 +41,7 @@ def build_measurement_metrics(
     spacing_xy: tuple[float, float] | None,
     *,
     intensity_unit: str | None = None,
+    freeform_mode: str = "polygon",
 ) -> tuple[MeasurementMetrics, tuple[str, ...]]:
     if tool_type == "line":
         return _build_line_metrics(points[:2], spacing_xy)
@@ -56,7 +58,10 @@ def build_measurement_metrics(
     if tool_type == "curve":
         return _build_curve_metrics(points, spacing_xy)
     if tool_type == "freeform":
-        return _build_freeform_metrics(points, source_pixels, spacing_xy, intensity_unit=intensity_unit)
+        boundary = freeform_pixel_boundary(tuple((p.x,p.y) for p in points), freeform_mode)
+        metrics, labels = _build_freeform_metrics(tuple(MeasurementPoint(*p) for p in boundary),
+                                                source_pixels, spacing_xy, intensity_unit=intensity_unit)
+        return metrics, (*labels, f"N {metrics.sample_count}") if metrics.sample_count is not None else labels
     raise ValueError(f"Unsupported measurement tool type: {tool_type}")
 
 
@@ -146,7 +151,7 @@ def _build_rect_metrics(
     *,
     intensity_unit: str | None = None,
 ) -> tuple[MeasurementMetrics, tuple[str, ...]]:
-    left, top, right, bottom = _resolve_bounds(points)
+    left, top, right, bottom = _resolve_bounds_for_points(points)
     clipped_left, clipped_top, clipped_right, clipped_bottom = _clip_bounds_to_image(left, top, right, bottom, source_pixels)
     roi = source_pixels[clipped_top : clipped_bottom + 1, clipped_left : clipped_right + 1]
     stats = _sample_pixel_stats(roi)
@@ -219,18 +224,18 @@ def _build_ellipse_metrics(
     *,
     intensity_unit: str | None = None,
 ) -> tuple[MeasurementMetrics, tuple[str, ...]]:
-    left, top, right, bottom = _resolve_bounds(points)
+    left, top, right, bottom = _resolve_bounds_for_points(points)
     clipped_left, clipped_top, clipped_right, clipped_bottom = _clip_bounds_to_image(left, top, right, bottom, source_pixels)
     roi = source_pixels[clipped_top : clipped_bottom + 1, clipped_left : clipped_right + 1]
     if roi.size:
-        yy, xx = np.indices(roi.shape, dtype=np.float64)
-        radius_x = max((right - left) / 2.0, 1e-6)
-        radius_y = max((bottom - top) / 2.0, 1e-6)
+        yy, xx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+        radius_x = (right - left) / 2.0
+        radius_y = (bottom - top) / 2.0
         center_x = (left + right) / 2.0
         center_y = (top + bottom) / 2.0
         source_x = xx + float(clipped_left)
         source_y = yy + float(clipped_top)
-        mask = ((source_x - center_x) / radius_x) ** 2 + ((source_y - center_y) / radius_y) ** 2 <= 1.0
+        mask = ((source_x - center_x) / radius_x) ** 2 + ((source_y - center_y) / radius_y) ** 2 <= 1.0 + 1e-12
         masked = roi[mask]
     else:
         masked = np.asarray([], dtype=np.float32)
@@ -324,14 +329,14 @@ def _build_curve_metrics(
     points: tuple[MeasurementPoint, ...],
     spacing_xy: tuple[float, float] | None,
 ) -> tuple[MeasurementMetrics, tuple[str, ...]]:
-    length = 0.0
-    for index in range(1, len(points)):
-        dx = float(points[index].x - points[index - 1].x)
-        dy = float(points[index].y - points[index - 1].y)
-        if spacing_xy is not None:
-            length += math.hypot(dx * spacing_xy[0], dy * spacing_xy[1])
-        else:
-            length += math.hypot(dx, dy)
+    from app.services.measurement_geometry import open_curve_pixel_path
+
+    path = open_curve_pixel_path(tuple((p.x,p.y) for p in points))
+    if len(path) < 2:
+        unit = "mm" if spacing_xy else "px"
+        return MeasurementMetrics(unit=unit, area_unit=unit+"2"), ("Invalid curve path",)
+    sx, sy = spacing_xy or (1.,1.)
+    length = math.fsum(math.hypot((b[0]-a[0])*sx,(b[1]-a[1])*sy) for a,b in zip(path,path[1:]))
 
     if spacing_xy is not None:
         metrics = MeasurementMetrics(unit="mm", area_unit="mm2", length=length)
@@ -347,6 +352,10 @@ def _build_freeform_metrics(
     *,
     intensity_unit: str | None = None,
 ) -> tuple[MeasurementMetrics, tuple[str, ...]]:
+    calibrated = has_valid_physical_spacing(spacing_xy)
+    unit, area_unit = ("mm", "mm2") if calibrated else ("px", "px2")
+    if not points:
+        return MeasurementMetrics(unit=unit, area_unit=area_unit), ("Invalid ROI contour",)
     left, top, right, bottom = _resolve_bounds_for_points(points)
     clipped_left, clipped_top, clipped_right, clipped_bottom = _clip_bounds_to_image(left, top, right, bottom, source_pixels)
     roi = source_pixels[clipped_top : clipped_bottom + 1, clipped_left : clipped_right + 1]
@@ -356,45 +365,22 @@ def _build_freeform_metrics(
     stats = _sample_pixel_stats(masked)
     pixel_width = max(0.0, float(right - left))
     pixel_height = max(0.0, float(bottom - top))
-    pixel_area = float(np.count_nonzero(mask)) if mask.size else 0.0
-
-    if spacing_xy is not None:
-        width = pixel_width * spacing_xy[0]
-        height = pixel_height * spacing_xy[1]
-        area = pixel_area * spacing_xy[0] * spacing_xy[1]
-        metrics = MeasurementMetrics(
-            unit="mm",
-            area_unit="mm2",
-            width=width,
-            height=height,
-            area=area,
-            mean=stats.mean,
-            standard_deviation=stats.standard_deviation,
-            minimum=stats.minimum,
-            maximum=stats.maximum,
-        )
-        return (
-            metrics,
-            _build_roi_label_lines(
-                width=width,
-                height=height,
-                area=area,
-                length_unit="mm",
-                area_unit="mm2",
-                mean=stats.mean,
-                minimum=stats.minimum,
-                maximum=stats.maximum,
-                standard_deviation=stats.standard_deviation,
-                intensity_unit=intensity_unit,
-            ),
-        )
-
+    ox, oy = points[0].x, points[0].y
+    sample_count = int(np.count_nonzero(np.isfinite(masked)))
+    sx, sy = spacing_xy if calibrated else (1.0, 1.0)
+    following = (*points[1:], points[0])
+    pixel_area = abs(math.fsum((a.x-ox)*(b.y-oy) - (b.x-ox)*(a.y-oy)
+                               for a,b in zip(points, following))) / 2.0
+    perimeter = math.fsum(math.hypot((b.x-a.x)*sx, (b.y-a.y)*sy) for a,b in zip(points, following))
+    width, height, area = pixel_width*sx, pixel_height*sy, pixel_area*sx*sy
     metrics = MeasurementMetrics(
-        unit="px",
-        area_unit="px2",
-        width=pixel_width,
-        height=pixel_height,
-        area=pixel_area,
+        unit=unit,
+        area_unit=area_unit,
+        width=width,
+        height=height,
+        area=area,
+        perimeter=perimeter,
+        sample_count=sample_count,
         mean=stats.mean,
         standard_deviation=stats.standard_deviation,
         minimum=stats.minimum,
@@ -403,53 +389,41 @@ def _build_freeform_metrics(
     return (
         metrics,
         _build_roi_label_lines(
-            width=pixel_width,
-            height=pixel_height,
-            area=pixel_area,
-            length_unit="px",
-            area_unit="px2",
+            width=width,
+            height=height,
+            area=area,
+            length_unit=unit,
+            area_unit=area_unit,
             mean=stats.mean,
             minimum=stats.minimum,
             maximum=stats.maximum,
             standard_deviation=stats.standard_deviation,
             intensity_unit=intensity_unit,
-        ),
+        ) + (f"Perimeter {perimeter:.1f} {unit}",),
     )
 
 
-def _resolve_bounds(points: tuple[MeasurementPoint, ...]) -> tuple[int, int, int, int]:
-    x0 = int(round(points[0].x))
-    y0 = int(round(points[0].y))
-    x1 = int(round(points[1].x))
-    y1 = int(round(points[1].y))
-    left = min(x0, x1)
-    right = max(x0, x1)
-    top = min(y0, y1)
-    bottom = max(y0, y1)
-    return (left, top, right, bottom)
-
-
-def _resolve_bounds_for_points(points: tuple[MeasurementPoint, ...]) -> tuple[int, int, int, int]:
-    xs = [int(round(point.x)) for point in points]
-    ys = [int(round(point.y)) for point in points]
+def _resolve_bounds_for_points(points: tuple[MeasurementPoint, ...]) -> tuple[float, float, float, float]:
+    xs = [point.x for point in points]
+    ys = [point.y for point in points]
     return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _clip_bounds_to_image(
-    left: int,
-    top: int,
-    right: int,
-    bottom: int,
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
     source_pixels: np.ndarray,
 ) -> tuple[int, int, int, int]:
     height, width = source_pixels.shape[:2]
-    if height <= 0 or width <= 0 or right < 0 or bottom < 0 or left >= width or top >= height:
+    if height <= 0 or width <= 0 or right <= left or bottom <= top:
         return (0, 0, -1, -1)
     return (
-        max(0, left),
-        max(0, top),
-        min(width - 1, right),
-        min(height - 1, bottom),
+        max(0, math.ceil(left - 1e-9)),
+        max(0, math.ceil(top - 1e-9)),
+        max(-1, min(width - 1, math.floor(right + 1e-9))),
+        max(-1, min(height - 1, math.floor(bottom + 1e-9))),
     )
 
 
@@ -459,8 +433,8 @@ def _sample_pixel_stats(values: np.ndarray) -> _PixelStats:
         return _PixelStats(mean=None, standard_deviation=None, minimum=None, maximum=None)
 
     return _PixelStats(
-        mean=float(np.mean(values)),
-        standard_deviation=float(np.std(values)),
+        mean=float(np.mean(values, dtype=np.float64)),
+        standard_deviation=float(np.std(values, dtype=np.float64)),
         minimum=float(np.min(values)),
         maximum=float(np.max(values)),
     )
@@ -477,16 +451,28 @@ def _build_polygon_mask(
     if height <= 0 or width <= 0:
         return np.asarray([], dtype=bool)
 
-    yy, xx = np.indices((height, width), dtype=np.float64)
-    x = xx + float(left)
-    y = yy + float(top)
     inside = np.zeros((height, width), dtype=bool)
-    previous = points[-1]
-    for current in points:
-        y_crosses = (current.y > y) != (previous.y > y)
-        x_intersection = (previous.x - current.x) * (y - current.y) / ((previous.y - current.y) or 1e-9) + current.x
-        inside ^= y_crosses & (x < x_intersection)
-        previous = current
+    x, y = np.array([(p.x,p.y) for p in points]).T
+    nx, ny = np.roll(x,-1), np.roll(y,-1)
+    for row in range(height):
+        level = row + top
+        crosses = (y > level) != (ny > level)
+        hits = np.sort(x[crosses] + (level-y[crosses])*(nx[crosses]-x[crosses])/(ny[crosses]-y[crosses]))
+        on_row = np.abs(y-level) <= 1e-9
+        horizontal = on_row & (np.abs(ny-level) <= 1e-9)
+        # Half-open crossings fill the interior. Horizontal edges and local extrema also own their boundary pixels.
+        for a,b in zip(hits[::2], hits[1::2]):
+            lo, hi = max(left, math.ceil(a-1e-9)), min(left+width-1, math.floor(b+1e-9))
+            if lo <= hi:
+                inside[row,lo-left:hi-left+1] = True
+        for a,b in zip(x[horizontal], nx[horizontal]):
+            lo, hi = max(left, math.ceil(min(a,b)-1e-9)), min(left+width-1, math.floor(max(a,b)+1e-9))
+            if lo <= hi:
+                inside[row,lo-left:hi-left+1] = True
+        for a in x[on_row]:
+            col = round(a)
+            if abs(col-a) <= 1e-9 and left <= col < left+width:
+                inside[row,col-left] = True
     return inside
 
 

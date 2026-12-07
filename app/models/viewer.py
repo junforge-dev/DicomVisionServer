@@ -4,6 +4,7 @@ from weakref import ReferenceType
 
 
 from app.core.workspace import DEFAULT_WORKSPACE_ID
+from app.core.source_file import FileStamp
 from app.core.upload_lease import UploadLease
 from app.models.measurement import DrawingScope, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
 
@@ -11,6 +12,13 @@ from app.models.measurement import DrawingScope, MeasurementPoint, MeasurementRe
 Quaternion = tuple[float, float, float, float]
 Vec3 = tuple[float, float, float]
 Mat3 = tuple[Vec3, Vec3, Vec3]
+
+
+@dataclass(frozen=True, slots=True)
+class GatedCTSource:
+    acquisition_uid: str | None
+    convolution_kernel: tuple[str, ...]
+    reconstruction_algorithm: str | None
 
 
 @dataclass
@@ -39,7 +47,12 @@ class InstanceRecord:
     mr_volume_signature: tuple[str, ...] | None = None
     mr_image_error: str | None = None
     mr_localizer: bool = False
+    pet_start_reference: str | None = None
+    ct_hu_supported: bool | None = None
     source_lease: UploadLease | None = field(default=None, repr=False, compare=False)
+    registered_stamp: FileStamp | None = field(default=None, repr=False, compare=False)
+    frame_of_reference_uid: str | None = None
+    gated_ct_source: GatedCTSource | None = None
 
 
 @dataclass(frozen=True)

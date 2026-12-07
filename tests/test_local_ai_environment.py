@@ -201,6 +201,38 @@ def test_model_download_hook_accepts_only_preflighted_297(tmp_path, monkeypatch)
         api.select_device('cpu')
 
 
+@pytest.mark.parametrize('bad_label', [False, True])
+def test_renal_inference_keeps_full_context_and_extracts_only_requested_classes(tmp_path, monkeypatch, bad_label):
+    import numpy as np
+    ns = bridge_namespace()
+    _, api = fake_runtime(monkeypatch)
+    ns['restrict_inference'] = lambda *args: None
+    labels = np.array([[[0, 7, 2, 4 if not bad_label else 222]]], dtype=np.uint8)
+    affine = np.diag([-2., 1., 3., 1.])
+    calls, saved = [], {}
+    def forward(image, output, **kwargs):
+        calls.append((output, kwargs))
+        return SimpleNamespace(dataobj=labels, affine=affine)
+    api.totalsegmentator = forward
+    sys.modules['totalsegmentator.map_to_binary'].class_map = {'total':{2:'liver',7:'kidney_cyst_left',4:'kidney_cyst_right'}}
+    sys.modules['nibabel'] = SimpleNamespace(Nifti1Image=lambda data, grid:(data,grid),
+        save=lambda image,path:saved.update({path.name:image}))
+    organs = ['kidney_cyst_left','kidney_cyst_right']
+    run = lambda: ns['infer'](tmp_path,organs,'cpu',dict(organs=organs,devices=['cpu']),tmp_path)
+    if bad_label:
+        with pytest.raises(RuntimeError, match='invalid_result'): run()
+        assert not saved
+    else:
+        run()
+        assert set(saved) == {o+'.nii.gz' for o in organs}
+        for organ, value in zip(organs,(7,4)):
+            data, grid = saved[organ+'.nii.gz']
+            np.testing.assert_array_equal(data,labels==value)
+            np.testing.assert_array_equal(grid,affine)
+    assert len(calls)==1 and calls[0][0] is None
+    assert calls[0][1]['ml'] and 'roi_subset' not in calls[0][1]
+
+
 @pytest.mark.parametrize('message', ['CUDA out of memory', 'predictor kernel failure'])
 def test_predictor_first_failure_never_retries_cpu_results(tmp_path, monkeypatch, message):
     ns = bridge_namespace()

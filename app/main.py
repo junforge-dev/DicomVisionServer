@@ -101,6 +101,7 @@ fastapi_app.add_middleware(
         "X-DicomVision-File-Name",
         "X-DicomVision-Keyword",
         "X-DicomVision-Modified-Count",
+        "X-DicomVision-Png-Guides",
         "X-DicomVision-Series-Folder",
         "X-DicomVision-Tag",
         "X-DicomVision-VR",

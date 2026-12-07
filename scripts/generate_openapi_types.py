@@ -162,13 +162,15 @@ def _operation_name(method: str, path: str, operation: dict[str, Any]) -> str:
     return _pascal_case(f"{method}_{path_name}")
 
 
-def _schema_ref_from_media(media: dict[str, Any]) -> dict[str, Any] | None:
-    json_media = media.get("application/json")
-    if isinstance(json_media, dict):
-        schema = json_media.get("schema")
-        if isinstance(schema, dict):
-            return schema
-    return None
+def _body_type(writer: TypeScriptSchemaWriter, body: dict[str, Any] | None, *, binary: str, missing: str) -> str:
+    media = (body or {}).get("content", {})
+    schema = media.get("application/json", {}).get("schema")
+    if schema:
+        return writer.type_for_schema(schema)
+    binary_schema = media.get("application/octet-stream", {}).get("schema", {})
+    if binary_schema.get("type") == "string" and binary_schema.get("format") == "binary":
+        return binary
+    return missing
 
 
 def render_types() -> str:
@@ -201,25 +203,13 @@ def render_types() -> str:
             operation = path_item[method]
             if not isinstance(operation, dict):
                 continue
-            request_schema = None
             request_body = operation.get("requestBody")
-            if isinstance(request_body, dict):
-                content = request_body.get("content")
-                if isinstance(content, dict):
-                    request_schema = _schema_ref_from_media(content)
-
-            response_schema = None
-            responses = operation.get("responses")
-            if isinstance(responses, dict):
-                response = responses.get("200") or responses.get("201") or responses.get("202") or responses.get("204")
-                if isinstance(response, dict):
-                    content = response.get("content")
-                    if isinstance(content, dict):
-                        response_schema = _schema_ref_from_media(content)
+            responses = operation.get("responses", {})
+            response = next((responses[k] for k in ("200", "201", "202", "204") if k in responses), None)
 
             operation_name = _operation_name(method, path, operation)
-            request_type = writer.type_for_schema(request_schema) if request_schema else "never"
-            response_type = writer.type_for_schema(response_schema) if response_schema else "unknown"
+            request_type = _body_type(writer, request_body, binary="Blob", missing="never")
+            response_type = _body_type(writer, response, binary="Uint8Array", missing="unknown")
             chunks.append(f"  {operation_name}: {{ method: {repr(method.upper())}; path: {repr(path)}; request: {request_type}; response: {response_type} }}")
     chunks.append("}\n")
     return "\n".join(chunks)

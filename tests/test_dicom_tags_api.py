@@ -648,7 +648,7 @@ def test_deidentify_dicom_series_returns_zip_artifact(tmp_path: Path) -> None:
     assert all(dataset.AccessionNumber == "" for dataset in datasets)
     assert all(dataset.InstitutionName == "" for dataset in datasets)
     assert all(dataset.ReferringPhysicianName == "" for dataset in datasets)
-    assert all(dataset.PatientIdentityRemoved == "YES" for dataset in datasets)
+    assert all("PatientIdentityRemoved" not in dataset for dataset in datasets)
     assert all(not any(Tag(tag).is_private for tag in dataset.keys()) for dataset in datasets)
 
     assert datasets[0].StudyInstanceUID != original_dataset.StudyInstanceUID
@@ -726,7 +726,7 @@ def test_deidentify_dicom_series_async_job_downloads_artifact(tmp_path: Path) ->
     assert len(datasets) == 2
     assert {str(dataset.PatientName) for dataset in datasets} == {"ANONYMIZED"}
     assert all(str(dataset.PatientID).startswith("JOB-") for dataset in datasets)
-    assert all(dataset.PatientIdentityRemoved == "YES" for dataset in datasets)
+    assert all("PatientIdentityRemoved" not in dataset for dataset in datasets)
     assert all(not any(Tag(tag).is_private for tag in dataset.keys()) for dataset in datasets)
 
     dicom_deidentify_job_service.clear()

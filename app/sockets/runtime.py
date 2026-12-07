@@ -9,6 +9,7 @@ import socketio
 from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.core.logging import get_logger
 from app.models.viewer import ViewRecord
+from app.services.legacy_export_frames import ExportFrame
 from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
 from app.services.slice_service import sample_view
@@ -739,6 +740,18 @@ class ViewSocketHub:
     def _build_image_update_payload(result_meta, request: RenderRequest) -> dict[str, object]:
         return ViewSocketHub.build_image_update_payload(result_meta, request)
 
+    @classmethod
+    def build_still_payload(cls, view_id, result, request: RenderRequest):
+        payload = cls.build_image_update_payload(result.meta, request)
+        if (not request.fast_preview and request.metadata_mode == "full"
+                and not getattr(result, "extra_image_bytes", None) and result.image_bytes):
+            frame = ExportFrame.from_still(view_id, payload, result.image_bytes)
+            if frame is not None:
+                token = view_registry.publish_export_frame(frame)
+                if token is not None:
+                    payload["exportFrameToken"] = token
+        return payload
+
     async def _emit_progress_message(self, view_id: str, sids: tuple[str, ...], payload: dict[str, object]) -> None:
         if self._server is None or not sids or self.is_view_closed(view_id):
             return
@@ -859,7 +872,7 @@ class ViewSocketHub:
         if self.is_view_closed(view_id) or self._should_suppress_preview_emit(view_id, request, preemption_token):
             self._record_dropped_preview(view_id, request)
             return False
-        payload = self._build_image_update_payload(result.meta, request)
+        payload = self.build_still_payload(view_id, result, request)
         extra_image_bytes = getattr(result, "extra_image_bytes", None) or {}
         message = (payload, result.image_bytes, extra_image_bytes) if extra_image_bytes else (payload, result.image_bytes)
         emit_started_at = perf_counter()
@@ -1150,7 +1163,12 @@ class ViewSocketHub:
         elif self._is_final_render_request(incoming_request):
             self._remember_view_final_revision(view_id, incoming_request)
             self._discard_pending_preview_requests(queue_key)
-            self._cancel_preview_worker(queue_key)
+            # A running Stack/PET preview can own the lock and its drain loop.
+            # Keep it alive to deliver the queued still; the revision guard
+            # already suppresses its obsolete pixels once rendering finishes.
+            snapshot = incoming_request.view_snapshot
+            if not (lock.locked() and snapshot is not None and snapshot.view_type in {"Stack", "PET"}):
+                self._cancel_preview_worker(queue_key)
         elif self._is_stale_preview_after_final(queue_key, view_id, incoming_request):
             return False
         elif self._is_stale_interaction_request(view_id, incoming_request):

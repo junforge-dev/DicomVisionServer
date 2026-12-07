@@ -3,7 +3,31 @@ from __future__ import annotations
 """Viewer exports and registration artifacts."""
 
 from app.services.viewer.shared import *  # noqa: F403
-from app.schemas.view import NumericViewExportSnapshot
+from app.schemas.view import NumericViewExportSnapshot, PngGuides
+from app.schemas.view import ExportMeasurementQuantity
+from app.services.measurement_geometry import freeform_pixel_boundary
+from app.services.legacy_export_frames import FrameOverlays
+from app.services.bitmap_overlay_fonts import BitmapOverlayFonts
+from app.services.png_export_size import qt_fit_square, resize_composed_png
+from threading import BoundedSemaphore
+from pydicom.config import IGNORE
+from pydicom.uid import UID
+
+
+# One 8192-square RGB Pillow image alone can occupy 256 MiB.
+_LARGE_PNG_RESIZE = BoundedSemaphore(1)
+_CANVAS_PIXEL_BUDGET = 16 * 1024 * 1024
+
+
+def _require_mpr_report_frame(series: SeriesRecord, sampled_uid: str | None) -> None:
+    # The reconstructed plane may contain samples from any instance, not just the reference slice.
+    frames = {instance.frame_of_reference_uid for instance in series.instances}
+    if not frames or any(not uid or not UID(uid, validation_mode=IGNORE).is_valid for uid in frames):
+        raise HTTPException(422, "MPR SR requires a valid FrameOfReferenceUID on every source slice.")
+    if len(frames) != 1:
+        raise HTTPException(422, "MPR SR cannot combine source slices with different FrameOfReferenceUID values.")
+    if sampled_uid not in frames:
+        raise HTTPException(422, "MPR SR sampling geometry does not match the registered FrameOfReferenceUID.")
 
 
 class ViewerExportMixin:
@@ -15,14 +39,46 @@ class ViewerExportMixin:
         overlays: ViewExportOverlaysPayload | None = None,
         workspace_id: str | None = None,
         client_snapshot: NumericViewExportSnapshot | None = None,
+        export_frame_token: str | None = None,
+        png_long_edge: int | None = None,
+        png_guides: PngGuides | None = None,
     ) -> ExportedFileResult:
+        if png_guides is not None:
+            if export_format != "png" or (client_snapshot is None and export_frame_token is None):
+                raise HTTPException(422, "PNG guides require a captured bitmap")
+            if export_frame_token is not None:
+                if png_guides.frame_token != export_frame_token:
+                    raise HTTPException(409, "PNG guides do not match the frozen still")
+            elif png_guides.frame_token is not None and png_guides.frame_token != client_snapshot.frame_id:
+                raise HTTPException(409, "PNG guides do not match the numeric snapshot")
+        if png_long_edge is not None and (
+            export_format != "png" or type(png_long_edge) is not int or not 512 <= png_long_edge <= 8192
+        ):
+            raise HTTPException(422, "pngLongEdge requires a PNG export and an integer from 512 to 8192")
+        if export_frame_token is not None:
+            if client_snapshot is not None or export_format != "png":
+                raise HTTPException(422, "exportFrameToken is only valid for legacy PNG export")
+            frame, view_type = compat.view_registry.get_export_frame(view_id, workspace_id, export_frame_token)
+            selected = None
+            if overlays and (overlays.measurements or overlays.annotations or overlays.corner_info):
+                selected = FrameOverlays.model_validate_json(frame.overlay_json).select(overlays, export_frame_token)
+            data = self._rendered_png(frame.image_bytes, frame.image_format, png_long_edge, selected,
+                                      selected.measurements if selected else (), png_guides=png_guides)
+            headers = {"Cache-Control": "no-store"}
+            if png_guides is not None:
+                headers["X-DicomVision-Png-Guides"] = "1"
+            return ExportedFileResult(data, f"{view_id}-{view_type.lower()}.png", "image/png",
+                                      extra_headers=headers)
         if client_snapshot is not None:
-            return self._export_numeric_snapshot(view_id, export_format, client_snapshot, overlays, workspace_id)
+            return self._export_numeric_snapshot(view_id, export_format, client_snapshot, overlays, workspace_id,
+                                                 png_long_edge, png_guides)
         view = compat.view_registry.get(view_id, workspace_id=workspace_id)
         safe_view_type = str(view.view_type or "view").lower()
 
-        if export_format == "dicom-sr":
+        if export_format in {"dicom-sr", "dicom-gsps"}:
             reference_dataset = self._get_export_reference_dataset(view)
+            overlays = self._resolve_freeform_dicom_overlays(view, overlays, reference_dataset, export_format)
+        if export_format == "dicom-sr":
             dicom_sr_bytes = build_measurement_sr_dicom_bytes(view, overlays, reference_dataset)
             return ExportedFileResult(
                 file_bytes=dicom_sr_bytes,
@@ -31,7 +87,6 @@ class ViewerExportMixin:
             )
 
         if export_format == "dicom-gsps":
-            reference_dataset = self._get_export_reference_dataset(view)
             gsps_bytes = build_gsps_dicom_bytes(view, overlays, reference_dataset)
             return ExportedFileResult(
                 file_bytes=gsps_bytes,
@@ -41,15 +96,13 @@ class ViewerExportMixin:
 
         if export_format == "png":
             rendered = self._render_by_view_type(view, image_format="png", fast_preview=False)
-            if overlays and (overlays.annotations or overlays.measurements or overlays.corner_info):
-                try:
-                    image = Image.open(io.BytesIO(rendered.image_bytes)).convert("RGB")
-                    image = self._apply_export_overlays(image, overlays)
-                    rendered_bytes = self._encode_image(image, "png", fast_preview=False)
-                except Exception as exc:  # pragma: no cover - defensive
-                    raise HTTPException(status_code=500, detail="Failed to render export overlays") from exc
-            else:
-                rendered_bytes = rendered.image_bytes
+            try:
+                rendered_bytes = self._rendered_png(rendered.image_bytes, "png", png_long_edge,
+                                                    overlays, rendered.meta.measurements)
+            except HTTPException:
+                raise
+            except Exception as exc:  # pragma: no cover - defensive
+                raise HTTPException(status_code=500, detail="Failed to render export PNG") from exc
             return ExportedFileResult(
                 file_bytes=rendered_bytes,
                 file_name=f"{view.view_id}-{safe_view_type}.png",
@@ -65,7 +118,7 @@ class ViewerExportMixin:
             raise HTTPException(status_code=500, detail="Failed to decode rendered image for DICOM export") from exc
 
         if overlays and (overlays.annotations or overlays.measurements or overlays.corner_info):
-            image = self._apply_export_overlays(image, overlays)
+            image = self._apply_export_overlays(image, overlays, frame_measurements=rendered.meta.measurements)
 
         reference_dataset = self._get_export_reference_dataset(view)
         dicom_bytes = self._build_secondary_capture_dicom_bytes(view, image, reference_dataset)
@@ -75,7 +128,137 @@ class ViewerExportMixin:
             media_type="application/dicom",
         )
 
-    def _export_numeric_snapshot(self, view_id, export_format, snapshot, overlays, workspace_id):
+    def _rendered_png(self, data, image_format, long_edge, overlays, frame_measurements, *, png_guides=None):
+        draw = overlays and (overlays.annotations or overlays.measurements or overlays.corner_info)
+        draw_guides = png_guides and (png_guides.directions or png_guides.scale)
+        original = data if image_format == "png" and not draw and not draw_guides else None
+        if original is not None and long_edge is None:
+            return original
+        with Image.open(io.BytesIO(data)) as source:
+            return self._encode_final_png(source, long_edge, original, overlays=overlays if draw else None,
+                                          frame_measurements=frame_measurements, png_guides=png_guides)
+
+    def _encode_final_png(self, image: Image.Image, long_edge: int | None, original: bytes | None = None,
+                          *, overlays=None, snapshot=None, frame_measurements=(), png_guides=None) -> bytes:
+        size = qt_fit_square(image.size, long_edge) if long_edge is not None else image.size
+        resizing = size != image.size
+        large = resizing and max(image.width * image.height, size[0] * size[1]) > _CANVAS_PIXEL_BUDGET
+        if large and not _LARGE_PNG_RESIZE.acquire(blocking=False):
+            raise HTTPException(503, "Another large PNG is being resized; retry shortly", headers={"Retry-After": "1"})
+        try:
+            if overlays and (overlays.measurements or overlays.annotations or overlays.corner_info):
+                if snapshot is None:
+                    image = self._apply_export_overlays(image, overlays, frame_measurements=frame_measurements)
+                else:
+                    image = self._apply_export_overlays(image, overlays, snapshot=snapshot)
+            if png_guides and (png_guides.directions or png_guides.scale):
+                image = self._draw_png_guides(image, png_guides)
+            if not resizing:
+                return original if original is not None else self._encode_image(image, "png", fast_preview=False)
+            with resize_composed_png(image, size) as scaled:
+                return self._encode_image(scaled, "png", fast_preview=False)
+        finally:
+            if large:
+                _LARGE_PNG_RESIZE.release()
+
+    @staticmethod
+    def _draw_png_guides(image: Image.Image, guides: PngGuides) -> Image.Image:
+        canvas = image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB")
+        width, height = canvas.size
+        draw = ImageDraw.Draw(canvas)
+        labels = list(guides.directions)
+        if guides.scale:
+            for mark in guides.scale.marks:
+                # Capture rectangles describe half-open edges; Pillow's endpoint is inclusive.
+                x = min(width - 1, int(mark.x * width + .5))
+                y = min(height - 1, int(mark.y * height + .5))
+                right = min(width, max(x + 1, int((mark.x + mark.width) * width + .5)))
+                bottom = min(height, max(y + 1, int((mark.y + mark.height) * height + .5)))
+                draw.rectangle((x, y, right - 1, bottom - 1), fill=mark.color)
+            labels.append(guides.scale.label)
+
+        fonts = BitmapOverlayFonts()
+        for label in labels:
+            size = max(1, round(label.font_size * height))
+            if size > 1024:
+                raise HTTPException(422, "PNG guide font exceeds the raster size limit")
+            font = fonts.for_line(label.text).font_variant(size=size)
+            stroke = max(1, min(6, round(size / 12)))
+            left, top, right, bottom = font.getbbox(label.text, stroke_width=stroke)
+            if (right - left) * (bottom - top) > 4 * 1024 * 1024:
+                raise HTTPException(422, "PNG guide label exceeds the raster size limit")
+            point = (label.x * width - (left + right) / 2, label.y * height - (top + bottom) / 2)
+            red, green, blue = bytes.fromhex(label.color[1:])
+            outline = "white" if 299 * red + 587 * green + 114 * blue < 96000 else "black"
+            draw.text(point, label.text, font=font, fill=label.color, stroke_width=stroke, stroke_fill=outline)
+        return canvas
+
+    def _resolve_freeform_dicom_overlays(self, view, overlays, reference, export_format):
+        if not overlays or not any(m.tool_type == "freeform" for m in overlays.measurements):
+            return overlays
+        plane = None
+        if self._is_mpr_view_type(view.view_type):
+            from app.services.slice_service import plane_matrix, source_patient_transform
+            if export_format != "dicom-sr" or view.mpr_mip.enabled or any(
+                m.tool_type != "freeform" for m in overlays.measurements
+            ):
+                raise HTTPException(422, "Use Secondary Capture for MPR projection, mixed legacy geometry or GSPS.")
+            series = compat.series_registry.get(view.series_id)
+            frame_uid = getattr(reference,"FrameOfReferenceUID",None)
+            _require_mpr_report_frame(series, frame_uid)
+            if self._get_series_patient_transform(series) is None:
+                raise HTTPException(422, "MPR SR requires valid patient geometry and FrameOfReferenceUID.")
+            plane = self._resolve_mpr_measurement_plane_pose(view)
+            affine = source_patient_transform(self,view,plane) @ plane_matrix(plane)
+        elif view.view_type not in {"Stack","PET"} or int(getattr(reference,"NumberOfFrames",1)) != 1:
+            raise HTTPException(422, "Legacy freeform DICOM export requires an original single-frame slice; use Secondary Capture.")
+        pixels, spacing, context = self._resolve_measurement_source_context(view)
+        if export_format == "dicom-gsps" and pixels.ndim != 2:
+            raise HTTPException(422, "GSPS requires an original grayscale frame; use Secondary Capture.")
+        if plane is None and (not context.sop_instance_uid or context.sop_instance_uid != getattr(reference,"SOPInstanceUID",None)):
+            raise HTTPException(409, "Freeform ROI source frame has changed")
+        records = {m.measurement_id:m for m in view.measurements if m.tool_type == "freeform"}
+        unit = self._resolve_measurement_intensity_unit(view)
+        resolved = []
+        for item in overlays.measurements:
+            if item.tool_type != "freeform":
+                resolved.append(item)
+                continue
+            record = records.get(item.measurement_id)
+            if not record or (record.scope != "series" and record.slice_context != context):
+                raise HTTPException(409, "Freeform ROI is not on the exported slice")
+            if plane is not None and not record.world_points:
+                raise HTTPException(422, "No patient-space controls for this MPR ROI.")
+            points = record.points if plane is None else self._project_mpr_measurement_points(view,record.world_points,plane)
+            outline = freeform_pixel_boundary(tuple((p.x,p.y) for p in points),record.freeform_mode)
+            if not outline:
+                raise HTTPException(422, "Invalid freeform boundary")
+            closed = np.array((*outline,outline[0]))
+            if plane is None:
+                if np.any(closed < -.5) or np.any(closed > (np.array(pixels.shape[:2][::-1])-.5)):
+                    raise HTTPException(422,"ROI extends beyond the source image; use Secondary Capture.")
+                coordinates = {"graphic_points":(closed+.5).tolist(), "patient_points":None}
+            else:
+                patient = closed @ affine[:3,:2].T + affine[:3,3]
+                coordinates = {"patient_points":patient.tolist(), "graphic_points":None, "frame_of_reference_uid":frame_uid}
+            metrics, labels = build_measurement_metrics("freeform",points,pixels,spacing,
+                                                       intensity_unit=unit,freeform_mode=record.freeform_mode)
+            quantities = [
+                ExportMeasurementQuantity(name=name,value=value,unit=units) for name,value,units in (
+                    ("Width",metrics.width,metrics.unit), ("Height",metrics.height,metrics.unit),
+                    ("Perimeter",metrics.perimeter,metrics.unit),
+                    ("Area",metrics.area,metrics.area_unit), ("Sample count",metrics.sample_count,"1"),
+                    ("Mean",metrics.mean,unit or ""), ("SD",metrics.standard_deviation,unit or ""),
+                    ("Min",metrics.minimum,unit or ""), ("Max",metrics.maximum,unit or "")
+                ) if value is not None
+            ]
+            resolved.append(item.model_copy(update={
+                **coordinates,"quantities":quantities,"label_lines":list(labels)
+            }))
+        return overlays.model_copy(update={"measurements":resolved})
+
+    def _export_numeric_snapshot(self, view_id, export_format, snapshot, overlays, workspace_id,
+                                 png_long_edge=None, png_guides=None):
         import base64
         import binascii
         from app.schemas.slice import SliceRequest
@@ -96,9 +279,11 @@ class ViewerExportMixin:
             from app.services.numeric_dicom_export import export_numeric_dicom
             if not snapshot.measurements and (export_format == "dicom-sr" or not snapshot.annotations):
                 raise HTTPException(422, "No current numeric measurements available for structured export")
+            if export_format == "dicom-sr" and self._is_mpr_view_type(view.view_type):
+                _require_mpr_report_frame(compat.series_registry.get(view.series_id), frame.header.geometry.frame_of_reference_uid)
             content = export_numeric_dicom(view, frame, snapshot, self._get_export_reference_dataset(view), export_format)
             return ExportedFileResult(file_bytes=content, file_name=f"{view_id}-{export_format}.dcm", media_type="application/dicom")
-        if snapshot.width * snapshot.height > 16 * 1024 * 1024:
+        if snapshot.width * snapshot.height > _CANVAS_PIXEL_BUDGET:
             raise HTTPException(422, "Export canvas exceeds the pixel budget")
         try:
             if snapshot.image_png is None:
@@ -111,11 +296,13 @@ class ViewerExportMixin:
         except (ValueError, OSError, binascii.Error) as exc:
             raise HTTPException(422, "Invalid numeric export bitmap") from exc
         view.width, view.height = image.size
-        if overlays:
-            image = self._apply_export_overlays(image, overlays)
         if export_format == "png":
-            return ExportedFileResult(file_bytes=self._encode_image(image, "png", fast_preview=False),
-                                      file_name=f"{view_id}-slice.png", media_type="image/png")
+            return ExportedFileResult(file_bytes=self._encode_final_png(image, png_long_edge, overlays=overlays,
+                                                                        snapshot=snapshot, png_guides=png_guides),
+                                      file_name=f"{view_id}-slice.png", media_type="image/png",
+                                      extra_headers={"X-DicomVision-Png-Guides": "1"} if png_guides is not None else None)
+        if overlays:
+            image = self._apply_export_overlays(image, overlays, snapshot=snapshot)
         reference = self._get_export_reference_dataset(view)
         return ExportedFileResult(file_bytes=self._build_secondary_capture_dicom_bytes(view, image, reference),
                                   file_name=f"{view_id}-slice.dcm", media_type="application/dicom")
@@ -693,16 +880,46 @@ class ViewerExportMixin:
 
         return (directory_path, len(datasets))
 
-    def _apply_export_overlays(self, image: Image.Image, overlays: ViewExportOverlaysPayload) -> Image.Image:
+    def _apply_export_overlays(self, image: Image.Image, overlays: ViewExportOverlaysPayload | FrameOverlays, *,
+                               snapshot: NumericViewExportSnapshot | None = None, frame_measurements=()) -> Image.Image:
         canvas = image.convert("RGBA")
         draw = ImageDraw.Draw(canvas)
-        font = ImageFont.load_default()
+        font = BitmapOverlayFonts()
         width, height = canvas.size
 
         if overlays.corner_info is not None:
             self._draw_export_corner_info(draw, font, overlays.corner_info, width, height)
 
+        records = {m.measurement_id: m for m in snapshot.measurements} if snapshot else {}
+        frame_paths = {m.measurement_id:m for m in frame_measurements if m.tool_type == "freeform"}
         for measurement in overlays.measurements:
+            if not snapshot and measurement.tool_type == "freeform" and measurement.measurement_id in frame_paths:
+                match = frame_paths[measurement.measurement_id]
+                path = match.outline_points
+                if path:
+                    points = tuple((p.x*width,p.y*height) for p in (*path,path[0]))
+                    self._draw_export_measurement(draw,font,"polyline",points,match.label_lines,width,height)
+                continue
+            if not snapshot and measurement.tool_type == "freeform" and not measurement.points:
+                raise HTTPException(409, "Freeform ROI is not in the rendered frame")
+            if snapshot and measurement.tool_type in {"rect", "ellipse", "polyline", "freeform"}:
+                record = records.get(measurement.measurement_id)
+                if not record or record.tool_type != measurement.tool_type:
+                    raise HTTPException(409, "Requested ROI is not in the captured frame")
+                closed = measurement.tool_type != "polyline"
+                if len(record.pixel_points) >= (4 if closed else 2):
+                    if not snapshot.screen_to_pixel:
+                        raise HTTPException(422, "Bitmap ROI export requires the captured display projection")
+                    from app.services.numeric_bitmap_outline import visible_outline
+                    segments = visible_outline(record.pixel_points, snapshot.screen_to_pixel, width, height, closed=closed)
+                    for color, weight in (((3, 15, 24, 235), 5), ((85, 231, 255, 255), 2)):
+                        for segment in segments:
+                            draw.line(segment, fill=color, width=weight)
+                    if segments and measurement.label_lines:
+                        right = max(max(p[0] for p in segment) for segment in segments)
+                        top = min(min(p[1] for p in segment) for segment in segments)
+                        self._draw_export_label(draw, font, measurement.label_lines, right + 12, top - 24, width, height)
+                    continue
             points = tuple((point.x * width, point.y * height) for point in measurement.points)
             self._draw_export_measurement(draw, font, measurement.tool_type, points, measurement.label_lines, width, height)
 
@@ -715,7 +932,7 @@ class ViewerExportMixin:
     @staticmethod
     def _draw_export_corner_info(
         draw: ImageDraw.ImageDraw,
-        font: ImageFont.ImageFont,
+        font: BitmapOverlayFonts,
         corner_info: CornerInfoPayload,
         width: int,
         height: int,
@@ -732,17 +949,19 @@ class ViewerExportMixin:
             visible_lines = [line.strip() for line in lines if line.strip()]
             if not visible_lines:
                 continue
-            line_boxes = [draw.textbbox((0, 0), line, font=font, stroke_width=2) for line in visible_lines]
+            line_fonts = [font.for_line(line) for line in visible_lines]
+            line_boxes = [draw.textbbox((0, 0), line, font=face, stroke_width=2)
+                          for line, face in zip(visible_lines, line_fonts, strict=True)]
             line_heights = [max(1, box[3] - box[1]) for box in line_boxes]
             total_height = sum(line_heights) + line_gap * max(0, len(visible_lines) - 1)
             cursor_y = padding if vertical == "top" else height - padding - total_height
-            for line, box, line_height in zip(visible_lines, line_boxes, line_heights, strict=True):
+            for line, face, box, line_height in zip(visible_lines, line_fonts, line_boxes, line_heights, strict=True):
                 line_width = max(1, box[2] - box[0])
                 x = padding if horizontal == "left" else width - padding - line_width
                 draw.text(
                     (x, cursor_y),
                     line,
-                    font=font,
+                    font=face,
                     fill=(234, 243, 251, 255),
                     stroke_width=2,
                     stroke_fill=(3, 15, 24, 235),
@@ -752,7 +971,7 @@ class ViewerExportMixin:
     def _draw_export_measurement(
         self,
         draw: ImageDraw.ImageDraw,
-        font: ImageFont.ImageFont,
+        font: BitmapOverlayFonts,
         tool_type: str,
         points: tuple[tuple[float, float], ...],
         label_lines: list[str],
@@ -778,6 +997,8 @@ class ViewerExportMixin:
             self._draw_export_polyline(draw, points[:2])
             if len(points) >= 3:
                 self._draw_export_polyline(draw, points[1:3])
+        elif tool_type == "polyline" and len(points) >= 2:
+            self._draw_export_polyline(draw, points)
         elif tool_type == "curve" and len(points) >= 2:
             self._draw_export_polyline(draw, build_smooth_path_points(points))
         elif tool_type == "freeform" and len(points) >= 3:
@@ -797,7 +1018,7 @@ class ViewerExportMixin:
     def _draw_export_annotation(
         self,
         draw: ImageDraw.ImageDraw,
-        font: ImageFont.ImageFont,
+        font: BitmapOverlayFonts,
         points: tuple[tuple[float, float], ...],
         text: str,
         color: str,
@@ -849,7 +1070,7 @@ class ViewerExportMixin:
     @staticmethod
     def _draw_export_label(
         draw: ImageDraw.ImageDraw,
-        font: ImageFont.ImageFont,
+        font: BitmapOverlayFonts,
         lines: list[str],
         x: float,
         y: float,
@@ -865,7 +1086,9 @@ class ViewerExportMixin:
         padding_x = 8
         padding_y = 6
         line_gap = 3
-        line_sizes = [draw.textbbox((0, 0), line, font=font) for line in visible_lines]
+        line_fonts = [font.for_line(line) for line in visible_lines]
+        line_sizes = [draw.textbbox((0, 0), line, font=face)
+                      for line, face in zip(visible_lines, line_fonts, strict=True)]
         text_width = max((bbox[2] - bbox[0]) for bbox in line_sizes)
         text_height = sum((bbox[3] - bbox[1]) for bbox in line_sizes) + max(0, len(visible_lines) - 1) * line_gap
         left = max(6, min(width - text_width - padding_x * 2 - 6, int(round(x))))
@@ -877,7 +1100,7 @@ class ViewerExportMixin:
         cursor_y = top + padding_y
         for index, line in enumerate(visible_lines):
             bbox = line_sizes[index]
-            draw.text((left + padding_x, cursor_y), line, fill=text_fill, font=font)
+            draw.text((left + padding_x, cursor_y), line, fill=text_fill, font=line_fonts[index])
             cursor_y += (bbox[3] - bbox[1]) + line_gap
 
     @staticmethod

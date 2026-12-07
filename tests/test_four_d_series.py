@@ -1,15 +1,18 @@
 from collections.abc import Iterator
+from dataclasses import replace
+from importlib import import_module
 from pathlib import Path
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from pydicom.dataset import FileDataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
 from app.main import fastapi_app
 from app.schemas.dicom import LoadFolderRequest
 from app.services.dicom_cache import dicom_cache
+from app.services.four_d_service import four_d_service
 from app.services.series_registry import series_registry
 
 
@@ -39,7 +42,7 @@ def _create_test_dicom(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     file_meta = FileMetaDataset()
-    file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+    file_meta.MediaStorageSOPClassUID = CTImageStorage
     file_meta.MediaStorageSOPInstanceUID = generate_uid()
     file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
     file_meta.ImplementationClassUID = generate_uid()
@@ -51,10 +54,13 @@ def _create_test_dicom(
     dataset.PatientID = "patient-4d"
     dataset.StudyInstanceUID = study_uid
     dataset.SeriesInstanceUID = series_uid
-    dataset.SOPClassUID = SecondaryCaptureImageStorage
+    dataset.SOPClassUID = CTImageStorage
     dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
     dataset.SeriesDescription = series_description
     dataset.Modality = "CT"
+    dataset.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    dataset.RescaleType = "HU"
+    dataset.RescaleSlope, dataset.RescaleIntercept = 1, 0
     dataset.InstanceNumber = instance_number
     dataset.Rows = 6
     dataset.Columns = 6
@@ -107,6 +113,80 @@ def test_load_folder_marks_related_phase_series_as_four_d(tmp_path: Path) -> Non
         assert all(phase.image_src == "" for phase in summary.four_d_phases)
         assert all(phase.viewport_images == {} for phase in summary.four_d_phases)
         assert summary.view_capabilities["4d"].supported is True
+
+
+def test_shared_phase_belongs_to_different_root_manifests(tmp_path: Path) -> None:
+    study = generate_uid()
+    for i, (folder, label) in enumerate([
+        ("a", "First Phase 0"), ("Second Phase 1", "First Phase 1"), ("b", "Second Phase 2")
+    ]):
+        _create_test_dicom(
+            tmp_path / folder / "image.dcm", study_uid=study, series_uid=generate_uid(),
+            series_description=label, instance_number=1, slice_index=0, pixel_value=i,
+        )
+    loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    records = series_registry.list_all()
+    member = next(r for r in records if r.series_description == "First Phase 1")
+    keys = []
+    for summary in loaded.series_list:
+        manifest = four_d_service.get_four_d_phases(summary.series_id, records)
+        assert manifest.four_d_phases == summary.four_d_phases
+        item = next(p for p in manifest.four_d_phases if p.series_id == member.series_id)
+        key = four_d_service.resolve_stable_phase_key(summary.series_id, member.series_id, records[::-1])
+        assert key and item.stable_phase_key == key
+        keys.append(key)
+    assert len(set(keys)) == 3
+
+
+def test_stable_keys_bind_the_whole_resolved_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    study = generate_uid()
+    for i in range(3):
+        _create_test_dicom(tmp_path / f"{i}.dcm", study_uid=study, series_uid=generate_uid(),
+                           series_description=f"Lung Phase {i}", instance_number=1, slice_index=0, pixel_value=i)
+    request = LoadFolderRequest(folderPath=str(tmp_path))
+    loaded = series_registry.load_folder(request)
+    keys = [p.stable_phase_key for p in loaded.series_list[0].four_d_phases]
+    assert all(keys) and len(set(keys)) == 3
+    series_registry.clear()
+    series_registry.load_folder(request)
+    records = sorted(series_registry.list_all(), key=lambda r: r.series_description)
+    root, member, other = records
+    module = import_module("app.services.four_d_service")
+    original_digest = module._digest
+    group_hashes = []
+
+    def count_group_hashes(parts):
+        if parts[0] == "4d-phase-group-v1":
+            group_hashes.append(parts)
+        return original_digest(parts)
+
+    monkeypatch.setattr(module, "_digest", count_group_hashes)
+    monkeypatch.setattr(dicom_cache, "get", lambda *a, **kw: pytest.fail("unexpected pixel read"))
+    manifest = four_d_service.get_four_d_phases(root.series_id, records)
+    assert [p.stable_phase_key for p in manifest.four_d_phases] == keys
+    assert len(group_hashes) == 1
+    resolve = four_d_service.resolve_stable_phase_key
+    assert resolve(root.series_id, member.series_id, records[::-1]) == keys[1]
+    smaller = resolve(root.series_id, member.series_id, records[:2])
+    assert smaller and smaller != keys[1]
+    assert resolve(root.series_id, other.series_id, records[:2]) is None
+    reframed = replace(other, instances=[replace(other.instances[0], number_of_frames=2)])
+    changed = resolve(root.series_id, member.series_id, [root, member, reframed])
+    assert changed and changed != keys[1]
+    for bad in (
+        replace(other, workspace_id="foreign"),
+        replace(other, series_id=member.series_id),
+        replace(other, series_description=member.series_description),
+        replace(other, series_instance_uid=None),
+        replace(other, instances=member.instances),
+        replace(other, instances=other.instances * 2),
+        replace(other, instances=[replace(other.instances[0], sop_instance_uid=None)]),
+    ):
+        group = [root, member, bad]
+        manifest = four_d_service.get_four_d_phases(root.series_id, group)
+        assert manifest.is_four_d_series
+        assert all(p.stable_phase_key is None for p in manifest.four_d_phases)
+        assert resolve(root.series_id, member.series_id, group) is None
 
 
 def test_incremental_phase_load_uses_existing_series_for_four_d_manifest(tmp_path: Path) -> None:
@@ -473,6 +553,34 @@ def test_four_d_phases_api_returns_virtual_series_ids_for_single_series_phases(t
     assert data["isFourDSeries"] is True
     assert data["fourDPhaseCount"] == 2
     phase_series_ids = [phase["seriesId"] for phase in data["fourDPhases"]]
+    keys = [phase["stablePhaseKey"] for phase in data["fourDPhases"]]
+    assert all(keys) and len(set(keys)) == 2
+    records = series_registry.list_all()
+    assert keys == [
+        four_d_service.resolve_stable_phase_key(selected_series_id, member, records)
+        for member in phase_series_ids
+    ]
+    source = series_registry.get(selected_series_id)
+    reordered = [
+        replace(r, instances=r.instances[::-1], four_d_phase_sort_value=-r.four_d_phase_sort_value)
+        if r.is_virtual else replace(r, instances=r.instances[::-1])
+        for r in records[::-1]
+    ]
+    resorted = four_d_service.get_four_d_phases(selected_series_id, reordered)
+    assert [p.stable_phase_key for p in resorted.four_d_phases] == keys[::-1]
+    fallback = four_d_service.get_four_d_phases(selected_series_id, [source])
+    assert fallback.four_d_phase_count == 2
+    assert all(item.stable_phase_key is None for item in fallback.four_d_phases)
+    assert four_d_service.resolve_stable_phase_key(selected_series_id, phase_series_ids[0], [source]) is None
+    mismatched_source = replace(source, instances=source.instances[:-1])
+    assert four_d_service.resolve_stable_phase_key(
+        selected_series_id, phase_series_ids[0], [mismatched_source, *(r for r in records if r.is_virtual)]
+    ) is None
+    series_registry.clear()
+    reopened = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    assert [item.stable_phase_key for item in reopened.series_list[0].four_d_phases] == keys
+    phase_series_ids = [item.series_id for item in reopened.series_list[0].four_d_phases]
+    selected_series_id = reopened.series_list[0].series_id
     assert len(set(phase_series_ids)) == 2
     assert selected_series_id not in set(phase_series_ids)
 

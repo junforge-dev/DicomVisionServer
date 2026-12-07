@@ -2,6 +2,7 @@
 
 import numpy as np
 from pydicom.multival import MultiValue
+from pydicom.uid import CTImageStorage
 from app.services.pixel_codecs import decode_pixels
 
 MR_MIN_WINDOW = 0.001
@@ -12,9 +13,37 @@ def is_mr(dataset) -> bool:
     return str(getattr(dataset, "Modality", "")).upper() == "MR"
 
 
+def ct_hu_supported(dataset) -> bool | None:
+    if str(getattr(dataset, "Modality", "")).strip().upper() != "CT":
+        return None
+    return (getattr(dataset, "SOPClassUID", "") == CTImageStorage
+            and str(getattr(dataset, "SamplesPerPixel", "")) == "1"
+            and getattr(dataset, "PhotometricInterpretation", "") in {"MONOCHROME1", "MONOCHROME2"}
+            and scalar_unit(dataset) == "HU")
+
+
 def scalar_unit(dataset) -> str | None:
     if str(getattr(dataset, "Modality", "")).upper() == "CT":
-        return "HU"
+        lut = getattr(dataset, "ModalityLUTSequence", None)
+        source = str(getattr(lut[0], "ModalityLUTType", "") if lut else getattr(dataset, "RescaleType", "")).strip()
+        if source:
+            return {"HU": "HU", "MGML": "mg/mL", "US": "a.u.", "UNSPECIFIED": "a.u."}.get(source.upper(), source)
+        image_type = getattr(dataset, "ImageType", ())
+        terms = tuple(str(v).strip().upper() for v in (image_type.split("\\") if isinstance(image_type, str) else image_type))
+        if (getattr(dataset, "SOPClassUID", "") != CTImageStorage
+                or str(getattr(dataset, "MultienergyCTAcquisition", "NO")).upper() != "NO"):
+            return "a.u."
+        if terms:
+            return "HU" if len(terms) >= 3 and terms[0] == "ORIGINAL" and terms[2] not in {"", "LOCALIZER", "SCOUT"} else "a.u."
+        if (any(hasattr(dataset, k) for k in ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence"))
+                or str(getattr(dataset, "NumberOfFrames", 1)) != "1" or str(getattr(dataset, "SamplesPerPixel", "")) != "1"
+                or getattr(dataset, "PhotometricInterpretation", "") not in {"MONOCHROME1", "MONOCHROME2"}):
+            return "a.u."
+        try:
+            slope, intercept = float(dataset.RescaleSlope), float(dataset.RescaleIntercept)
+        except (TypeError, ValueError, AttributeError):
+            return "a.u."
+        return "HU" if slope != 0 and np.isfinite(slope) and np.isfinite(intercept) else "a.u."
     lut = getattr(dataset, "ModalityLUTSequence", None)
     unit = str(getattr(lut[0], "ModalityLUTType", "") if lut else
                getattr(dataset, "RescaleType", "") or getattr(dataset, "Units", "")).strip()

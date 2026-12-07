@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,6 +83,38 @@ def test_cancellation_terminates_child_and_grandchild(tmp_path, leader_exits):
             run(tree_code(tmp_path), tmp_path, cancel=cancel, stage=stage)
     assert_stopped([int((tmp_path / name).read_text()) for name in ('leader', 'child', 'grandchild')])
     assert run('pass', tmp_path).returncode == 0
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Unix process group semantics')
+@pytest.mark.parametrize('denied_signal', [signal.SIGTERM, getattr(signal, 'SIGKILL', 9)])
+@pytest.mark.parametrize('disappears', [True, False])
+def test_signal_permission_race_requires_confirmed_group_exit(monkeypatch, denied_signal, disappears):
+    process = supervisor()
+    denied = False
+    observed_exit = False
+    waited = []
+    def killpg(pid, sig):
+        nonlocal denied, observed_exit
+        if sig and sig == denied_signal:
+            denied = True
+            raise PermissionError()
+        if denied:
+            if disappears:
+                if not sig:
+                    observed_exit = True
+                raise ProcessLookupError()
+            raise PermissionError()
+    ticks = iter(range(30))
+    monkeypatch.setattr(process, 'time', SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(process.os, 'killpg', killpg)
+    leader = SimpleNamespace(pid=123, poll=lambda: 0, wait=lambda timeout: waited.append(timeout))
+    if disappears:
+        process._stop_unix(leader)
+        assert observed_exit and waited
+    else:
+        with pytest.raises(process.WorkerCleanupError, match='process_tree_cleanup_failed'):
+            process._stop_unix(leader)
+    assert denied
 
 
 def test_timeout_and_large_stderr_do_not_deadlock(tmp_path):

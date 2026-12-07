@@ -1,8 +1,10 @@
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, Field, FiniteFloat, field_validator
+from pydantic import BaseModel, Field, FiniteFloat, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.schemas.dicom import CornerInfoPayload
+from app.schemas.mtf_sensitivity import MtfSensitivityRow
 from app.schemas.segmentation import MaskPlaneReference
 
 
@@ -67,6 +69,10 @@ class ViewCreateRequest(BaseModel):
         alias="fourDPhaseIndex",
         description="Optional 4D phase index represented by this view.",
     )
+    four_d_source_series_id: str | None = Field(default=None, alias="fourDSourceSeriesId",
+        description="Registered manifest root in this workspace for an MPR phase view.")
+    expected_stable_phase_key: str | None = Field(default=None, alias="expectedStablePhaseKey",
+        description="Manifest key hint; used only if independently verified for this member.")
 
     model_config = {"populate_by_name": True}
 
@@ -228,6 +234,10 @@ class ViewExportOverlaysPayload(BaseModel):
     annotations: list[ViewExportAnnotationOverlayPayload] = Field(default_factory=list)
     measurements: list[ViewExportMeasurementOverlayPayload] = Field(default_factory=list)
     corner_info: CornerInfoPayload | None = Field(default=None, alias="cornerInfo")
+    corner_info_frame_token: str | None = Field(
+        default=None, alias="cornerInfoFrameToken", min_length=1, max_length=128,
+        description="Source token captured with the presented corner display strings, before export.",
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -291,7 +301,67 @@ class NumericViewExportSnapshot(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+GuideCoordinate = Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0, le=1)]
+GuideExtent = Annotated[float, Field(strict=True, allow_inf_nan=False, gt=0, le=1)]
+
+
+class PngGuidePoint(BaseModel):
+    x: GuideCoordinate
+    y: GuideCoordinate
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$", max_length=7)
+    model_config = {"extra": "forbid"}
+
+
+class PngGuideLabel(PngGuidePoint):
+    """Center in bitmap coordinates; font size as a fraction of bitmap height."""
+    text: str = Field(min_length=1, max_length=32)
+    font_size: GuideExtent = Field(alias="fontSize")
+
+    @field_validator("text")
+    @classmethod
+    def printable_single_line(cls, value: str) -> str:
+        if not value.strip() or any(not c.isprintable() and c not in "\u00a0\u202f" for c in value):
+            raise ValueError("Guide text must be a nonblank, printable single line")
+        return value
+
+
+class PngGuideRect(PngGuidePoint):
+    """Normalized top-left corner and extent of one calibrated mark."""
+    width: GuideExtent
+    height: GuideExtent
+
+    @model_validator(mode="after")
+    def inside_bitmap(self):
+        if self.x + self.width > 1 + 1e-9 or self.y + self.height > 1 + 1e-9:
+            raise ValueError("Scale marks must fit within the captured bitmap")
+        return self
+
+
+class PngGuideScale(BaseModel):
+    label: PngGuideLabel
+    marks: list[PngGuideRect] = Field(min_length=1, max_length=12)
+    model_config = {"extra": "forbid"}
+
+
+class PngGuides(BaseModel):
+    frame_token: str | None = Field(default=None, alias="frameToken", min_length=1, max_length=128)
+    directions: list[PngGuideLabel] = Field(default_factory=list, max_length=4)
+    scale: PngGuideScale | None = None
+    model_config = {"extra": "forbid"}
+
+
 class ViewExportRequest(BaseModel):
+    png_guides: PngGuides | None = Field(
+        default=None, alias="pngGuides", description="Captured PNG directions and scale; frozen stills require their matching frameToken.",
+    )
+    png_long_edge: Annotated[int, Field(strict=True, ge=512, le=8192)] | None = Field(
+        default=None, alias="pngLongEdge",
+        description="Final PNG long edge in pixels; omit or pass null for the native composed raster.",
+    )
+    export_frame_token: Annotated[str, Field(min_length=1, max_length=128)] | SkipJsonSchema[None] = Field(
+        default=None, alias="exportFrameToken",
+        description="Opaque token of a presented legacy lossless still. PNG only; omit for legacy live export.",
+    )
     view_id: str = Field(alias="viewId", description="Server-side view ID to render for export.")
     export_format: ExportFormat = Field(alias="exportFormat", description="Export container format: png, dicom, dicom-sr, or dicom-gsps.")
     client_snapshot: NumericViewExportSnapshot | None = Field(default=None, alias="clientSnapshot")
@@ -307,6 +377,24 @@ class ViewExportRequest(BaseModel):
     )
 
     model_config = {"populate_by_name": True}
+
+    @model_validator(mode="after")
+    def validate_frame_source(self):
+        if self.png_guides is not None and (
+            self.export_format != "png" or (self.client_snapshot is None and self.export_frame_token is None)
+        ):
+            raise ValueError("pngGuides requires a numeric snapshot or a frozen PNG still")
+        if self.png_long_edge is not None and self.export_format != "png":
+            raise ValueError("pngLongEdge is only valid for PNG export")
+        if "export_frame_token" in self.model_fields_set and (
+            not self.export_frame_token or self.export_format != "png" or self.client_snapshot is not None
+        ):
+            raise ValueError("exportFrameToken requires a token and a PNG export without clientSnapshot")
+        if self.overlays.corner_info_frame_token is not None and (
+            self.export_frame_token is None or self.overlays.corner_info is None
+        ):
+            raise ValueError("cornerInfoFrameToken requires exportFrameToken and cornerInfo")
+        return self
 
 
 class FusionRegistrationExportRequest(BaseModel):
@@ -772,7 +860,21 @@ class FusionProjectionInfo(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class MtfPlane(BaseModel):
+    sop_instance_uid: str = Field(alias="sopInstanceUid")
+    slice_index: int = Field(alias="sliceIndex", ge=0)
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    # Patient spacing along source columns, then rows; never detector spacing.
+    spacing_xy_mm: tuple[float, float] | None = Field(default=None, alias="spacingXyMm")
+    # Normalized source image edges to normalized rendered image edges, in Canvas affine order.
+    matrix: tuple[float, float, float, float, float, float]
+
+
 class ViewImageResponse(BaseModel):
+    export_frame_token: str | None = Field(default=None, alias="exportFrameToken", exclude_if=lambda v: v is None,
+                                         description="Only present on exportable legacy binary still updates.")
+    mtf_plane: MtfPlane | None = Field(default=None, alias="mtfPlane")
     slice_info: SliceInfo = Field(alias="slice_info")
     window_info: WindowInfo = Field(alias="window_info")
     image_format: ImageFormat = Field(alias="imageFormat")
@@ -839,6 +941,9 @@ class OverlayPointPayload(BaseModel):
 
 
 class MeasurementOverlayPayload(BaseModel):
+    pixel_to_viewport: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat] | None = Field(default=None, alias="pixelToViewport")
+    outline_points: list[OverlayPointPayload] | None = Field(default=None, alias="outlinePoints")
+    freeform_mode: Literal["polygon", "smooth"] | None = Field(default=None, alias="freeformMode")
     measurement_id: str = Field(alias="measurementId")
     tool_type: str = Field(alias="toolType")
     points: list[OverlayPointPayload]
@@ -872,12 +977,14 @@ class NumericSliceContext(BaseModel):
 
 
 class ViewOperationRequest(BaseModel):
+    freeform_mode: Literal["polygon", "smooth"] | None = Field(default=None, alias="freeformMode")
     view_id: str = Field(alias="viewId", description="Server-side view ID that receives the interaction.")
     op_type: ViewOperationType = Field(alias="opType", description="Interaction type such as scroll, window, crosshair, or measurement.")
     image_format: ImageFormat = Field(default="webp", alias="imageFormat")
     coordinate_space: Literal["canvas", "patient-lps"] = Field(default="canvas", alias="coordinateSpace")
     expected_mpr_revision: int | None = Field(default=None, ge=0, alias="expectedMprRevision")
     expected_mpr_sampling_revision: int | None = Field(default=None, ge=0, alias="expectedMprSamplingRevision")
+    confirmation_id: str | None = Field(default=None, min_length=1, max_length=128, alias="confirmationId")
     patient_point: tuple[float, float, float] | None = Field(default=None, alias="patientPoint")
     patient_anchor: tuple[float, float, float] | None = Field(default=None, alias="patientAnchor")
     patient_pivot: tuple[float, float, float] | None = Field(default=None, alias="patientPivot")
@@ -955,7 +1062,18 @@ class ViewOperationRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class MtfSamplingPayload(BaseModel):
+    center: tuple[float,float]
+    integration_size: tuple[float,float] = Field(alias="integrationSize")
+    background_inner_size: tuple[float,float] = Field(alias="backgroundInnerSize")
+    background_outer_size: tuple[float,float] = Field(alias="backgroundOuterSize")
+    context_pixels: int = Field(alias="contextPixels")
+
+
 class MtfMetricsPayload(BaseModel):
+    sensitivity: list[MtfSensitivityRow] | None = None
+    fit_quality: tuple[float,float] | None = Field(default=None,alias="fitQuality")
+    sampling: MtfSamplingPayload | None = None
     mtf50: float | None = None
     mtf10: float | None = None
     mtf50_w: float | None = Field(default=None, alias="mtf50W")
@@ -985,7 +1103,19 @@ class MtfQualityWarningPayload(BaseModel):
     message: str
 
 
+class MtfSourceRegion(BaseModel):
+    sop_instance_uid: str = Field(alias="sopInstanceUid", min_length=1)
+    pixel_corners: tuple[tuple[float,float],tuple[float,float]] = Field(alias="pixelCorners")
+    model_config = {"allow_inf_nan": False}
+
+
+MtfAnalysisMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
+
+
 class ViewMtfAnalyzeRequest(BaseModel):
+    check_stability: bool = Field(default=False, alias="checkStability")
+    analysis_method: MtfAnalysisMethod = Field(default="legacy", alias="analysisMethod")
+    source_region: MtfSourceRegion | None = Field(default=None, alias="sourceRegion")
     view_id: str = Field(alias="viewId", description="2D view ID to analyze.")
     viewport_key: str = Field(alias="viewportKey", description="Frontend viewport key used to route analysis results.")
     points: list[MeasurementPointPayload] = Field(description="Normalized ROI points from the frontend MTF overlay.")
@@ -1000,26 +1130,35 @@ class ViewMtfAnalyzeRequest(BaseModel):
 
 
 class ViewMtfAnalyzeResponse(BaseModel):
+    analysis_method: MtfAnalysisMethod = Field(default="legacy", alias="analysisMethod")
+    actual_method: MtfAnalysisMethod | None = Field(default=None, alias="actualMethod")
     view_id: str = Field(alias="viewId")
     viewport_key: str = Field(alias="viewportKey")
     points: list[MeasurementPointPayload]
     metrics: MtfMetricsPayload
     curve: list[MtfCurvePointPayload]
+    curve_w: list[MtfCurvePointPayload] = Field(default_factory=list, alias="curveW")
+    curve_h: list[MtfCurvePointPayload] = Field(default_factory=list, alias="curveH")
     quality_warnings: list[MtfQualityWarningPayload] = Field(default_factory=list, alias="qualityWarnings")
     is_placeholder: bool = Field(default=True, alias="isPlaceholder")
 
     model_config = {"populate_by_name": True}
 
 
-QaWaterRoiKind = Literal["water", "air"]
+QaWaterRoiKind = Literal["water", "air", "noise"]
 
 
 class QaWaterRoiPayload(BaseModel):
     id: str
     label: str
     kind: QaWaterRoiKind
-    center: MeasurementPointPayload
+    center: OverlayPointPayload
     radius: float = Field(ge=0.0, le=1.0)
+    source_center: tuple[float, float] = Field(alias="sourceCenter")
+    source_radii: tuple[float, float] = Field(alias="sourceRadii")
+    # Normalized canvas vectors, not positions; retain the scalar for older clients.
+    axis_x: tuple[float, float] | None = Field(default=None, alias="axisX")
+    axis_y: tuple[float, float] | None = Field(default=None, alias="axisY")
 
     model_config = {"populate_by_name": True}
 
@@ -1054,6 +1193,9 @@ class QaWaterRoiStatsPayload(BaseModel):
 class QaWaterUniformityMetricsPayload(BaseModel):
     center_mean: float = Field(alias="centerMean")
     max_deviation: float = Field(alias="maxDeviation")
+    consistency_range: float | None = Field(default=None, alias="consistencyRange")
+    horizontal_difference: float | None = Field(default=None, alias="horizontalDifference")
+    vertical_difference: float | None = Field(default=None, alias="verticalDifference")
     peripheral_means: list[float] = Field(alias="peripheralMeans")
     roi_stats: list[QaWaterRoiStatsPayload] = Field(default_factory=list, alias="roiStats")
     unit: str = "HU"
@@ -1063,12 +1205,29 @@ class QaWaterUniformityMetricsPayload(BaseModel):
 
 class QaWaterNoiseMetricsPayload(BaseModel):
     std_dev: float = Field(alias="stdDev")
+    sample_count: int = Field(alias="sampleCount")
+    diameter_mm: float = Field(alias="diameterMm")
+    noise_percent: float = Field(alias="noisePercent")
     unit: str = "HU"
 
     model_config = {"populate_by_name": True}
 
 
+class QaAirMetricsPayload(BaseModel):
+    mean: float
+    std_dev: float = Field(alias="stdDev")
+    diameter_mm: float = Field(alias="diameterMm")
+    sample_count: int = Field(alias="sampleCount")
+    unit: str = "HU"
+
+
+class QaNamedAirMetricsPayload(QaAirMetricsPayload):
+    id: str
+
+
 class QaWaterMetricsPayload(BaseModel):
+    air: QaAirMetricsPayload | None = None
+    air_rois: list[QaNamedAirMetricsPayload] | None = Field(default=None, alias="airRois", exclude_if=lambda v: v is None)
     accuracy: QaWaterAccuracyMetricsPayload | None = None
     uniformity: QaWaterUniformityMetricsPayload | None = None
     noise: QaWaterNoiseMetricsPayload | None = None
@@ -1076,7 +1235,38 @@ class QaWaterMetricsPayload(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class QaStackSliceIdentity(BaseModel):
+    series_id: str = Field(alias="seriesId", min_length=1)
+    index: int = Field(ge=0)
+    sop_instance_uid: str = Field(alias="sopInstanceUid", min_length=1)
+
+
+class QaAirPlacementPayload(BaseModel):
+    center: tuple[FiniteFloat, FiniteFloat]
+    diameter_mm: float = Field(alias="diameterMm", ge=2, allow_inf_nan=False)
+
+
+class QaNamedAirPlacementPayload(QaAirPlacementPayload):
+    id: str = Field(pattern=r"^air(?:-(?:[2-9]|[1-9][0-9]{1,8}))?$")
+
+
+class QaWaterCirclePlacementPayload(QaAirPlacementPayload):
+    id: Literal["center", "left", "right", "top", "bottom", "noise"]
+
+
+class QaWaterGeometryPayload(BaseModel):
+    water_diameter_mm: FiniteFloat | None = Field(default=None, alias="waterDiameterMm", ge=2)
+    noise_diameter_mm: FiniteFloat | None = Field(default=None, alias="noiseDiameterMm", ge=2)
+    edge_clearance_mm: FiniteFloat = Field(default=10., alias="edgeClearanceMm", ge=0, le=100)
+
+
 class ViewQaWaterAnalyzeRequest(BaseModel):
+    water_placements: list[QaWaterCirclePlacementPayload] | None = Field(default=None, alias="waterPlacements", max_length=6)
+    water_geometry: QaWaterGeometryPayload | None = Field(default=None, alias="waterGeometry")
+    air_placements: list[QaNamedAirPlacementPayload] | None = Field(default=None, alias="airPlacements", max_length=32)
+    air_placement: QaAirPlacementPayload | None = Field(default=None, alias="airPlacement")
+
+    source_slice: QaStackSliceIdentity | None = Field(default=None, alias="sourceSlice")
     view_id: str = Field(alias="viewId", description="2D view ID to analyze.")
     viewport_key: str = Field(alias="viewportKey", description="Frontend viewport key used to route QA results.")
     metrics: list[str] = Field(
@@ -1087,7 +1277,37 @@ class ViewQaWaterAnalyzeRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+    @model_validator(mode="after")
+    def validate_air_layout(self):
+        if self.water_placements:
+            ids = {p.id for p in self.water_placements}
+            active = {"center", "left", "right", "top", "bottom"} if "uniformity" in self.metrics else set()
+            if "accuracy" in self.metrics:
+                active.add("center")
+            if "noise" in self.metrics:
+                active.add("noise")
+            if (not self.source_slice or self.air_placement is not None or self.air_placements is not None
+                    or len(ids) != len(self.water_placements) or not ids <= active):
+                raise ValueError("Water edits require a source slice and distinct active water or noise ROIs.")
+        if self.air_placements is not None and (self.air_placement is not None or
+                len({p.id for p in self.air_placements}) != len(self.air_placements)):
+            raise ValueError("Specify one air layout with distinct circle IDs.")
+        return self
+
+
+class QaWaterSamplePayload(BaseModel):
+    source_fingerprint: str | None = Field(default=None, alias="sourceFingerprint", exclude_if=lambda v: v is None)
+    index: int = Field(ge=0)
+    source_size: tuple[int, int] | None = Field(default=None, alias="sourceSize")
+    spacing_xy: tuple[float, float] = Field(alias="spacingXY")
+    phantom_diameter_mm: float | None = Field(alias="phantomDiameterMm")
+    source_slice: QaStackSliceIdentity | None = Field(default=None, alias="sourceSlice")
+    normalized_to_pixel: tuple[float, float, float, float, float, float] | None = Field(default=None, alias="normalizedToPixel")
+    calculated_at: str = Field(alias="calculatedAt")
+
+
 class ViewQaWaterAnalyzeResponse(BaseModel):
+    sample: QaWaterSamplePayload | None = None
     view_id: str = Field(alias="viewId")
     viewport_key: str = Field(alias="viewportKey")
     rois: list[QaWaterRoiPayload]

@@ -2,12 +2,13 @@
 
 phase_id is a registered phase series ID, never a phase index or label. Pass the
 selected phase record, or its parent with a virtual phase ID. Ordinary CT uses
-None. Multi-frame functional groups and derived CT are deliberately unsupported.
+None. Derived CT is ineligible unless the exact calibrated axial series was verified offline.
 """
 
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -169,7 +170,7 @@ class _Plane:
     file_stamp: tuple[int, int, int, int]
 
 
-def _read_plane(instance: InstanceRecord, series: SeriesRecord) -> _Plane:
+def _read_plane(instance: InstanceRecord, series: SeriesRecord, *, consider_derived=False) -> _Plane:
     stamp = _file_stamp(instance.path)
     try:
         header = pydicom.dcmread(instance.path, stop_before_pixels=True)
@@ -189,8 +190,12 @@ def _read_plane(instance: InstanceRecord, series: SeriesRecord) -> _Plane:
     image_type_values = tuple(str(value).upper() for value in (getattr(header, "ImageType", None) or ()))
     image_type = set(image_type_values)
     multienergy = str(getattr(header, "MultienergyCTAcquisition", "")).strip().upper()
-    if ("ORIGINAL" not in image_type or image_type & {"DERIVED", "LOCALIZER", "SCOUT"}
-            or multienergy == "YES"):
+    derived_candidate = (consider_derived and image_type_values == ("DERIVED", "SECONDARY", "AXIAL")
+                         and str(getattr(header, "RescaleType", "")).strip().upper() == "HU"
+                         and ("MultienergyCTAcquisition" not in header or multienergy == "NO")
+                         and str(getattr(header, "VolumetricProperties", "VOLUME")).strip().upper() == "VOLUME")
+    if not derived_candidate and ("ORIGINAL" not in image_type or image_type & {"DERIVED", "LOCALIZER", "SCOUT"}
+                                  or multienergy == "YES"):
         raise SegmentationValidationError("unsupported-derived-ct", "Only explicitly ORIGINAL CT, excluding localizers and multi-energy CT, is supported.")
     if "RescaleType" in header:
         if str(header.RescaleType).strip().upper() != "HU":
@@ -251,6 +256,17 @@ def read_source_key(series: SeriesRecord, *, phase_id: str | None) -> SourceKey:
 
 def capture_source(series: SeriesRecord, *, phase_id: str | None) -> SourceSnapshot:
     """Own an immutable float32 HU copy and Float64 [i,j,k,1] -> LPS affine."""
+    return _capture_source(series, phase_id=phase_id, verification_only=False)[0]
+
+
+def verification_candidate(series: SeriesRecord) -> tuple[SourceSnapshot, str]:
+    """Offline comparator input only: neither grants access nor changes server configuration."""
+    snapshot, digest = _capture_source(series, phase_id=None, verification_only=True)
+    assert digest is not None
+    return snapshot, digest
+
+
+def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_only: bool) -> tuple[SourceSnapshot, str | None]:
     series = _resolve_source(series, phase_id)
     if not series.is_image_series or str(series.modality).upper() != "CT":
         raise SegmentationValidationError("unsupported-modality", "Local AI requires a CT image series.")
@@ -262,7 +278,13 @@ def capture_source(series: SeriesRecord, *, phase_id: str | None) -> SourceSnaps
     for lease in (series.source_lease, *(instance.source_lease for instance in instances)):
         if lease is not None and not any(lease is existing for existing in leases):
             leases.append(lease)
-    planes = [_read_plane(instance, series) for instance in instances]
+    approvals = os.environ.get("DICOMVISION_VERIFIED_DERIVED_CT_SHA256", "").split(",")
+    approvals = {s for token in approvals if len(s := token.strip()) == 64 and all(c in "0123456789abcdef" for c in s)}
+    consider_derived = (verification_only or bool(approvals)) and not series.is_virtual and phase_id is None
+    planes = [_read_plane(instance, series, consider_derived=consider_derived) for instance in instances]
+    derived = [str(p.header.ImageType[0]).upper() == "DERIVED" for p in planes]
+    if (verification_only or any(derived)) and not all(derived):
+        raise SegmentationValidationError("unsupported-derived-ct", "Verification requires one uniform derived axial CT series.")
     voxel_count = sum(plane.shape[0] * plane.shape[1] for plane in planes)
     if voxel_count > MAX_SOURCE_VOXELS:
         raise SegmentationValidationError("source-voxel-limit", f"Source exceeds {MAX_SOURCE_VOXELS} voxels.")
@@ -310,6 +332,13 @@ def capture_source(series: SeriesRecord, *, phase_id: str | None) -> SourceSnaps
     affine[:3, 2] = normal * step
     affine[:3, 3] = positions[0]
     keys = [(str(plane.instance.path), _file_content_key(plane.instance, expected_stamp=plane.file_stamp)) for plane in planes]
+    proof = None
+    if all(derived):
+        # Independent of upload path, registration id and file order, but binds every source file byte.
+        # v1 did not require proof of millimetres for a reference with unspecified units.
+        proof = hashlib.sha256(_json_bytes(["derived-axial-hu-ct-v2", sorted(key for _, key in keys)])).hexdigest()
+        if not verification_only and proof not in approvals:
+            raise SegmentationValidationError("unsupported-derived-ct", "This specific derived CT has not been verified locally.")
     revision = _revision(series, phase_id, keys)
     frames = tuple(plane.frame for plane in planes)
     digest = hashlib.sha256(_json_bytes({
@@ -355,7 +384,7 @@ def capture_source(series: SeriesRecord, *, phase_id: str | None) -> SourceSnaps
         raise SegmentationValidationError("source-changed", "Source changed during snapshot capture.")
     digest.update(_json_bytes(padding_ranges))
     return SourceSnapshot(SourceKey(series.workspace_id, series.series_id, phase_id, revision),
-                          digest.hexdigest(), volume, affine, frame_uid, frames, tuple(leases), tuple(padding_ranges))
+                          digest.hexdigest(), volume, affine, frame_uid, frames, tuple(leases), tuple(padding_ranges)), proof
 
 
 def assert_source_current(snapshot: SourceSnapshot, series: SeriesRecord) -> None:

@@ -7,6 +7,7 @@ class FourDPhaseItem(BaseModel):
     phase_index: int = Field(alias="phaseIndex")
     label: str
     series_id: str | None = Field(default=None, alias="seriesId")
+    stable_phase_key: str | None = Field(default=None, alias="stablePhaseKey")
     image_src: str = Field(default="", alias="imageSrc")
     viewport_images: dict[str, str] = Field(default_factory=dict, alias="viewportImages")
     status: Literal["pending", "ready", "error"] = "pending"

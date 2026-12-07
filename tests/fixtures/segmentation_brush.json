@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "geometry": "Original patient LPS mm, IJK affine / KJI arrays",
-  "rule": "Swept disk, radial boundary included, depth [-thickness/2,+thickness/2)",
+  "rule": "Swept disk, radial boundary included; native slices use floor(index+0.5), oblique depth [-thickness/2,+thickness/2) along canonical normal",
   "cases": [
     {
       "name": "anisotropic_reversed_oblique_capsule",
@@ -182,27 +182,27 @@
       ],
       "expected_selected_kji": [
         [
-          0,
+          1,
           1,
           2
         ],
         [
-          0,
+          1,
           2,
           1
         ],
         [
-          0,
+          1,
           2,
           2
         ],
         [
-          0,
+          1,
           2,
           3
         ],
         [
-          0,
+          1,
           3,
           2
         ]

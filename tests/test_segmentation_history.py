@@ -48,6 +48,19 @@ def test_batch_style_delete_undo_redo_exact_and_fresh_tokens():
         move(store, source, 'redo', 'old-redo')
 
 
+def test_new_command_only_discards_redo_for_its_own_source():
+    store = SegmentationStore()
+    a, b = _source(), _source(series='other', phase='b')
+    _publish(store, a, _mask(a), key='import-a')
+    _publish(store, b, _mask(b), revision=store.list(b.key).revision, key='import-b')
+    move(store, a, 'undo', 'undo-a')
+    mask = store.list(b.key).masks[0]
+    edit(store, b, mask, replace(mask, label='B'), 'label-b')
+    move(store, a, 'redo', 'redo-a')
+    assert store.list(a.key).masks[0].label != 'B'
+    assert store.list(b.key).masks[0].label == 'B'
+
+
 def test_manual_empty_identity_roundtrip_and_strict_import():
     store, source = SegmentationStore(), _source()
     _publish(store, source, _mask(source))

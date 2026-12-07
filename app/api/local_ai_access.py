@@ -69,9 +69,10 @@ def local_ai_access_guard(app: FastAPI, access: LocalAiAccess):
 
 
 @contextmanager
-def local_ai_operation(app: FastAPI, access: LocalAiAccess):
+def local_ai_operation(app: FastAPI, access: LocalAiAccess, *, cancel=None):
     """Register cancellation before dispatch; unregister only after supervision."""
-    cancel = threading.Event()
+    if cancel is None:
+        cancel = threading.Event()
     with local_ai_access_guard(app, access) as state:
         state._operations.add(cancel)
     try:

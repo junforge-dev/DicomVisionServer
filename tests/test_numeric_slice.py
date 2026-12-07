@@ -1,5 +1,7 @@
+import hashlib
 import json
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -95,6 +97,179 @@ def test_missing_patient_geometry_does_not_invent_millimeters():
     geometry = stack_geometry(Dataset(), (7, 8))
     assert geometry.pixel_to_patient is None
     assert geometry.spacing is None
+
+
+@pytest.mark.parametrize("iop", [
+    [1, 0, 0, 1, 0, 0], [1, 0, 0, .6, .8, 0], [2, 0, 0, 0, 1, 0],
+    [1, 0, 0, 0, 1, 0, 0], [1, 0, 0], [1, 0, 0, 0, float("nan"), 0],
+])
+def test_invalid_stack_axes_cannot_label_patient_directions(iop):
+    ds = Dataset()
+    ds.ImageOrientationPatient = iop
+    ds.PixelSpacing, ds.ImagePositionPatient = [2, 1], [0, 0, 0]
+    view = SimpleNamespace(hor_flip=False, ver_flip=False, rotation_degrees=90)
+    geometry = stack_geometry(ds, (7, 8))
+    assert geometry.spacing == (1., 2.) and geometry.pixel_to_patient is None
+    assert viewer_service._build_stack_orientation_overlay(view, ds) is None
+
+
+def test_valid_axes_without_origin_can_label_edges_but_cannot_locate_patient_points():
+    ds = Dataset()
+    ds.ImageOrientationPatient = [.707107, .707107, 0, -.707107, .707107, 0]
+    ds.PixelSpacing = [2, 1]
+    view = SimpleNamespace(hor_flip=False, ver_flip=False, rotation_degrees=0)
+    overlay = viewer_service._build_stack_orientation_overlay(view, ds)
+    assert overlay and set(overlay.right) == {"L", "P"} and set(overlay.bottom) == {"R", "P"}
+    assert stack_geometry(ds, (7, 8)).pixel_to_patient is None
+
+
+def test_cpr_reference_navigation_samples_source_without_moving_mpr(volume_series):
+    from app.core.workspace import WORKSPACE_HEADER
+    from app.main import fastapi_app
+    series_id, volume = volume_series
+    view = create_view(series_id, "AX")
+    client = TestClient(fastapi_app)
+    original = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+    payload = dict(viewId=view.view_id, dataVersion=original.header.data_version, requestId="nav",
+                   generation=2, mprRevision=original.header.metadata["mprRevision"])
+    def fetch(offset, **overrides):
+        return client.post("/api/v1/view/cpr/reference", headers={WORKSPACE_HEADER:view.workspace_id},
+                           json=payload | {"offset":offset} | overrides)
+    for offset in [0,1,-1,999,-999,1]:
+        response = fetch(offset)
+        assert response.status_code == 200, response.text[:200]
+        length = struct.unpack_from("<I",response.content)[0]
+        h = json.loads(response.content[4:4+length])
+        nav = h["metadata"]["cprReference"]
+        applied = np.clip(offset,nav["minOffset"],nav["maxOffset"])
+        assert applied == nav["offset"]
+        assert nav["spacingMm"] == pytest.approx(3)
+        matrix = np.array(h["geometry"]["pixelToPatient"])
+        base = np.array(original.header.geometry.pixel_to_patient)
+        np.testing.assert_allclose(matrix[:3,3],base[:3,3]+applied*3*base[:3,2],atol=1e-8)
+        pixels = np.frombuffer(response.content[4+length:], dtype="<f4").reshape(h["geometry"]["height"], -1)
+        yy,xx = np.where(np.isfinite(pixels))
+        assert len(xx) > 0
+        patient = matrix @ np.stack([xx, yy, np.zeros(len(xx)), np.ones(len(xx))])
+        expected = patient[0]*2 + patient[1]*4 + patient[2]*16 - 120
+        np.testing.assert_allclose(pixels[yy,xx],expected,atol=1e-4)
+    assert fetch(1,mprRevision=999).status_code == 409
+    assert original.header.frame_id == request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header.frame_id
+    # A model-rotated MPR still accepts a location in unrotated patient LPS.
+    angle = np.deg2rad(27)
+    viewer_service._set_mpr_model_rotation_matrix(view.view_group, np.array([
+        [1,0,0], [0,np.cos(angle),-np.sin(angle)], [0,np.sin(angle),np.cos(angle)]]))
+    base = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header
+    target = np.array([1.5,4.5,5.2])
+    response = fetch(0,mprRevision=base.metadata["mprRevision"],anchorPatient=target.tolist())
+    assert response.status_code == 200
+    size = struct.unpack_from("<I", response.content)[0]
+    header = json.loads(response.content[4:size+4])
+    matrix = np.array(header["geometry"]["pixelToPatient"])
+    np.testing.assert_allclose(matrix[:3,:3], np.array(base.geometry.pixel_to_patient)[:3,:3])
+    assert abs(np.dot(target-matrix[:3,3], matrix[:3,2])) < 1e-8
+    pixels = np.frombuffer(response.content[size+4:],dtype="<f4").reshape(header["geometry"]["height"],-1)
+    yy,xx = np.where(np.isfinite(pixels))
+    assert len(xx) > 0
+    patient = matrix @ np.stack([xx,yy,np.zeros(len(xx)),np.ones(len(xx))])
+    np.testing.assert_allclose(pixels[yy,xx],patient[0]*2+patient[1]*4+patient[2]*16-120,atol=1e-4)
+    historical = dict(viewId=view.view_id, dataVersion=base.data_version, requestId="history", generation=3,
+                      pose=header["metadata"]["cprReference"]["pose"],
+                      pixelFingerprint=header["metadata"]["cprPixelFingerprint"],
+                      frameOfReferenceUid=header["geometry"]["frameOfReferenceUid"])
+    viewer_service._set_mpr_model_rotation_matrix(view.view_group, np.eye(3))
+    def replay(**change):
+        return client.post("/api/v1/view/cpr/reference/history", headers={WORKSPACE_HEADER:view.workspace_id},
+                           json=historical | change)
+    restored = replay()
+    assert restored.status_code == 200, restored.text[:200]
+    n = struct.unpack_from("<I", restored.content)[0]
+    assert json.loads(restored.content[4:4+n])["geometry"] == header["geometry"]
+    assert restored.content[4+n:] == response.content[4+size:]
+    assert replay(pixelFingerprint="0"*64).status_code == 409
+    assert replay(frameOfReferenceUid="different").status_code == 409
+    for override in [{"row":[0,0,0]}, {"height":4194305},{"col":historical["pose"]["row"]},{"spacingRow":0}]:
+        assert replay(pose=historical["pose"] | override).status_code == 422
+
+
+def test_cpr_document_source_is_portable_but_binds_sampled_content(volume_series, tmp_path):
+    import shutil
+    import pydicom
+    from app.core.workspace import WORKSPACE_HEADER
+    from app.main import fastapi_app
+    client = TestClient(fastapi_app)
+    def identity(series_id):
+        view = create_view(series_id, "AX")
+        frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+        def post(workspace=view.workspace_id, version=frame.header.data_version):
+            return client.post("/api/v1/view/cpr/source", headers={WORKSPACE_HEADER: workspace},
+                               json={"viewId": view.view_id, "dataVersion": version})
+        assert post("another-workspace").status_code == 404
+        assert post(version="old").status_code == 409
+        response = post()
+        assert response.status_code == 200
+        return response.json()
+    series_id, _ = volume_series
+    original = identity(series_id)
+    paths = [i.path for i in series_registry.get(series_id).instances]
+    for name, changed in [("moved", False), ("changed", True)]:
+        copy = tmp_path / name
+        copy.mkdir()
+        for i, path in enumerate(paths):
+            target = copy / f"{i}.dcm"
+            shutil.copyfile(path, target)
+            if changed and not i:
+                ds = pydicom.dcmread(target)
+                ds.PixelData = bytes([ds.PixelData[0] ^ 1]) + ds.PixelData[1:]
+                ds.save_as(target)
+        _clear_viewer_state()
+        other = identity(series_registry.load_folder(LoadFolderRequest(folderPath=str(copy))).series_list[0].series_id)
+        assert other["seriesUid"] == original["seriesUid"]
+        assert (other["fingerprint"] != original["fingerprint"]) == changed
+
+
+def test_http_cpr_frames_are_bound_to_source_and_path(volume_series):
+    from app.core.workspace import WORKSPACE_HEADER
+    from app.main import fastapi_app
+
+    series_id, volume = volume_series
+    view = create_view(series_id, "AX")
+    source = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header
+    client = TestClient(fastapi_app)
+    payload = dict(viewId=view.view_id, requestId="gesture-4", generation=4,
+                   dataVersion=source.data_version, pathId="artery", pathRevision=2,
+                   points=[[.5, 4, 6], [2.5, 4, 6]], stepMm=.5, widthMm=2)
+
+    def post(workspace=view.workspace_id, **overrides):
+        return client.post("/api/v1/view/cpr", headers={WORKSPACE_HEADER: workspace}, json=payload | overrides)
+
+    for changes in [{}, {"sectionColumn": 2}]:
+        response = post(**changes)
+        assert response.status_code == 200, response.text[:200]
+        length = struct.unpack_from("<I", response.content)[0]
+        header = json.loads(response.content[4:4+length])
+        geom, meta = header["geometry"], header["metadata"]["cpr"]
+        assert (header["generation"], header["requestId"], header["dataVersion"]) == (4, "gesture-4", source.data_version)
+        assert (meta["pathId"], meta["pathRevision"]) == ("artery", 2)
+        assert geom["frameOfReferenceUid"] == source.geometry.frame_of_reference_uid
+        pixels = np.frombuffer(response.content[4+length:], dtype="<f4").reshape(geom["height"], geom["width"])
+        if changes:
+            assert header["metadata"]["studyInstanceUid"] == source.metadata["studyInstanceUid"]
+            assert header["metadata"]["cprPixelFingerprint"] == hashlib.sha256(response.content[4+length:]).hexdigest()
+            np.testing.assert_allclose(np.array(geom["pixelToPatient"]) @ [2, 2, 0, 1], [1.5, 4, 6, 1])
+            assert pixels[2, 2] == volume[2, 2, 3]
+        else:
+            assert geom["pixelToPatient"] is None and geom["spacing"] is None
+            np.testing.assert_allclose(meta["centers"][2], [1.5, 4, 6])
+            np.testing.assert_allclose(pixels[2], volume[2, 2, 1:6])
+            before_rotation = response.content
+    viewer_service._set_mpr_model_rotation_matrix(view.view_group, np.array([[0,-1,0],[1,0,0],[0,0,1]]))
+    assert post().content == before_rotation
+    assert post("wrong-workspace").status_code == 404
+    assert post(dataVersion="stale").status_code == 409
+    assert post(sectionColumn=5).status_code == 422
+    assert post(points=[[1, 1, 1]] * 2).status_code == 422
+    assert post(viewId=create_view(series_id, "Stack").view_id).status_code == 422
 
 
 def test_padding_is_masked_after_modality_conversion():

@@ -76,6 +76,9 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
             blocked_code="multiframe-unsupported",
             blocked_reason="Enhanced or multi-frame DICOM is not supported yet.",
         )
+    if any(item.ct_hu_supported is False for item in instances):
+        return SeriesVolumeCompatibility(False, "non-hu-ct",
+            "CT reconstruction requires every slice to contain calibrated HU grayscale pixels. Use the 2D view for derived images.")
     if len(instances) <= 1:
         return SeriesVolumeCompatibility(
             supported=False,

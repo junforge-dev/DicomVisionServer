@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import io
+import json
+import math
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +25,10 @@ from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import FourDPhaseItem, FourDPhasesResponse, SeriesSummary, SeriesViewCapability
 from app.services.dicom_compatibility import get_instances_volume_compatibility
 from app.services.dicom_cache import dicom_cache
-from app.services.dicom_geometry import build_standardized_volume, get_dataset_orientation, get_dataset_position
+from app.services.gated_ct import GATED_DESCRIPTION, source_signature
+from app.services.dicom_geometry import (
+    build_standardized_volume, get_dataset_orientation, get_dataset_position, get_standardized_axis_mapping,
+)
 
 
 logger = get_logger(__name__)
@@ -42,6 +49,7 @@ _NAMED_PHASE_RE = re.compile(
 )
 _SHORT_PHASE_RE = re.compile(r"(?<![a-zA-Z0-9])p[\s_-]*(\d{1,3})(?![a-zA-Z0-9])", re.IGNORECASE)
 _FIRST_NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+_DICOM_UID_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*")
 
 
 @dataclass(frozen=True)
@@ -62,9 +70,91 @@ class PhaseEntry:
     phase: PhaseValue
     series_id: str | None
     instances: list[InstanceRecord]
+    ambiguous: bool = False
+
+
+def _unique_series(records: list[SeriesRecord]) -> dict[str, SeriesRecord | None]:
+    by_id: dict[str, SeriesRecord | None] = {}
+    for record in records:
+        by_id[record.series_id] = None if record.series_id in by_id else record
+    return by_id
+
+
+def _digest(parts: object) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _valid_uid(uid: str | None) -> bool:
+    return isinstance(uid, str) and len(uid) <= 64 and _DICOM_UID_RE.fullmatch(uid) is not None
+
+
+PHASE_GEOMETRY_REQUIRED = (
+    "4D MPR requires compatible volume orientations in the same patient frame. "
+    "When all FrameOfReferenceUIDs are absent, only identical source grids can be synchronized."
+)
+
+
+def compatible_phase_geometry(phases: Iterable[list[InstanceRecord]]) -> bool:
+    """Check the relationship between individually reconstructible MPR volumes."""
+    phases = list(phases)
+    if not phases or not all(phases):
+        return False
+    frames = set()
+    for phase in phases:
+        for item in phase:
+            pos, iop, spacing = item.image_position_patient, item.image_orientation_patient, item.pixel_spacing
+            if (not item.rows or not item.columns or not pos or len(pos) != 3 or not iop or len(iop) != 6
+                    or not spacing or len(spacing) != 2 or min(spacing) <= 0
+                    or not all(map(math.isfinite, (*pos, *iop, *spacing)))):
+                return False
+            frames.add(item.frame_of_reference_uid)
+    if frames == {None}:
+        # Legacy exports without a named patient frame: retain index-aligned playback only.
+        def grid(phase):
+            return sorted((i.rows, i.columns, i.image_position_patient, i.image_orientation_patient,
+                           i.pixel_spacing) for i in phase)
+        first = grid(phases[0])
+        if not all(grid(phase) == first for phase in phases[1:]):
+            return False
+    elif len(frames) != 1 or not _valid_uid(next(iter(frames))):
+        return False
+
+    reference_axes = None
+    for phase in phases:
+        iop = phase[0].image_orientation_patient
+        if iop is None or len(iop) != 6:
+            return False
+        mapping = get_standardized_axis_mapping(np.asarray(iop))
+        if mapping is None:
+            return False
+        # Plane roll is derived from canonical volume axes, not from the voxel spacing or origin.
+        raw = (mapping.slice_direction, mapping.column_direction, mapping.row_direction)
+        axes = np.array([raw[index] * sign for index, sign in zip(mapping.transpose_order, mapping.canonical_signs)])
+        if reference_axes is not None and not np.allclose(reference_axes, axes, rtol=0, atol=1e-6):
+            return False
+        reference_axes = axes
+    return True
+
+
+def _instance_frames(instances: list[InstanceRecord]) -> dict[str, int] | None:
+    # A registry instance denotes the entire SOP (frames 1..N), never a slice ordinal.
+    frames = {}
+    for instance in instances:
+        sop = instance.sop_instance_uid
+        count = 1 if instance.number_of_frames is None else instance.number_of_frames
+        if not sop or not _valid_uid(sop) or sop in frames or type(count) is not int or count < 1:
+            return None
+        frames[sop] = count
+    return frames or None
 
 
 class FourDService:
+    @staticmethod
+    def _gated_ct_description(series: SeriesRecord) -> re.Match[str] | None:
+        if series.modality != "CT" or not series.is_image_series:
+            return None
+        return GATED_DESCRIPTION.fullmatch((series.series_description or "").strip())
+
     def get_four_d_phases(
         self,
         series_id: str,
@@ -92,6 +182,7 @@ class FourDService:
 
         phase_items = self._build_phase_items(
             phase_entries,
+            stable_keys=self._stable_phase_keys(target_series, phase_entries, _unique_series(series_records)),
             include_preview_images=include_preview_images,
             preview_phase_index=preview_phase_index,
             workspace_id=workspace_id,
@@ -109,6 +200,62 @@ class FourDService:
             fourDPhases=phase_items,
             viewCapability=view_capability,
         )
+
+    def resolve_stable_phase_key(
+        self, root_series_id: str, member_series_id: str, series_records: list[SeriesRecord]
+    ) -> str | None:
+        """Resolve a registered member within the same root-relative group used for browsing."""
+        by_id = _unique_series(series_records)
+        root = by_id.get(root_series_id)
+        if root is None or by_id.get(member_series_id) is None:
+            return None
+        entries = self._resolve_phase_entries(root, series_records)
+        return self._stable_phase_keys(root, entries, by_id).get(member_series_id)
+
+    @staticmethod
+    def _stable_phase_keys(
+        root: SeriesRecord, entries: list[PhaseEntry], by_id: dict[str, SeriesRecord | None]
+    ) -> dict[str, str]:
+        if len(entries) < 2 or not root.series_id or by_id.get(root.series_id) is not root:
+            return {}
+        source = by_id.get(root.source_series_id or "") if root.is_virtual else root
+        if source is None or source.is_virtual or source.workspace_id != root.workspace_id:
+            return {}
+        first = by_id.get(entries[0].series_id or "")
+        if first is None or not _valid_uid(source.study_instance_uid):
+            return {}
+        virtual_group = first.is_virtual
+        seen_frames: dict[str, int] = {}
+        phases: set[float] = set()
+        members: dict[str, str] = {}
+        for entry in entries:
+            record = by_id.get(entry.series_id or "")
+            if (
+                record is None or not record.series_id or entry.ambiguous
+                or record.series_id in members or entry.phase.sort_value in phases
+                or record.is_virtual != virtual_group or record.workspace_id != source.workspace_id
+                or record.study_instance_uid != source.study_instance_uid
+                or not _valid_uid(record.series_instance_uid)
+            ):
+                return {}
+            if virtual_group and (
+                record.source_series_id != source.series_id or record.series_instance_uid != source.series_instance_uid
+            ):
+                return {}
+            frames = _instance_frames(entry.instances)
+            if frames is None or not seen_frames.keys().isdisjoint(frames):
+                return {}
+            phases.add(entry.phase.sort_value)
+            seen_frames.update(frames)
+            members[record.series_id] = _digest(
+                [record.study_instance_uid, record.series_instance_uid, sorted(frames.items())]
+            )
+        if virtual_group and seen_frames != _instance_frames(source.instances):
+            return {}
+        if (root.is_virtual or not virtual_group) and root.series_id not in members:
+            return {}
+        group = _digest(["4d-phase-group-v1", sorted(members.values())])
+        return {series_id: _digest([group, member]) for series_id, member in members.items()}
 
     def get_four_d_preview_png(
         self,
@@ -140,57 +287,65 @@ class FourDService:
             return
 
         summaries_by_id = {summary.series_id: summary for summary in summaries}
-        self._apply_multi_series_groups(summaries_by_id, series_records)
-        self._apply_single_series_groups(summaries_by_id, series_records)
+        by_id = _unique_series(series_records)
+        self._apply_multi_series_groups(summaries_by_id, series_records, by_id)
+        self._apply_single_series_groups(summaries_by_id, series_records, by_id)
 
-    def extract_phase_from_text(self, value: str | None) -> PhaseValue | None:
-        return self._extract_phase_from_text(value)
+    def extract_phase_from_text(self, value: str | None, *aliases: str | None) -> PhaseValue | None:
+        return self._extract_phase_from_text(value, *aliases)
 
     def _apply_multi_series_groups(
         self,
         summaries_by_id: dict[str, SeriesSummary],
         series_records: list[SeriesRecord],
+        by_id: dict[str, SeriesRecord | None],
     ) -> None:
-        candidates_by_key: dict[tuple[Any, ...], list[PhaseCandidate]] = defaultdict(list)
+        candidates_by_key: dict[tuple[Any, ...], list[int]] = defaultdict(list)
+        all_candidates: list[PhaseCandidate] = []
+        targets_by_keys: dict[frozenset[tuple[Any, ...]], list[SeriesRecord]] = defaultdict(list)
         for series in series_records:
             if series.is_virtual:
                 continue
             phase = self._detect_series_phase(series)
             if phase is None:
                 continue
-            candidate = PhaseCandidate(series=series, phase=phase)
-            for group_key in self._build_multi_series_group_keys(series):
-                candidates_by_key[group_key].append(candidate)
+            index = len(all_candidates)
+            all_candidates.append(PhaseCandidate(series=series, phase=phase))
+            keys = frozenset(self._build_multi_series_group_keys(series))
+            if series.series_id in summaries_by_id:
+                targets_by_keys[keys].append(series)
+            for group_key in keys:
+                candidates_by_key[group_key].append(index)
 
-        preferred_series_ids = set(summaries_by_id)
-        for candidates in candidates_by_key.values():
-            candidates = self._dedupe_phase_candidates(candidates, preferred_series_ids=preferred_series_ids)
-            if len(candidates) < 2:
-                continue
-            if len({candidate.phase.sort_value for candidate in candidates}) < 2:
-                continue
-
-            ordered_candidates = sorted(candidates, key=lambda item: (item.phase.sort_value, item.series.series_id))
-            phase_items = self._build_phase_items(self._phase_entries_from_candidates(ordered_candidates))
-            if len(phase_items) < 2:
-                continue
-            view_capability = self._build_four_d_view_capability(
-                self._phase_entries_from_candidates(ordered_candidates)
-            )
-
-            for candidate in ordered_candidates:
-                summary = summaries_by_id.get(candidate.series.series_id)
-                if summary is None:
+        targets_by_candidates: dict[frozenset[int], list[SeriesRecord]] = defaultdict(list)
+        for keys, targets in targets_by_keys.items():
+            # As in manifest resolution, take the union of candidates sharing ANY root key.
+            candidate_ids = frozenset(i for key in keys for i in candidates_by_key[key])
+            targets_by_candidates[candidate_ids].extend(targets)
+        for candidate_ids, targets in targets_by_candidates.items():
+            candidates = [all_candidates[i] for i in candidate_ids]
+            ambiguous = len({c.phase.sort_value for c in candidates}) != len(candidates)
+            # Only the browsing fallback for duplicate phase values depends on the selected root.
+            target_groups = ([target] for target in targets) if ambiguous else [targets]
+            for group_targets in target_groups:
+                root = group_targets[0]
+                entries = self._entries_for_multi_group(root, candidates)
+                if len(entries) < 2:
                     continue
-                summary.is_four_d_series = True
-                summary.four_d_phase_count = len(phase_items)
-                summary.four_d_phases = phase_items
-                summary.view_capabilities["4d"] = view_capability.model_copy()
+                phase_items = self._build_phase_items(entries, stable_keys=self._stable_phase_keys(root, entries, by_id))
+                view_capability = self._build_four_d_view_capability(entries)
+                for target in group_targets:
+                    summary = summaries_by_id[target.series_id]
+                    summary.is_four_d_series = True
+                    summary.four_d_phase_count = len(phase_items)
+                    summary.four_d_phases = phase_items
+                    summary.view_capabilities["4d"] = view_capability.model_copy()
 
     def _apply_single_series_groups(
         self,
         summaries_by_id: dict[str, SeriesSummary],
         series_records: list[SeriesRecord],
+        by_id: dict[str, SeriesRecord | None],
     ) -> None:
         for series in series_records:
             if series.is_virtual:
@@ -200,7 +355,9 @@ class FourDService:
                 continue
 
             phase_entries = self._resolve_single_series_phase_entries(series, series_records)
-            phase_items = self._build_phase_items(phase_entries)
+            phase_items = self._build_phase_items(
+                phase_entries, stable_keys=self._stable_phase_keys(series, phase_entries, by_id)
+            )
             if len(phase_items) < 2:
                 continue
 
@@ -227,6 +384,9 @@ class FourDService:
             blocked_phases_by_reason[(blocked_code, blocked_reason)].append(self._format_phase_label(entry.phase))
 
         if not blocked_phases_by_reason:
+            if not compatible_phase_geometry(entry.instances for entry in phase_entries):
+                return SeriesViewCapability(supported=False, blockedCode="phase-geometry-mismatch",
+                                            blockedReason=PHASE_GEOMETRY_REQUIRED)
             return SeriesViewCapability(supported=True)
 
         details = []
@@ -259,6 +419,20 @@ class FourDService:
                 continue
             candidates.append(PhaseCandidate(series=series, phase=phase))
 
+        return self._entries_for_multi_group(target_series, candidates)
+
+    def _entries_for_multi_group(
+        self, target_series: SeriesRecord, candidates: list[PhaseCandidate]
+    ) -> list[PhaseEntry]:
+        candidate_count = len(candidates)
+        if self._gated_ct_description(target_series):
+            # Do not let the legacy browsing tiebreak pick a phase from competing cycles.
+            if (len({c.phase.sort_value for c in candidates}) != candidate_count
+                    or len({c.series.series_instance_uid for c in candidates}) != candidate_count):
+                return []
+            if (candidates and candidates[0].series.instances[0].frame_of_reference_uid is None
+                    and not compatible_phase_geometry(c.series.instances for c in candidates)):
+                return []
         candidates = self._dedupe_phase_candidates(
             candidates,
             preferred_series_ids={target_series.series_id},
@@ -268,7 +442,7 @@ class FourDService:
             return []
 
         ordered_candidates = sorted(candidates, key=lambda item: (item.phase.sort_value, item.series.series_id))
-        return self._phase_entries_from_candidates(ordered_candidates)
+        return self._phase_entries_from_candidates(ordered_candidates, ambiguous=len(candidates) < candidate_count)
 
     def _resolve_single_series_phase_entries(
         self,
@@ -315,13 +489,14 @@ class FourDService:
 
     @staticmethod
     def _phase_entries_from_candidates(
-        candidates: list[PhaseCandidate],
+        candidates: list[PhaseCandidate], *, ambiguous: bool = False,
     ) -> list[PhaseEntry]:
         return [
             PhaseEntry(
                 phase=candidate.phase,
                 series_id=candidate.series.series_id,
                 instances=candidate.series.instances,
+                ambiguous=ambiguous,
             )
             for candidate in candidates
         ]
@@ -366,6 +541,7 @@ class FourDService:
         self,
         phase_entries: list[PhaseEntry],
         *,
+        stable_keys: dict[str, str],
         include_preview_images: bool = False,
         preview_phase_index: int | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
@@ -389,6 +565,7 @@ class FourDService:
                     phaseIndex=phase_index,
                     label=self._format_phase_label(entry.phase),
                     seriesId=entry.series_id,
+                    stablePhaseKey=stable_keys.get(entry.series_id or ""),
                     imageSrc=viewport_images.get(MPR_AXIAL, ""),
                     viewportImages=viewport_images,
                     status=status,
@@ -434,6 +611,8 @@ class FourDService:
         series: SeriesRecord,
     ) -> dict[float, tuple[PhaseValue, list[InstanceRecord]]]:
         grouped: dict[float, tuple[PhaseValue, list[InstanceRecord]]] = {}
+        if self._gated_ct_description(series) and source_signature(series.instances) is None:
+            return grouped
         for instance in series.instances:
             header = self._read_header(instance.path)
             if header is None:
@@ -450,10 +629,9 @@ class FourDService:
         return grouped
 
     def _detect_series_phase(self, series: SeriesRecord) -> PhaseValue | None:
-        for text in self._series_phase_texts(series):
-            phase = self._extract_phase_from_text(text)
-            if phase is not None:
-                return phase
+        phase = self._extract_phase_from_text(*self._series_phase_texts(series))
+        if phase is not None or self._gated_ct_description(series):
+            return phase
 
         first_instance = series.instances[0] if series.instances else None
         if first_instance is None:
@@ -494,6 +672,23 @@ class FourDService:
             first.rows if first is not None else None,
             first.columns if first is not None else None,
         )
+        marker = self._gated_ct_description(series)
+        if marker:
+            # The trailing ^I number varies per reconstruction. Only the anchored gated
+            # description may drop it; folder/filename aliases must not join other scans.
+            if not _valid_uid(series.study_instance_uid) or not _valid_uid(series.series_instance_uid):
+                return set()
+            frames = {i.frame_of_reference_uid for i in series.instances}
+            if len(frames) != 1:
+                return set()
+            frame = frames.pop()
+            if frame is not None and not _valid_uid(frame):
+                return set()
+            signature = source_signature(series.instances)
+            if signature is None or (signature[0] and not _valid_uid(signature[0])):
+                return set()
+            return {(*base_key, "gated", marker["index"] is not None, series.workspace_id, frame, signature,
+                     marker["acquisition"].strip().casefold(), marker["suffix"].upper())}
         return {(*base_key, group_label_key) for group_label_key in self._build_multi_series_group_label_keys(series)}
 
     def _build_multi_series_group_label_keys(self, series: SeriesRecord) -> set[str]:
@@ -526,24 +721,30 @@ class FourDService:
         )
 
     @staticmethod
-    def _extract_phase_from_text(value: str | None) -> PhaseValue | None:
-        text = str(value or "")
-        if not text.strip():
-            return None
-
-        for pattern, source, suffix in (
-            (_PERCENT_PHASE_RE, "text-percent", "%"),
-            (_NAMED_PHASE_RE, "text-phase", ""),
-            (_SHORT_PHASE_RE, "text-short-phase", ""),
-        ):
-            match = pattern.search(text)
-            if not match:
-                continue
-            numeric_value = FourDService._coerce_number(match.group(1))
-            if numeric_value is None:
-                continue
-            label_value = FourDService._format_numeric_label_value(numeric_value, suffix=suffix)
-            return PhaseValue(sort_value=numeric_value, label_value=label_value, source=source)
+    def _extract_phase_from_text(value: str | None, *aliases: str | None) -> PhaseValue | None:
+        for candidate in (value, *aliases):
+            text = str(candidate or "").strip()
+            gated = GATED_DESCRIPTION.fullmatch(text)
+            if gated:
+                percent = float(gated["percent"])
+                # A complete Gated description is authoritative, even when out of range.
+                if not 0 <= percent < 100:
+                    return None
+                label = str(int(percent)) if percent.is_integer() else str(percent)
+                return PhaseValue(percent, f"{label}%", "text-percent")
+            for pattern, source, suffix in (
+                (_PERCENT_PHASE_RE, "text-percent", "%"),
+                (_NAMED_PHASE_RE, "text-phase", ""),
+                (_SHORT_PHASE_RE, "text-short-phase", ""),
+            ):
+                match = pattern.search(text)
+                if not match:
+                    continue
+                numeric_value = FourDService._coerce_number(match.group(1))
+                if numeric_value is None:
+                    continue
+                label_value = FourDService._format_numeric_label_value(numeric_value, suffix=suffix)
+                return PhaseValue(sort_value=numeric_value, label_value=label_value, source=source)
         return None
 
     @staticmethod
@@ -555,7 +756,6 @@ class FourDService:
             ("TemporalPositionIdentifier", ""),
             ("TriggerTime", "ms"),
             ("NominalRespiratoryTriggerDelayTime", "ms"),
-            ("RespiratoryTriggerDelayThreshold", "ms"),
         ):
             value = getattr(dataset, keyword, None)
             numeric_value = FourDService._coerce_number(value)
@@ -598,6 +798,9 @@ class FourDService:
 
     @staticmethod
     def _format_numeric_label_value(value: float, *, suffix: str) -> str:
+        if suffix == "ms":
+            # Distinct trigger times must remain distinguishable in the phase selector.
+            return f"{int(value) if float(value).is_integer() else value}ms"
         if abs(value - round(value)) < 1e-6:
             text = str(int(round(value)))
         else:
@@ -605,8 +808,6 @@ class FourDService:
 
         if suffix == "%":
             return f"{text}%"
-        if suffix == "ms":
-            return f"{text}ms"
         return text
 
     @staticmethod

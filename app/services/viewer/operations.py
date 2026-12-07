@@ -516,10 +516,7 @@ class ViewerOperationsMixin:
                 context = self._build_mpr_pose_context(view, shape, series=series)
                 plane = context.poses[self._resolve_mpr_viewport(view)]
                 rotation, pivot = self._resolve_mpr_measurement_model_transform(view, fallback_pivot_world=plane.cursor_center_world)
-                # Match slice_service's published crosshairPatient center: its
-                # overlay projection is edge-based, the slice affine is not.
-                center_world = plane_image_point_to_world(
-                    plane, self._project_world_point_to_plane_image(plane, context.cursor.center_world))
+                center_world = context.cursor.center_world
                 # Numeric frames undo model rotation. Freeze that same inverse
                 # for the physical center and basis, not the backend canvas.
                 drag = _NumericMprModelRotationDrag(
@@ -2191,7 +2188,7 @@ class ViewerOperationsMixin:
                 group.crosshair_drag_origin_image = None
 
     def _apply_mpr_crosshair(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
-        if payload.patient_point is None and (payload.x is None or payload.y is None):
+        if payload.sub_op_type != 'locatePatient' and payload.patient_point is None and (payload.x is None or payload.y is None):
             return False
         if not self._is_mpr_view_type(view.view_type):
             return False
@@ -2203,6 +2200,30 @@ class ViewerOperationsMixin:
         pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
         active_plane = pose_context.poses[target_viewport]
         numeric_drag = None
+        if payload.sub_op_type == 'locatePatient':
+            group = view.view_group
+            if (group is None or group.crosshair_drag_active or group.numeric_crosshair_drag is not None
+                    or getattr(group, '_numeric_model_rotation_drag', None) is not None
+                    or payload.expected_mpr_sampling_revision != group.mpr_sampling_revision):
+                raise HTTPException(409, 'Navigation uses an outdated or busy MPR plane')
+            if (payload.coordinate_space != 'patient-lps' or payload.action_type is not None
+                    or payload.patient_point is None or not np.isfinite(payload.patient_point).all()):
+                raise HTTPException(422, 'An absolute patient position is required')
+            point = np.asarray(payload.patient_point, dtype=np.float64)
+            ijk = world_to_ijk_point(pose_context.geometry, point)
+            if np.any(ijk < -.500001) or np.any(ijk > np.asarray(volume.shape) - .499999):
+                raise HTTPException(422, 'Patient position is outside the source CT')
+            rotation, pivot = self._resolve_mpr_measurement_model_transform(
+                view, fallback_pivot_world=active_plane.cursor_center_world)
+            display_world = pivot + rotation @ (point - pivot)
+            if np.allclose(display_world, pose_context.cursor.center_world, atol=1e-8, rtol=0):
+                return False
+            self._sync_group_from_mpr_cursor(group, replace(pose_context.cursor, center_world=display_world),
+                                             pose_context.geometry, volume.shape)
+            group.mpr_use_display_basis_for_cursor_offsets = True
+            view.current_index = group.axial_index
+            view.is_initialized = True
+            return True
         if payload.coordinate_space == "patient-lps":
             group = view.view_group
             revision = self._get_mpr_revision(group)

@@ -23,10 +23,12 @@ The server is the authoritative execution layer for DICOM discovery, rendering, 
 - Serve thumbnails, corner info, DICOM tags, series, instances, 4D phase data, and view metadata.
 - PACS DICOMweb QIDO/WADO and DIMSE C-ECHO/C-FIND/C-GET.
 - 2D, Compare, Layout, MPR, oblique MPR, MIP, 3D VR, 3D Surface, 4D phase, and PET/CT Fusion rendering.
+- 4D MPR keeps the patient-space (LPS) point and plane orientation across detected phases; it does not track tissue motion. Each phase must support MPR. A shared valid frame of reference permits different origins, spacings and slice counts when the standardized volume axes agree and the target covers the current point. With all frame UIDs absent, only identical grids retain legacy playback. There is no cross-frame registration or correction for a change in acquisition roll.
+- For CT linked by a `Gated, n%` description, matching grids do not override conflicting acquisition UIDs, convolution kernels or reconstruction algorithms. Known identifiers are collected across all slices and must agree between series; legacy series without these tags may still group by explicit phase description. Neither acquisition nor content time identifies a phase, and a time gap alone cannot establish whether two series belong to the same acquisition.
 - 3D adaptive presets, Surface parameters, remove-bed masking, freeform clipping, camera reset, and mobile viewport fitting.
 - Measurement ROI metrics, MTF/FWHM, water phantom QA, realtime hover and draft interactions.
 - MPR threshold segmentation, VOI, segmentation overlay metadata, and import/export data flow.
-- DICOM tag edits, background jobs, de-identification, DICOM SR/GSPS, and image export.
+- DICOM tag edits, background jobs, selective DICOM metadata copies, DICOM SR/GSPS, and image export. Metadata copies do not remove text embedded in pixels and do not guarantee anonymity.
 - Socket.IO image updates, view acknowledgements, progress events, error events, and playback state synchronization.
 
 ## Product Screenshots
@@ -65,6 +67,8 @@ Default endpoints:
 - Health: `http://127.0.0.1:8000/health`
 
 ## Configuration
+
+PNG and DICOM Secondary Capture burn corner labels, measurement text, and annotations into the pixels. Chinese text needs a font on the **backend host**: for example, Hiragino Sans GB on macOS, Microsoft YaHei on Windows, or the Debian `fonts-noto-cjk` package declared in the Dockerfile. Export returns 422 instead of substituting missing-glyph boxes when no supported font can render the selected text. Excluding the affected overlay still allows image export.
 
 Common environment variables:
 

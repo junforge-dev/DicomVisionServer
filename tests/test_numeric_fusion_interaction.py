@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 from fastapi import HTTPException
+from pydicom import dcmread
 
 from app.schemas.dicom import LoadFolderRequest
 from app.schemas.slice import SliceRequest
@@ -114,3 +115,52 @@ def test_patient_registration_rejects_nonfinite_or_stale_start(fusion):
             viewer_service.handle_view_operation(operation(view, expected, "start", point, anchor, anchor), defer_render=True)
         assert exc.value.status_code == status
     assert view.view_group.group_id not in viewer_service._fusion_patient_drags
+
+
+@pytest.mark.parametrize("translation_mm", [2, .7, -1.8])
+def test_registered_gradient_at_fixed_ct_patient_roi(tmp_path, translation_mm):
+    from pydicom.uid import generate_uid
+    study, reference = generate_uid(), generate_uid()
+    _clear_viewer_state()
+    try:
+        _, y, x = np.indices((5, 16, 16))
+        ct = write_ct_series(tmp_path / "ct", 30 + x + y, spacing_zyx_mm=(2, 2, 2),
+                             study_uid=study, frame_of_reference_uid=reference)
+        pt = write_pet_bqml_series(tmp_path / "pt", 5000 + 200*x + 40*y)
+        for path in pt.paths:
+            ds = dcmread(path)
+            ds.StudyInstanceUID, ds.FrameOfReferenceUID = study, reference
+            ds.SeriesType = ["STATIC", "IMAGE"]
+            ds.save_as(path, enforce_file_format=True)
+        loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+        ids = {series.modality: series.series_id for series in loaded.series_list}
+        view = view_registry.get(view_registry.create(ViewCreateRequest(seriesId=ids["CT"], secondarySeriesId=ids["PT"],
+            viewType="FusionOverlayAxial", viewGroupKey="gradient")).view_id)
+        view.width, view.height = 500, 400
+        def sample():
+            return request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+        before = sample()
+        m = np.asarray(before.header.geometry.pixel_to_patient)
+        z = m[2, 3]
+        roi = np.array([[x, y, z, 1] for x in (10, 12, 14) for y in (10, 12, 14)])
+        def samples(frame, layer):
+            g = frame.header.geometry
+            x, y = (roi @ np.asarray(g.patient_to_pixel).T)[:, :2].T
+            np.testing.assert_allclose([x, y], np.round([x, y]), atol=1e-6)
+            data = next(d for d in frame.header.layers if d.key == layer)
+            pixels = np.frombuffer(frame.pixels, "<f4", offset=data.byte_offset, count=g.width*g.height)
+            return pixels.reshape(g.height, g.width)[np.rint(y).astype(int), np.rint(x).astype(int)]
+        pivot = roi[4, :3]
+        shift = translation_mm * m[:3, 0] / np.linalg.norm(m[:3, 0])
+        revision = view.view_group.fusion_revision
+        for phase, point in (("start", pivot), ("end", pivot + shift)):
+            viewer_service.handle_view_operation(operation(view, revision, phase, point, pivot, pivot), defer_render=True)
+        after = sample()
+        for frame, delta in [(before, np.zeros(3)), (after, shift)]:
+            np.testing.assert_allclose(samples(frame, "ct"), 30 + (roi[:, 0] + roi[:, 1])/2)
+            np.testing.assert_allclose(samples(frame, "pet"), 5000 + 100*(roi[:, 0]-delta[0]) + 20*(roi[:, 1]-delta[1]))
+            assert frame.header.metadata["fusionSourceUids"] == {
+                "ct": dcmread(ct.paths[0], stop_before_pixels=True).SeriesInstanceUID,
+                "pet": dcmread(pt.paths[0], stop_before_pixels=True).SeriesInstanceUID}
+    finally:
+        _clear_viewer_state()

@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat
 
 Matrix4 = tuple[
     tuple[float, float, float, float],
@@ -21,6 +21,58 @@ class SliceRequest(BaseModel):
     expected_mpr_revision: int | None = Field(default=None, alias="expectedMprRevision", ge=0)
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class CprSourceRequest(BaseModel):
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    view_id: str = Field(alias="viewId", min_length=1)
+    data_version: str = Field(alias="dataVersion", min_length=1)
+
+
+class CprFrameRequest(CprSourceRequest):
+    request_id: str = Field(alias="requestId", min_length=1, max_length=128)
+    generation: int = Field(ge=0)
+
+
+class CprExportCheck(BaseModel):
+    dataVersion: str
+    pixelRisk: Literal["noDeclaredRisk", "unmarked", "declaredRisk"]
+
+
+class CprReferenceRequest(CprFrameRequest):
+    mpr_revision: int = Field(alias="mprRevision", ge=0)
+    offset: int = Field(ge=-100000, le=100000)
+    anchor_patient: tuple[FiniteFloat, FiniteFloat, FiniteFloat] | None = Field(default=None, alias="anchorPatient")
+
+
+class CprPatientPlane(BaseModel):
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    center: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+    row: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+    col: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+    normal: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+    width: int = Field(gt=0, le=4194304)
+    height: int = Field(gt=0, le=4194304)
+    spacingRow: float = Field(gt=0, le=10000)
+    spacingCol: float = Field(gt=0, le=10000)
+
+
+class CprHistoricalReferenceRequest(CprFrameRequest):
+    pose: CprPatientPlane
+    pixelFingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    frameOfReferenceUid: str = Field(min_length=1, max_length=64)
+
+
+class CprRequest(CprFrameRequest):
+    path_id: str = Field(alias="pathId", min_length=1, max_length=128)
+    path_revision: int = Field(alias="pathRevision", ge=1)
+    points: list[tuple[FiniteFloat, FiniteFloat, FiniteFloat]] = Field(min_length=2, max_length=4096)
+    step_mm: float = Field(default=.5, alias="stepMm", ge=.05, le=10)
+    width_mm: float = Field(default=40., alias="widthMm", gt=0, le=500)
+    angle_radians: FiniteFloat = Field(default=0., alias="angleRadians")
+    projection: Literal["thin", "mean", "mip"] = "thin"
+    thickness_mm: float = Field(default=0., alias="thicknessMm", ge=0, le=100)
+    section_column: int | None = Field(default=None, alias="sectionColumn", ge=0, le=4096)
 
 
 class SliceGeometry(BaseModel):

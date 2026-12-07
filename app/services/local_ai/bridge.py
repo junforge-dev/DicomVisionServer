@@ -4,7 +4,7 @@ Keep inference imports inside this string: neither the server nor PyInstaller's
 import scanner must load/collect torch, SimpleITK or TotalSegmentator.
 """
 
-BRIDGE_SOURCE = r'''
+OFFLINE_WORKER_SOURCE = r'''
 import datetime
 import importlib.metadata
 import inspect
@@ -144,8 +144,10 @@ def install_tensor_ipc_guard():
 
     reducer_override._dicomvision_no_tensor_ipc = True
     ForkingPickler.reducer_override = reducer_override
+'''
 
 
+BRIDGE_SOURCE = OFFLINE_WORKER_SOURCE + r'''
 def configure(root, weights):
     home = root / 'runtime'
     home.mkdir(mode=0o700, exist_ok=True)
@@ -346,8 +348,26 @@ def infer(root, organs, requested_device, info, weights):
     restrict_inference(weights, device)
     from totalsegmentator.python_api import totalsegmentator
     event('stage', stage='running')
-    totalsegmentator(root / 'source.nii.gz', root / 'masks', task='total', fast=True,
-        robust_crop=True, roi_subset=organs, device=device, nr_thr_resamp=2, nr_thr_saving=1)
+    options = dict(task='total', fast=True, device=device, nr_thr_resamp=2, nr_thr_saving=1)
+    if {'kidney_cyst_left', 'kidney_cyst_right'}.isdisjoint(organs):
+        totalsegmentator(root / 'source.nii.gz', root / 'masks', robust_crop=True, roi_subset=organs, **options)
+    else:
+        # Cropping around a coarse cyst prediction removes kidney context and can erase the lesion.
+        import nibabel as nib
+        import numpy as np
+        from totalsegmentator.map_to_binary import class_map
+        image = totalsegmentator(root / 'source.nii.gz', None, ml=True, **options)
+        labels = np.asanyarray(image.dataobj)
+        table = class_map['total']
+        valid = [0, *table]
+        if labels.ndim != 3 or labels.dtype.kind not in 'iu' or any(not np.isin(slab, valid).all() for slab in labels):
+            raise RuntimeError('invalid_result')
+        output = root / 'masks'
+        output.mkdir()
+        for index, organ in table.items():
+            if organ in organs:
+                nib.save(nib.Nifti1Image(np.equal(labels,index,dtype=np.bool_).astype(np.uint8),image.affine),
+                         output / (organ + '.nii.gz'))
     return device
 
 
