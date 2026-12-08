@@ -262,6 +262,10 @@ class MtfAnalyzer:
             "mtf.roiIncomplete",
             "mtf.supportNotConverged",
         }:
+            if method == "gaussian":
+                return ValueError(
+                    "Gaussian sidelobe fallback: Insufficient real background around the selected MTF source."
+                )
             return ValueError("Insufficient real background around the selected MTF source.")
         if key == "text.0253" and method == "direct_fft":
             return ValueError("Direct FFT requires positive, stable signed DC after background subtraction.")
