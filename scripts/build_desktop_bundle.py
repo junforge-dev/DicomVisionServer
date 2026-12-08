@@ -153,6 +153,12 @@ def build_bundle(args: argparse.Namespace) -> Path:
         "pyjpegls",
         "--copy-metadata",
         "python-gdcm",
+        "--collect-submodules",
+        "isotome_core",
+        "--collect-submodules",
+        "isotome_ai",
+        "--collect-submodules",
+        "isotome_pacs",
     ]
 
     if args.target_arch:

@@ -9,6 +9,15 @@ from app.services.pixel_codecs import DECODE_PLUGINS, decode_pixels
 
 
 def run_self_test() -> dict:
+    import isotome_ai
+    import isotome_core
+    import isotome_pacs
+
+    isotome_modules = [
+        module.__name__
+        for module in (isotome_core, isotome_ai, isotome_pacs)
+    ]
+
     for syntax, plugin in DECODE_PLUGINS.items():
         if plugin not in get_decoder(syntax).available_plugins:
             raise RuntimeError(f"Bundled decoder missing: {syntax} ({plugin})")
@@ -27,4 +36,9 @@ def run_self_test() -> dict:
     np.testing.assert_array_equal(decode_pixels(dataset), values)
     dataset.compress(JPEGLSLossless)
     np.testing.assert_array_equal(decode_pixels(dataset), values)
-    return {"ok": True, "decoders": DECODE_PLUGINS, "jpegLsRoundtripSamples": int(values.size)}
+    return {
+        "ok": True,
+        "decoders": DECODE_PLUGINS,
+        "jpegLsRoundtripSamples": int(values.size),
+        "isotomeModules": isotome_modules,
+    }

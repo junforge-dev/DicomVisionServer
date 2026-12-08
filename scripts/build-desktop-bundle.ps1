@@ -107,6 +107,12 @@ try {
     "pyjpegls",
     "--copy-metadata",
     "python-gdcm",
+    "--collect-submodules",
+    "isotome_core",
+    "--collect-submodules",
+    "isotome_ai",
+    "--collect-submodules",
+    "isotome_pacs",
     $entryPath
   )
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## v3.5.0 - 2026-12-08
+
+### 架构与内核统一
+
+- 将 23 项核心后端服务统一迁移至独立共享内核 `junforge-dev/isotome`（`v0.1.0`），覆盖像素编解码、MPR/CPR 重采样、PET 定量、伪彩 LUT、NRRD 分割 IO、DICOM SR/GSPS 导出与导入、去标识化、Bead MTF / Ramp FWHM / 水模 QA、PACS DIMSE / DICOMweb 与本地 AI 进程及输出校验。
+
+### 新增与改进
+
+- 新增 `Remote frameId` / `dataVersion` 契约校验，并新增受边界限制且支持 LOD 缩放的 `volume-v1` 传输接口，清理已废弃渲染兼容层。
+- 完善容器与桌面端打包：在 `Dockerfile` 中补齐 `git` 以支持构建期拉取 `isotome` 依赖；在 PyInstaller 打包脚本中加入 `isotome_core`、`isotome_ai`、`isotome_pacs` 子模块收集，并在 `--self-test` 中校验三大内核模块可导入性。
+
+### 修复
+
+- 修复高斯法 MTF 因负旁瓣回退 Tukey 后遇到有效背景不足时，丢失 `"Gaussian sidelobe fallback"` 前缀导致 HTTP 422 未返回 `mtf-fallback-background-incomplete` 的回归问题。
+
 ## v3.2.5 - 2026-08-28
 
 ### 新增
