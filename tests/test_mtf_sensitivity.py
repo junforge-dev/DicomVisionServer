@@ -23,7 +23,7 @@ def test_variants_never_replace_the_reported_baseline():
 
 
 def test_optional_background_failure_does_not_change_baseline(monkeypatch):
-    from radforge_core import bead_mtf
+    from isotome_core import bead_mtf
 
     original = bead_mtf._source_support
     extents = []

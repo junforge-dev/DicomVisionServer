@@ -1,10 +1,10 @@
-"""GSPS export adapter delegating DICOM presentation-state serialization to radforge_core.gsps."""
+"""GSPS export adapter delegating DICOM presentation-state serialization to isotome_core.gsps."""
 from __future__ import annotations
 
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
-from radforge_core.errors import RadForgeValueError
-from radforge_core.gsps import (
+from isotome_core.errors import IsotomeValueError
+from isotome_core.gsps import (
     GSPS_ANNOTATION_LAYER,
     GSPS_MEASUREMENT_LAYER,
     GspsOverlayInput,
@@ -66,7 +66,7 @@ def build_gsps_dicom_bytes(
             implementation_version_name="DV_GSPS_2",
             curve_sampler=open_curve_pixel_path,
         )
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         if exc.code == "gsps.missing_reference":
             raise HTTPException(status_code=400, detail="DICOM GSPS export requires a source DICOM image reference") from exc
         if exc.code == "gsps.missing_study_or_series_uid":

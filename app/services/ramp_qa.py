@@ -1,9 +1,9 @@
-"""Single axis-aligned wire-ramp profile backed by radforge_core.ramp_fwhm."""
+"""Single axis-aligned wire-ramp profile backed by isotome_core.ramp_fwhm."""
 import math
 
 import numpy as np
-from radforge_core.errors import error_code
-from radforge_core.ramp_fwhm import compute_ramp_fwhm, ramp_slice_thickness
+from isotome_core.errors import error_code
+from isotome_core.ramp_fwhm import compute_ramp_fwhm, ramp_slice_thickness
 
 from app.schemas.ramp import RampDirection, RampMethod, RampProfile, RampWarning
 

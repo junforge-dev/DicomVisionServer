@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
-from radforge_core.bead_mtf import (
+from isotome_core.bead_mtf import (
     MtfSupportError,
     analyze_point_source_mtf,
     correct_direct_lsf,
@@ -12,8 +12,8 @@ from radforge_core.bead_mtf import (
     lsf_fwhm,
     psf_to_radial_mtf,
 )
-from radforge_core.connected_components import label_components_2d
-from radforge_core.errors import RadForgeError, error_code
+from isotome_core.connected_components import label_components_2d
+from isotome_core.errors import IsotomeError, error_code
 from app.schemas.mtf_sensitivity import MtfSensitivityAxis, MtfSensitivityRow
 
 MtfMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
@@ -87,7 +87,7 @@ class MtfAnalyzer:
 
         dx, dy = MtfAnalyzer._normalize_spacing(spacing_xy)
         if method != "legacy":
-            return MtfAnalyzer._analyze_radforge_roi(
+            return MtfAnalyzer._analyze_isotome_roi(
                 roi_array,
                 dx=dx,
                 dy=dy,
@@ -252,7 +252,7 @@ class MtfAnalyzer:
         )
 
     @staticmethod
-    def _translate_radforge_error(exc: ValueError, *, method: MtfMethod) -> ValueError:
+    def _translate_isotome_error(exc: ValueError, *, method: MtfMethod) -> ValueError:
         key = error_code(exc)
         if key == "mtf.sourceOutsideBounds":
             return ValueError("The detected point source is outside the selected ROI.")
@@ -269,12 +269,12 @@ class MtfAnalyzer:
             return ValueError("MTF ROI produced an invalid zero-frequency response")
         if key == "text.0243":
             return ValueError("Gaussian LSF fit did not converge.")
-        if isinstance(exc, RadForgeError):
+        if isinstance(exc, IsotomeError):
             return ValueError(str(exc))
         return exc
 
     @staticmethod
-    def _analyze_radforge_roi(
+    def _analyze_isotome_roi(
         roi_array: np.ndarray,
         *,
         dx: float,
@@ -284,13 +284,13 @@ class MtfAnalyzer:
         context: tuple[np.ndarray, int, int] | None,
         check_stability: bool,
     ) -> MtfAnalysisResult:
-        radforge_context = None if context is None else (context[0], (context[1], context[2]))
+        isotome_context = None if context is None else (context[0], (context[1], context[2]))
         try:
             result, details = analyze_point_source_mtf(
                 roi_array,
                 row_spacing=dy,
                 column_spacing=dx,
-                context=radforge_context,
+                context=isotome_context,
                 analysis_method=method,
                 check_stability=check_stability,
                 include_baseline_in_sensitivity=True,
@@ -298,7 +298,7 @@ class MtfAnalyzer:
                 allow_negative_polarity=True,
             )
         except ValueError as exc:
-            raise MtfAnalyzer._translate_radforge_error(exc, method=method) from exc
+            raise MtfAnalyzer._translate_isotome_error(exc, method=method) from exc
 
         actual_method: MtfMethod = result.analysis_method  # type: ignore[assignment]
         center_x, center_y = details.center_xy
@@ -482,7 +482,7 @@ class MtfAnalyzer:
 
     @staticmethod
     def _direct_lsf(raw: np.ndarray) -> np.ndarray:
-        """Anchor a separated background to the edge medians via radforge_core."""
+        """Anchor a separated background to the edge medians via isotome_core."""
         return correct_direct_lsf(raw)
 
     @staticmethod
@@ -661,7 +661,7 @@ class MtfAnalyzer:
     def _psf_to_radial_mtf(psf: np.ndarray, *, dx: float, dy: float) -> tuple[np.ndarray, np.ndarray]:
         try:
             return psf_to_radial_mtf(psf, dx=dx, dy=dy)
-        except RadForgeError as exc:
+        except IsotomeError as exc:
             raise ValueError("MTF ROI produced an invalid zero-frequency response") from exc
 
     @staticmethod

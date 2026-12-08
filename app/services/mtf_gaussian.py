@@ -1,9 +1,9 @@
-"""Directional Gaussian LSF fits backed by radforge_core.bead_mtf."""
+"""Directional Gaussian LSF fits backed by isotome_core.bead_mtf."""
 from dataclasses import dataclass
 import math
 
 import numpy as np
-from radforge_core.bead_mtf import _fit_gaussian_lsf, has_negative_sidelobes
+from isotome_core.bead_mtf import _fit_gaussian_lsf, has_negative_sidelobes
 
 
 def has_negative_lobe(profile, width, noise):

@@ -22,9 +22,9 @@ dependencies = [
     "aiortc>=1.13.0,<2.0.0",
     "py7zr>=1.0.0,<2.0.0",
     "rarfile>=4.2,<5.0.0",
-    "radforge-core",
-    "radforge-pacs",
-    "radforge-ai",
+    "isotome-core",
+    "isotome-pacs",
+    "isotome-ai",
 ]
 
 [project.optional-dependencies]
@@ -37,9 +37,9 @@ dev = [
 package = false
 
 [tool.uv.sources]
-radforge-core = { path = "../../../../radforge/packages/radforge-core", editable = true }
-radforge-pacs = { path = "../../../../radforge/packages/radforge-pacs", editable = true }
-radforge-ai = { path = "../../../../radforge/packages/radforge-ai", editable = true }
+isotome-core = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-core", tag = "v0.1.0" }
+isotome-pacs = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-pacs", tag = "v0.1.0" }
+isotome-ai = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-ai", tag = "v0.1.0" }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

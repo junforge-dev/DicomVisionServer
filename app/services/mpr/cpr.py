@@ -1,14 +1,14 @@
-"""Straightened curved planar reformation backed by radforge_core.sampling."""
+"""Straightened curved planar reformation backed by isotome_core.sampling."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from numbers import Integral
 
 import numpy as np
-from radforge_core.errors import RadForgeValueError
-from radforge_core.model.cpr import CprError
-from radforge_core.model.dicom_types import PixelSpacing
-from radforge_core.sampling import (
+from isotome_core.errors import IsotomeValueError
+from isotome_core.model.cpr import CprError
+from isotome_core.model.dicom_types import PixelSpacing
+from isotome_core.sampling import (
     PlanePose as _CorePlanePose,
     build_cpr_grid as _core_build_cpr_grid,
     reslice_cpr as _core_reslice_cpr,
@@ -101,7 +101,7 @@ def cpr_grid(path, step_mm: float, width_mm: float, angle_radians: float) -> Cur
             width_mm=float(width_mm),
             angle_radians=float(angle_radians),
         )
-    except (CprError, RadForgeValueError, ValueError) as exc:
+    except (CprError, IsotomeValueError, ValueError) as exc:
         raise _translate_cpr_error(exc) from exc
     return CurvedGrid(
         distances_mm=np.asarray(line.distances_mm, dtype=np.float64),
@@ -137,7 +137,7 @@ def reslice_cpr(
             thickness_mm=float(thickness_mm),
         )
         grid = cpr_grid(path, step_mm, width_mm, angle_radians)
-    except (CprError, RadForgeValueError, ValueError) as exc:
+    except (CprError, IsotomeValueError, ValueError) as exc:
         raise _translate_cpr_error(exc) from exc
     return CurvedStrip(
         distances_mm=grid.distances_mm,

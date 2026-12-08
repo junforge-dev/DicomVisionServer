@@ -7,8 +7,8 @@ from urllib.parse import quote
 
 import httpx
 from PIL import Image, ImageOps
-from radforge_pacs.client import PacsError
-from radforge_pacs.dicomweb import (
+from isotome_pacs.client import PacsError
+from isotome_pacs.dicomweb import (
     DICOMWEB_ACCEPT_HEADER,
     DICOMWEB_DICOM_ACCEPT_HEADER,
     DICOMWEB_RENDERED_ACCEPT_HEADER,

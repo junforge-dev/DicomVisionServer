@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from pydicom.dataset import Dataset
 from pydicom.tag import Tag
 from pydicom.uid import generate_uid
-from radforge_core.deidentify import (
+from isotome_core.deidentify import (
     DEIDENTIFY_CLEAR_TAGS_BY_FIELD,
     DEIDENTIFY_UID_TAGS,
     build_patient_token,

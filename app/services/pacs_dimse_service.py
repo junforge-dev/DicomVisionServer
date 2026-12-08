@@ -1,4 +1,4 @@
-"""DIMSE query/retrieve adapter backed by radforge_pacs.dimse_client."""
+"""DIMSE query/retrieve adapter backed by isotome_pacs.dimse_client."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
@@ -7,8 +7,8 @@ from typing import Any
 
 from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
-from radforge_pacs.client import PacsError
-from radforge_pacs.dimse_client import (
+from isotome_pacs.client import PacsError
+from isotome_pacs.dimse_client import (
     DIMSE_PENDING_STATUSES,
     DIMSE_SUCCESS_STATUS,
     DIMSE_WARNING_STATUSES,

@@ -7,8 +7,8 @@ from typing import Any, Protocol
 import numpy as np
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
-from radforge_core.model.water_qa import WaterPhantom
-from radforge_core.water_qa import (
+from isotome_core.model.water_qa import WaterPhantom
+from isotome_core.water_qa import (
     WaterPhantomDetectionError,
     detect_water_phantom,
     find_external_air_roi,

@@ -1,6 +1,6 @@
-"""Pseudocolor preset adapter backed by radforge_core.pseudocolor."""
+"""Pseudocolor preset adapter backed by isotome_core.pseudocolor."""
 
-from radforge_core.pseudocolor import (  # noqa: F401
+from isotome_core.pseudocolor import (  # noqa: F401
     DEFAULT_PSEUDOCOLOR_PRESET,
     PSEUDOCOLOR_REGISTRY_VERSION,
     PseudocolorDefinition,

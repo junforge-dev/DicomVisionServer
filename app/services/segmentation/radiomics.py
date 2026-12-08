@@ -6,14 +6,14 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-from radforge_ai.ct_radiomics import (
+from isotome_ai.ct_radiomics import (
     build_radiomics_self_test_phantom,
     prepare_radiomics_crop,
     validate_radiomics_worker_result,
     verify_radiomics_self_test,
 )
-from radforge_ai.radiomics_bridge import FEATURES, PRESET
-from radforge_core.errors import RadForgeValueError
+from isotome_ai.radiomics_bridge import FEATURES, PRESET
+from isotome_core.errors import IsotomeValueError
 
 from app.models.segmentation import MaskProvenance, MaskRecord, SegmentationValidationError, SourceKey, SourceSnapshot
 from app.services.local_ai.environment import read_document
@@ -64,7 +64,7 @@ def prepare(folder, source, mask):
             padding_hu_ranges=source.padding_hu_ranges,
             max_voxels=LIMITS.max_voxels,
         )
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         _reject(exc.code)
     write_nrrd(folder / 'source.nrrd', NrrdVolume(image, affine, {}), limits=LIMITS)
     write_nrrd(folder / 'mask.nrrd', NrrdVolume(binary, affine, {}), limits=LIMITS)
@@ -84,7 +84,7 @@ def prepare(folder, source, mask):
 def _report(doc, run_id, provenance):
     try:
         versions, features = validate_radiomics_worker_result(doc, run_id=run_id)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         _reject(exc.code)
     return dict(**provenance, run_id=run_id, preset=PRESET, versions=versions, features=features)
 
@@ -122,7 +122,7 @@ def probe_runtime(*, cancel, admission, python=None):
     values = {row['name']: row['value'] for row in report['features']}
     try:
         verify_radiomics_self_test(values)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         _reject(exc.code)
     return dict(preset=report['preset'], versions=report['versions'])
 

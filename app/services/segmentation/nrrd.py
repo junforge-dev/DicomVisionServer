@@ -1,12 +1,12 @@
-"""Bounded attached scalar NRRD exchange backed by radforge_core.nrrd_exchange."""
+"""Bounded attached scalar NRRD exchange backed by isotome_core.nrrd_exchange."""
 
 import os
 from pathlib import Path
 import zlib
 
 import numpy as np
-from radforge_core.errors import RadForgeValueError
-from radforge_core.nrrd_exchange import (
+from isotome_core.errors import IsotomeValueError
+from isotome_core.nrrd_exchange import (
     _MAX_SCALAR_BYTES,
     ExchangeLimits as _CoreExchangeLimits,
     ScalarNrrdVolume as NrrdVolume,
@@ -35,11 +35,11 @@ class ExchangeLimits(_CoreExchangeLimits):
     def __post_init__(self) -> None:
         try:
             super().__post_init__()
-        except RadForgeValueError as exc:
+        except IsotomeValueError as exc:
             raise _error("Exchange limits must be positive integers.") from exc
 
 
-def _translate_nrrd_error(exc: RadForgeValueError) -> SegmentationValidationError:
+def _translate_nrrd_error(exc: IsotomeValueError) -> SegmentationValidationError:
     detail = exc.params.get("detail")
     if isinstance(detail, str) and detail:
         return _error(detail)
@@ -56,7 +56,7 @@ def read_nrrd(path: Path, *, limits: ExchangeLimits) -> NrrdVolume:
     """Validate the entire bounded payload before exposing a voxel ndarray."""
     try:
         return read_scalar_nrrd(path, limits=limits, max_total_bytes=_MAX_BYTES)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         raise _translate_nrrd_error(exc) from exc
 
 
@@ -64,7 +64,7 @@ def write_nrrd(path: Path, volume: NrrdVolume, *, limits: ExchangeLimits) -> Non
     """Stream bounded chunks to a sibling temp file; replace only on success."""
     try:
         write_scalar_nrrd(path, volume, limits=limits, max_total_bytes=_MAX_BYTES)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         raise _translate_nrrd_error(exc) from exc
 
 
@@ -77,14 +77,14 @@ def assert_matching_grid(source: SourceSnapshot, result: NrrdVolume) -> None:
             result.data.shape,
             result.ijk_to_lps,
         )
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         raise _translate_nrrd_error(exc) from exc
 
 
 def _wrap_nrrd_helper(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         raise _translate_nrrd_error(exc) from exc
 
 

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
-from radforge_core.errors import RadForgeValueError
-from radforge_core.sr import (
+from isotome_core.errors import IsotomeValueError
+from isotome_core.sr import (
     SrDocumentMetadata,
     SrMeasurement,
     SrQuantity,
@@ -55,7 +55,7 @@ def build_measurement_sr_dicom_bytes(
             metadata=_DICOMVISION_SR_METADATA,
             curve_flattener=open_curve_pixel_path,
         )
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         if exc.code == "sr.noMeasurements":
             raise HTTPException(status_code=400, detail="No measurements available for DICOM SR export") from exc
         raise

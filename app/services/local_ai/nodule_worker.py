@@ -1,5 +1,5 @@
 """Pinned MONAI bundle running under an isolated interpreter, never in FastAPI."""
-from radforge_ai.nodule_detection_bridge import (
+from isotome_ai.nodule_detection_bridge import (
     BUNDLE_REVISION as REVISION,
     CONFIG_SHA256 as CONFIG_SHA,
     MODEL,

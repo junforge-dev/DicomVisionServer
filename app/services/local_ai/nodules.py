@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from radforge_ai.nodule_detection import (
+from isotome_ai.nodule_detection import (
     NODULE_BUNDLE_VERSION,
     NODULE_NMS_THRESHOLD,
     NODULE_SCORE_THRESHOLD,
@@ -15,7 +15,7 @@ from radforge_ai.nodule_detection import (
     validate_nodule_worker_metadata,
     verify_nodule_self_test_candidates,
 )
-from radforge_core.errors import RadForgeValueError
+from isotome_core.errors import IsotomeValueError
 
 from app.models.segmentation import SegmentationValidationError, SourceKey, SourceSnapshot
 from app.services.segmentation.nrrd import NrrdVolume, write_nrrd
@@ -33,7 +33,7 @@ def exchange_pixels(source):
     data = source.hu_zyx
     try:
         check_nodule_volume_limits(data.shape, source.ijk_to_lps, max_voxels=LIMITS.max_voxels)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         reject(exc.code)
     return inference_hu(source, invalid_code='nodule-invalid-hu')
 
@@ -41,7 +41,7 @@ def exchange_pixels(source):
 def candidates(boxes, source):
     try:
         return project_ijk_boxes_to_lps(boxes, source.hu_zyx.shape, source.ijk_to_lps)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         reject(exc.code)
 
 
@@ -61,7 +61,7 @@ def probe_runtime(*, cancel, admission, python=None, bundle=None):
         report = detect(source, cancel=cancel, admission=admission, slot=slot, python=python, bundle=bundle, timeout=180)
     try:
         verify_nodule_self_test_candidates(report['candidates'], center)
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         reject(exc.code)
     return {key: report[key] for key in ('model', 'bundle_version', 'torch_version', 'monai_version')} | {
         'devices': ['cpu', 'cuda'] if report['device'] == 'cuda' else ['cpu']
@@ -122,7 +122,7 @@ def detect(source, *, cancel, device='auto', admission=None, slot=None, python=N
         raw_doc = _document(root / 'result.json', limit=256 << 10)
         try:
             doc = validate_nodule_worker_metadata(raw_doc, run_id=run_id, requested_device=device)
-        except RadForgeValueError as exc:
+        except IsotomeValueError as exc:
             reject(exc.code)
         return dict(
             run_id=run_id,

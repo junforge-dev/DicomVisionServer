@@ -2,8 +2,8 @@
 from dataclasses import replace
 from uuid import uuid4
 
-from radforge_ai.renal_cysts import ORGANS, split_bilateral_renal_cysts
-from radforge_core.errors import RadForgeValueError
+from isotome_ai.renal_cysts import ORGANS, split_bilateral_renal_cysts
+from isotome_core.errors import IsotomeValueError
 
 from app.models.segmentation import MaskRecord, SegmentationValidationError, SourceSnapshot
 from app.services.local_ai.results import LIMITS, MAX_MASK_BYTES, RENAL_CYST_ORGANS, ValidatedResults
@@ -43,7 +43,7 @@ def split_renal_cysts(source: SourceSnapshot, batch: ValidatedResults, *, cancel
             max_components=MAX_RESULT_STRUCTURES,
             cancelled=cancelled,
         )
-    except RadForgeValueError as exc:
+    except IsotomeValueError as exc:
         raise SegmentationValidationError(exc.code, exc.params.get('message', exc.code)) from exc
 
     masks: list[MaskRecord] = []

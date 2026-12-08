@@ -1,4 +1,4 @@
-"""Bounded process-tree supervision backed by radforge_ai.process_supervisor."""
+"""Bounded process-tree supervision backed by isotome_ai.process_supervisor."""
 from contextlib import contextmanager, nullcontext
 import json
 import os
@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Callable
 
-from radforge_ai.process_supervisor import (
+from isotome_ai.process_supervisor import (
     ERROR_CODES,
     OutputCollector as _Output,
     STAGES as _STAGES,

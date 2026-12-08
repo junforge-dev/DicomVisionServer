@@ -46,7 +46,7 @@ def test_unusable_profile_is_rejected(roi):
         measure_ramp(roi, (1,1), "x", "half_height", 23)
 
 
-def test_anisotropic_spacing_xy_maps_cleanly_to_radforge_row_column():
+def test_anisotropic_spacing_xy_maps_cleanly_to_isotome_row_column():
     sigma = 1 / math.tan(math.radians(23)) / math.sqrt(8 * math.log(2))
     rx = measure_ramp(
         np.tile(50 + 1000 * np.exp(-.5 * (((np.arange(101) - 50) * 0.2) / sigma) ** 2), (5, 1)),

@@ -1,6 +1,6 @@
-"""PET quantification adapter backed by radforge_core.pet_quantification."""
+"""PET quantification adapter backed by isotome_core.pet_quantification."""
 
-from radforge_core.pet_quantification import (  # noqa: F401
+from isotome_core.pet_quantification import (  # noqa: F401
     PET_UNIT_KBQML,
     PET_UNIT_LABELS,
     PET_UNIT_ORDER,

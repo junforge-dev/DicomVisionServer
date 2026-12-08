@@ -1,13 +1,13 @@
-"""MPR planar & thick-slab reslicing backed by radforge_core.sampling."""
+"""MPR planar & thick-slab reslicing backed by isotome_core.sampling."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
-from radforge_core.model.dicom_types import PixelSpacing
-from radforge_core.sampling import MipConfig as _CoreMipConfig
-from radforge_core.sampling import PlanePose as _CorePlanePose
-from radforge_core.sampling import reslice_plane as _core_reslice_plane
+from isotome_core.model.dicom_types import PixelSpacing
+from isotome_core.sampling import MipConfig as _CoreMipConfig
+from isotome_core.sampling import PlanePose as _CorePlanePose
+from isotome_core.sampling import reslice_plane as _core_reslice_plane
 
 from .geometry import VolumeGeometry
 from .planes import PlanePose

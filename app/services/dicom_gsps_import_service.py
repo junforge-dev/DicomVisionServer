@@ -1,10 +1,10 @@
-"""GSPS import adapter delegating DICOM presentation-state parsing to radforge_core.gsps."""
+"""GSPS import adapter delegating DICOM presentation-state parsing to isotome_core.gsps."""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from radforge_core.gsps import (
+from isotome_core.gsps import (
     ANNOTATION_LAYER_NAMES,
     GSPS_SOP_CLASS_UIDS,
     MEASUREMENT_LAYER_NAMES,
