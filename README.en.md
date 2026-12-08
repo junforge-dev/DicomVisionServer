@@ -1,57 +1,59 @@
 # DicomVision Server
 
-[中文说明](./README.md)
+[简体中文](README.md) | [English](README.en.md)
 
-DicomVision Server is the FastAPI + Socket.IO backend for DicomVision. It provides DICOM discovery, PACS query and retrieval, 2D/MPR/4D/3D rendering, PET/CT fusion, segmentation, measurement, QA, export, and the backend bundle consumed by the desktop app.
+DicomVision Server is the FastAPI + Socket.IO backend for DicomVision. It handles DICOM discovery, PACS query/retrieval, unwindowed numeric slice and volume delivery, MPR / CPR / 4D / VTK 3D rendering, PET/CT quantification and fusion, segmentation, measurements, physical QA, local AI supervision, and the PyInstaller backend bundle embedded by the desktop app.
 
-## Architecture
+## Architecture & Shared Kernel
 
-The server is the authoritative execution layer for DICOM discovery, rendering, view state, export, and compute-intensive analysis. It exposes a stable REST + Socket.IO interface to the desktop, web, and mobile clients and can run either as a standalone service or inside a desktop bundle.
+The server serves as the authoritative execution layer for DICOM parsing, geometric reconstruction, view state, and compute-intensive analysis across Electron desktop, [Web/Desktop Client](https://github.com/junforge-dev/DicomVisionClient), and the native [iOS client](https://github.com/junforge-dev/DicomVisionIOS):
 
-- **Rendering**: VTK-backed 2D/MPR/4D/3D rendering, a dedicated GPU-process option, WebRTC interactive 3D transport, and lossless settled WebP frames.
-- **Import safety**: DICOM files, directories, ZIP, 7z, and RAR archives are accepted. Archive members are constrained by safe paths, entry counts, unpacked size, and compression ratio before they are scanned.
-- **Deployment**: FastAPI + Socket.IO service for local, LAN, cloud, Docker, and embedded desktop-backend deployments.
+- **Shared Kernel (Isotome):** 23 core backend services run on the shared open-source [Isotome](https://github.com/junforge-dev/isotome) kernel (`isotome-core`, `isotome-ai`, `isotome-pacs`), keeping pixel codecs, MPR/CPR resampling, PET quantification, pseudocolor LUTs, NRRD/SR/GSPS, de-identification, MTF/FWHM/Water QA, PACS, and local AI verification aligned with [VoxPlane](https://github.com/junforge-dev/voxplane).
+- **Hybrid Rendering & Numeric Delivery:** Streams unwindowed numeric slices (`/api/v1/view/slice`) and bounded LOD `volume-v1` payloads (`/api/v1/view/volume`) for Hybrid-Plane clients while enforcing `Remote frameId / dataVersion` contracts.
+- **3D GPU Pipeline:** VTK-backed 3D Volume Rendering (VR) and Surface rendering with an optional isolated GPU render process, low-latency WebRTC interactive previews, and lossless settled WebP frames.
+- **Safe Archive Ingestion:** Accepts DICOM files, directories, browser uploads, and ZIP / 7z / RAR archives while enforcing path-traversal, entry-count, unpacked-size, and compression-ratio limits before scanning.
 
-## Repositories
+## Ecosystem Repositories
 
-- Server: [https://github.com/l5769389/DicomVisionServer](https://github.com/l5769389/DicomVisionServer)
-- Client: [https://github.com/l5769389/DicomVisionClient](https://github.com/l5769389/DicomVisionClient)
+- **Server:** [https://github.com/junforge-dev/DicomVisionServer](https://github.com/junforge-dev/DicomVisionServer)
+- **Web / Electron Client:** [https://github.com/junforge-dev/DicomVisionClient](https://github.com/junforge-dev/DicomVisionClient)
+- **iOS Client:** [https://github.com/junforge-dev/DicomVisionIOS](https://github.com/junforge-dev/DicomVisionIOS)
+- **Shared Kernel:** [https://github.com/junforge-dev/isotome](https://github.com/junforge-dev/isotome)
 
 ## Capabilities
 
-- Load DICOM folders, single files, browser uploads, ZIP/7z/RAR archives, and sample data.
-- Serve thumbnails, corner info, DICOM tags, series, instances, 4D phase data, and view metadata.
-- PACS DICOMweb QIDO/WADO and DIMSE C-ECHO/C-FIND/C-GET.
-- 2D, Compare, Layout, MPR, oblique MPR, MIP, 3D VR, 3D Surface, 4D phase, and PET/CT Fusion rendering.
-- 4D MPR keeps the patient-space (LPS) point and plane orientation across detected phases; it does not track tissue motion. Each phase must support MPR. A shared valid frame of reference permits different origins, spacings and slice counts when the standardized volume axes agree and the target covers the current point. With all frame UIDs absent, only identical grids retain legacy playback. There is no cross-frame registration or correction for a change in acquisition roll.
-- For CT linked by a `Gated, n%` description, matching grids do not override conflicting acquisition UIDs, convolution kernels or reconstruction algorithms. Known identifiers are collected across all slices and must agree between series; legacy series without these tags may still group by explicit phase description. Neither acquisition nor content time identifies a phase, and a time gap alone cannot establish whether two series belong to the same acquisition.
-- 3D adaptive presets, Surface parameters, remove-bed masking, freeform clipping, camera reset, and mobile viewport fitting.
-- Measurement ROI metrics, MTF/FWHM, water phantom QA, realtime hover and draft interactions.
-- MPR threshold segmentation, VOI, segmentation overlay metadata, and import/export data flow.
-- DICOM tag edits, background jobs, selective DICOM metadata copies, DICOM SR/GSPS, and image export. Metadata copies do not remove text embedded in pixels and do not guarantee anonymity.
-- Socket.IO image updates, view acknowledgements, progress events, error events, and playback state synchronization.
+- **Loading & Metadata:** Load local folders, single files, browser uploads, ZIP/7z/RAR archives, and sample datasets; serve thumbnails, corner metadata, DICOM tags, series/instance indices, and view metadata.
+- **PACS Integration:** DICOMweb (QIDO-RS / WADO-RS) and traditional DIMSE (`C-ECHO` / `C-FIND` / `C-GET`) queries and retrieval.
+- **Multi-Mode Viewing & Reconstruction:** 2D, Compare, Layout, orthogonal and oblique MPR, MIP, curved planar reformation CPR (`/api/v1/view/cpr`), 3D VR / Surface, 4D phase playback, and PET/CT Fusion.
+- **4D & Gated CT Consistency:** 4D MPR preserves the patient-space (LPS) point and plane orientation across phases without tissue tracking. A shared valid `FrameOfReferenceUID` allows differing origins, spacings, and slice counts when standardized volume axes agree and coverage holds; when all frame UIDs are absent, only identical grids switch. `Gated, n%` series also enforce matching acquisition UIDs, convolution kernels, and reconstruction algorithms across slices.
+- **3D Controls:** Adaptive presets, Surface parameters, remove-bed masking, freeform clipping, camera reset, and mobile viewport fitting.
+- **Quantitative Analysis & QA:** ROI metrics, point-source Bead MTF (preserving `mtf-fallback-background-incomplete` HTTP 422 semantics on Gaussian sidelobe fallback), wire Ramp FWHM, water phantom QA, and realtime hover/draft interactions.
+- **Segmentation & Local AI:** MPR threshold segmentation, spherical VOIs, NRRD / DICOM SEG streams (`/api/v1/segmentation/*`), and managed local AI verification & job APIs (`/api/v1/ai/*`) for TotalSegmentator, MONAI lung nodules, and PyRadiomics.
+- **DICOM Editing & Export:** Tag edits, batch jobs, selective DICOM metadata copies (pixel data and burned-in text remain unchanged), DICOM SR/GSPS, and workspace resource lifecycle endpoints (`/api/v1/workspace/*`).
 
 ## Product Screenshots
 
-Screenshots are maintained in the companion Client repository.
+Screenshots are maintained in the companion Client repository:
 
 | PET/CT Fusion | PET/CT manual registration |
 | --- | --- |
-| <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/pet_ct_fusion.png" alt="PET/CT Fusion" width="420"> | <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/pet_ct_fusion_registration.png" alt="PET/CT manual registration" width="420"> |
+| <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/pet_ct_fusion.png" alt="PET/CT Fusion" width="420"> | <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/pet_ct_fusion_registration.png" alt="PET/CT manual registration" width="420"> |
 
 | MPR / oblique | Segmentation and VOI |
 | --- | --- |
-| <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/mpr_rotate.png" alt="MPR oblique rotation" width="420"> | <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/segmentation_voi.png" alt="Segmentation and VOI" width="420"> |
+| <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/mpr_rotate.png" alt="MPR oblique rotation" width="420"> | <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/segmentation_voi.png" alt="Segmentation and VOI" width="420"> |
 
 | 4D | MTF/FWHM |
 | --- | --- |
-| <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/4D.png" alt="4D phase playback" width="420"> | <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/mtf_fwhm_1.png" alt="MTF and FWHM" width="420"> |
+| <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/4D.png" alt="4D phase playback" width="420"> | <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/mtf_fwhm_1.png" alt="MTF and FWHM" width="420"> |
 
 | PACS Browser | Mobile PET/CT |
 | --- | --- |
-| <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/pacs_dicom_import_1.png" alt="PACS Browser" width="420"> | <img src="https://raw.githubusercontent.com/l5769389/DicomVisionClient/main/screenshots/mobile_pet_ct_fusion.png" alt="Mobile PET/CT Fusion" width="260"> |
+| <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/pacs_dicom_import_1.png" alt="PACS Browser" width="420"> | <img src="https://raw.githubusercontent.com/junforge-dev/DicomVisionClient/main/screenshots/mobile_pet_ct_fusion.png" alt="Mobile PET/CT Fusion" width="260"> |
 
 ## Quick Start
+
+### Run Locally
 
 ```bash
 uv sync
@@ -60,54 +62,38 @@ uv run python run.py
 
 Default endpoints:
 
-- HTTP: `http://127.0.0.1:8000`
-- OpenAPI: `http://127.0.0.1:8000/docs`
-- ReDoc: `http://127.0.0.1:8000/redoc`
-- Socket.IO: `http://127.0.0.1:8000/socket.io`
-- Health: `http://127.0.0.1:8000/health`
+- **HTTP:** `http://127.0.0.1:8000`
+- **Health:** `http://127.0.0.1:8000/health`
+- **Socket.IO:** `http://127.0.0.1:8000/socket.io`
+- **OpenAPI / ReDoc:** `http://127.0.0.1:8000/docs` and `/redoc` (set `EXPOSE_API_DOCS=true` in production if needed)
 
-## Configuration
+### Docker Deployment
 
-PNG and DICOM Secondary Capture burn corner labels, measurement text, and annotations into the pixels. Chinese text needs a font on the **backend host**: for example, Hiragino Sans GB on macOS, Microsoft YaHei on Windows, or the Debian `fonts-noto-cjk` package declared in the Dockerfile. Export returns 422 instead of substituting missing-glyph boxes when no supported font can render the selected text. Excluding the affected overlay still allows image export.
+The root [Dockerfile](Dockerfile) builds on `python:3.13-slim` with `git` (for fetching `isotome` dependencies during image build), `uv`, and `fonts-noto-cjk`, ready for deployment alongside `DicomVisionClient/deploy/docker-compose.yml`.
 
-Common environment variables:
+## Configuration & Environment Variables
 
-- `APP_ENV`: runtime environment, usually `production` for deployments.
-- `APP_HOST` / `APP_PORT`: bind host and port.
-- `DICOMVISION_3D_TRANSPORT`: fixed 3D frame transport selected at server startup (`webp` or `webrtc`).
-- `DICOMVISION_WEBRTC_VIDEO_CODEC` / `DICOMVISION_WEBRTC_VIDEO_BITRATE_BPS`: WebRTC codec and target bitrate.
-- `CORS_ORIGINS`: allowed frontend origins as a JSON array string, for example `["http://localhost:5173"]`.
-- `WEB_SAMPLE_DICOM_PATH`: server-side sample DICOM path for web demo mode.
-- `WEB_UPLOAD_DICOM_ROOT`: temporary storage root for browser-uploaded DICOM files.
-- `WEB_UPLOAD_MAX_ARCHIVE_ENTRIES` / `WEB_UPLOAD_MAX_ARCHIVE_UNCOMPRESSED_BYTES` / `WEB_UPLOAD_MAX_ARCHIVE_COMPRESSION_RATIO`: archive-import safety limits.
-- `DICOMVISION_PACS_CACHE_ROOT`: PACS download cache directory.
-- `DICOMVISION_PACS_CACHE_TTL_SECONDS`: PACS cache retention time.
+PNG and DICOM Secondary Capture exports burn corner labels, measurements, and annotations into pixels on the backend. Rendering CJK text requires installed fonts on the **backend host/container** (for example Hiragino Sans GB on macOS, Microsoft YaHei on Windows, or Debian `fonts-noto-cjk` included in the Dockerfile). Missing glyph coverage returns HTTP 422 instead of substitution boxes.
 
-In WebRTC mode, continuous 3D previews use the low-latency video track and each settled operation is replaced by a lossless WebP final still.
+Common environment variables (defined in `app/core/config.py`):
 
-## Common API
+- **Server & Docs:** `APP_ENV` (`development` / `production`), `APP_HOST`, `APP_PORT`, `CORS_ORIGINS` (JSON array string), `EXPOSE_API_DOCS`, `LOG_LEVEL`
+- **3D Rendering & Transport:** `VTK_RENDER_PROCESS_ENABLED` (isolated VTK GPU render process), `VTK_SHARED_MEMORY_MAX_BYTES` (default `1 GiB`), `DICOMVISION_3D_TRANSPORT` (`webp` or `webrtc`), `DICOMVISION_WEBRTC_VIDEO_CODEC`, `DICOMVISION_WEBRTC_VIDEO_BITRATE_BPS`, `DICOMVISION_WEBRTC_VIDEO_FPS`
+- **Samples & Upload Limits:** `WEB_SAMPLE_DICOM_PATH`, `WEB_UPLOAD_DICOM_ROOT`, `WEB_UPLOAD_MAX_FILES`, `WEB_UPLOAD_MAX_BYTES`, `WEB_UPLOAD_MAX_ARCHIVE_ENTRIES`, `WEB_UPLOAD_MAX_ARCHIVE_UNCOMPRESSED_BYTES`, `WEB_UPLOAD_MAX_ARCHIVE_COMPRESSION_RATIO`, `WEB_UPLOAD_MAX_AGE_SECONDS`
+- **PACS Cache:** `PACS_WADO_CACHE_ROOT`, `PACS_WADO_CACHE_MAX_AGE_SECONDS`, `PACS_WADO_CACHE_CLEANUP_INTERVAL_SECONDS`
+- **Local AI Access & Limits:** `LOCAL_AI_PYTHON_PATH`, `LOCAL_AI_WEIGHTS_PATH`, `LOCAL_AI_CAPABILITY`, `LOCAL_AI_ALLOWED_ORIGINS`, `LOCAL_AI_TIMEOUT_SECONDS`
 
-Base path: `/api/v1`
+## Common API Endpoints
 
-- `POST /dicom/loadFolder`
-- `POST /dicom/upload`
-- `POST /dicom/loadSample`
-- `POST /dicom/tags`
-- `POST /pacs/dicomweb/studies`
-- `POST /pacs/dicomweb/series`
-- `POST /pacs/dimse/studies`
-- `POST /pacs/dimse/series`
-- `POST /view/create`
-- `POST /view/close`
-- `POST /view/setSize`
-- `POST /view/operation`
-- `POST /view/export`
-- `POST /view/mtf/analyze`
-- `POST /view/qa/water/analyze`
+Base prefix: `/api/v1` (with `/health` at the root)
 
-Use `/docs` for exact request and response schemas.
+- `POST /dicom/loadFolder`, `POST /dicom/upload`, `POST /dicom/loadSample`, `POST /dicom/tags`
+- `POST /pacs/dicomweb/studies`, `POST /pacs/dicomweb/series`, `POST /pacs/dimse/studies`, `POST /pacs/dimse/series`
+- `POST /view/create`, `POST /view/slice`, `POST /view/volume`, `POST /view/cpr`, `POST /view/operation`, `POST /view/export`, `POST /view/setSize`, `POST /view/close`
+- `POST /view/mtf/analyze`, `POST /view/qa/ramp/analyze`, `POST /view/qa/water/analyze`
+- `GET /ai/capabilities`, `POST /ai/jobs`, `POST /segmentation/slice`, `GET /workspace/stats`
 
-## Desktop Bundle
+## Desktop PyInstaller Bundle & Self-Test
 
 Windows:
 
@@ -115,23 +101,35 @@ Windows:
 powershell -ExecutionPolicy Bypass -File .\scripts\build-desktop-bundle.ps1
 ```
 
-Cross-platform Python script:
+Cross-platform Python script (macOS / Windows):
 
 ```bash
 python3 scripts/build_desktop_bundle.py
 ```
 
-Default output:
+Both scripts collect `vtk`, `pyjpegls`, `python-gdcm`, and the `isotome_core`, `isotome_ai`, and `isotome_pacs` submodules into `dist/DicomVisionServer/`. Run `--self-test` to verify bundled pixel codecs and all three `isotome_*` kernel packages:
 
-```text
-dist/
-  DicomVisionServer/
-    DicomVisionServer.exe  # Windows
-    DicomVisionServer      # macOS
-    ...
+```bash
+# Source environment check
+uv run python desktop_entry.py --self-test
+
+# Frozen bundle check (DicomVisionServer.exe --self-test on Windows)
+./dist/DicomVisionServer/DicomVisionServer --self-test
 ```
 
-The Client `npm run release:win` command builds this Server bundle and embeds it in the Windows desktop installer.
+## VTK Render Diagnostics & Benchmark
+
+On macOS, 3D VTK rendering runs in a dedicated GPU subprocess by default, logging OpenGL vendor/renderer, VTK mapper mode, and software-renderer detection on startup.
+
+```bash
+# Synthetic volume benchmark
+uv run python scripts/benchmark_vtk_render.py --process --iterations 8
+
+# Benchmark against a DICOM directory
+uv run python scripts/benchmark_vtk_render.py --process --dicom-path /path/to/dicom
+```
+
+In WebRTC mode, interactive 3D previews stream over the low-latency video track and settle to a lossless WebP final frame.
 
 ## Testing
 
