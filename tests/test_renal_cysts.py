@@ -132,7 +132,7 @@ def test_label_budget_checked_before_allocation(monkeypatch):
     ct = source()
     m = mask(ct, ORGANS[1], [(0, 0, 0), (7, 8, 9)])
     monkeypatch.setattr(renal_cysts, 'MAX_MASK_BYTES', 4 * m.voxels_zyx.size - 1)
-    monkeypatch.setattr(renal_cysts.ndimage, 'label', lambda *a, **kw: pytest.fail('allocated label grid'))
+    monkeypatch.setattr('radforge_core.connected_components.label_components_3d', lambda *a, **kw: pytest.fail('allocated label grid'))
     with pytest.raises(SegmentationValidationError) as exc:
         split(ct, (m,), (ORGANS[0],))
     assert exc.value.code == 'mask-byte-limit'

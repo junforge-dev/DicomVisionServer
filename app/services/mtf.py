@@ -8,10 +8,12 @@ from radforge_core.bead_mtf import (
     MtfSupportError,
     analyze_point_source_mtf,
     correct_direct_lsf,
+    gaussian_smooth_2d,
     lsf_fwhm,
+    psf_to_radial_mtf,
 )
+from radforge_core.connected_components import label_components_2d
 from radforge_core.errors import RadForgeError, error_code
-from scipy import ndimage
 from app.schemas.mtf_sensitivity import MtfSensitivityAxis, MtfSensitivityRow
 
 MtfMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
@@ -479,32 +481,6 @@ class MtfAnalyzer:
         return dx, dy
 
     @staticmethod
-    def _prepare_direct_roi(roi: np.ndarray) -> _PreparedRoi:
-        band = int(np.ceil(min(roi.shape) / 10))
-        border = np.ones(roi.shape, dtype=bool)
-        border[band:-band, band:-band] = False
-        samples = roi[border]
-        background = np.median(samples)
-        residual = roi - background
-        smooth = ndimage.gaussian_filter(residual, sigma=1.0)
-        polarity = -1 if -smooth.min() > smooth.max() else 1
-        psf = residual * polarity
-        peak = float(psf.max())
-        sigma = float(1.4826 * np.median(np.abs(samples - background)))
-        if peak <= max(float(np.ptp(roi)), 1.0) * 1e-9:
-            raise ValueError("MTF ROI does not contain a detectable point-source signal")
-        if sigma > 0 and peak / sigma < 3:
-            raise ValueError("MTF ROI point-source SNR is below the minimum reliable value of 3")
-        dc = float(psf.sum())
-        if dc <= max(np.finfo(float).tiny, np.abs(psf).sum() * 1e-12):
-            raise ValueError("Direct FFT requires positive, stable signed DC after background subtraction.")
-        return _PreparedRoi(
-            psf=psf / dc, detection_signal=np.maximum(psf, 0), polarity=polarity,
-            signal_peak=peak, background_plane_range=0., background_residual_std=sigma,
-            used_positive_component_fallback=False,
-        )
-
-    @staticmethod
     def _direct_lsf(raw: np.ndarray) -> np.ndarray:
         """Anchor a separated background to the edge medians via radforge_core."""
         return correct_direct_lsf(raw)
@@ -538,7 +514,7 @@ class MtfAnalyzer:
 
         background_plane = coefficients[0] * xx + coefficients[1] * yy + coefficients[2]
         residual = roi - background_plane
-        smoothed = ndimage.gaussian_filter(residual, sigma=1.0)
+        smoothed = gaussian_smooth_2d(residual)
         bright_contrast = float(np.max(smoothed))
         dark_contrast = float(-np.min(smoothed))
         polarity = -1 if dark_contrast > bright_contrast else 1
@@ -589,20 +565,26 @@ class MtfAnalyzer:
         peak_y, peak_x = np.unravel_index(int(np.argmax(signal)), signal.shape)
         signal_peak = float(signal[peak_y, peak_x])
         threshold = max(signal_peak * 0.05, noise_sigma * 1.5)
-        labels, _ = ndimage.label(signal >= threshold)
+        labels = label_components_2d(signal >= threshold)
         peak_label = int(labels[peak_y, peak_x])
         if peak_label <= 0:
             return np.zeros_like(signal)
 
         support = labels == peak_label
-        support = ndimage.binary_dilation(support, iterations=2)
+        for _ in range(2):
+            dilated = support.copy()
+            dilated[1:] |= support[:-1]
+            dilated[:-1] |= support[1:]
+            dilated[:, 1:] |= support[:, :-1]
+            dilated[:, :-1] |= support[:, 1:]
+            support = dilated
         return np.where(support, signal, 0.0)
 
     @staticmethod
     def _find_bead_center(
         signal: np.ndarray, source_bounds: tuple[int, int, int, int] | None = None,
     ) -> tuple[float, float]:
-        smoothed = ndimage.gaussian_filter(signal, sigma=1.0)
+        smoothed = gaussian_smooth_2d(signal)
         peak_y, peak_x = np.unravel_index(int(np.argmax(smoothed)), smoothed.shape)
         if source_bounds is not None:
             left, top, right, bottom = source_bounds
@@ -677,35 +659,10 @@ class MtfAnalyzer:
 
     @staticmethod
     def _psf_to_radial_mtf(psf: np.ndarray, *, dx: float, dy: float) -> tuple[np.ndarray, np.ndarray]:
-        height, width = psf.shape
-        n_fft_h = MtfAnalyzer._next_fft_size(height)
-        n_fft_w = MtfAnalyzer._next_fft_size(width)
-        mtf_2d = np.abs(np.fft.fftshift(np.fft.fft2(psf, s=(n_fft_h, n_fft_w))))
-        dc = float(mtf_2d[n_fft_h // 2, n_fft_w // 2])
-        if dc <= 1e-12:
-            raise ValueError("MTF ROI produced an invalid zero-frequency response")
-        mtf_2d /= dc
-
-        frequency_step_x = 1.0 / (n_fft_w * dx)
-        frequency_step_y = 1.0 / (n_fft_h * dy)
-        frequency_step = max(frequency_step_x, frequency_step_y)
-        radial_nyquist = min(0.5 / dx, 0.5 / dy)
-        frequencies = np.arange(0.0, radial_nyquist + frequency_step * 0.25, frequency_step)
-        frequencies = frequencies[frequencies <= radial_nyquist + 1e-12]
-
-        angles = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
-        sample_x = n_fft_w // 2 + frequencies[:, None] * np.cos(angles)[None, :] / frequency_step_x
-        sample_y = n_fft_h // 2 + frequencies[:, None] * np.sin(angles)[None, :] / frequency_step_y
-        samples = ndimage.map_coordinates(
-            mtf_2d,
-            np.vstack((sample_y.ravel(), sample_x.ravel())),
-            order=1,
-            mode="wrap",
-            prefilter=False,
-        ).reshape(frequencies.size, angles.size)
-        values = np.mean(samples, axis=1)
-        values[0] = 1.0
-        return frequencies, values
+        try:
+            return psf_to_radial_mtf(psf, dx=dx, dy=dy)
+        except RadForgeError as exc:
+            raise ValueError("MTF ROI produced an invalid zero-frequency response") from exc
 
     @staticmethod
     def _find_frequency_at(freqs: np.ndarray, mtf: np.ndarray, target: float) -> float | None:

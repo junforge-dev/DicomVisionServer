@@ -1,10 +1,12 @@
 """Pinned MONAI bundle running under an isolated interpreter, never in FastAPI."""
-from .bridge import OFFLINE_WORKER_SOURCE
+from radforge_ai.nodule_detection_bridge import (
+    BUNDLE_REVISION as REVISION,
+    CONFIG_SHA256 as CONFIG_SHA,
+    MODEL,
+    WEIGHTS_SHA256 as WEIGHT_SHA,
+)
 
-MODEL = 'lung_nodule_ct_detection'
-REVISION = '9d6622fda0e52be0a4155fed2e0afb9c17bcd80b'
-CONFIG_SHA = 'd8e69c1ac4fa419181d0af3a03d5a6aef7f8f4cb1e46cfecbc4dc6879090cda3'
-WEIGHT_SHA = 'b5e79231466adae93a6fe8e8594029e9add142914e223b879aa0343bb2402d01'
+from .bridge import OFFLINE_WORKER_SOURCE
 
 SCRIPT = OFFLINE_WORKER_SOURCE + r'''
 def run(bundle, requested, run_id):
