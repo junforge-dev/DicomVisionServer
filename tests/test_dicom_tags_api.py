@@ -48,8 +48,9 @@ def _create_test_dicom(
     dataset.ReferringPhysicianName = "Doctor^Demo"
     dataset.StationName = "CT-STATION-1"
     dataset.DeviceSerialNumber = "DEVICE-SERIAL-1"
-    dataset.StudyInstanceUID = generate_uid()
     dataset.SeriesInstanceUID = series_instance_uid or generate_uid()
+    # A multi-slice test series belongs to one study, even when written file by file.
+    dataset.StudyInstanceUID = generate_uid(entropy_srcs=["tag-study", str(dataset.SeriesInstanceUID)])
     dataset.SOPClassUID = SecondaryCaptureImageStorage
     dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
     dataset.SeriesDescription = "Tag API Series"
@@ -250,6 +251,33 @@ def test_montage_preview_uses_no_store_and_does_not_fill_final_cache(tmp_path: P
     assert len(series_registry._montage_scalar_tile_cache) == 1
 
 
+def test_montage_cache_preserves_small_mr_window_width_and_center(tmp_path):
+    from tests.support.dicom_phantoms import write_mr_series
+
+    owner = "montage-fractional-window"
+    client = TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": owner})
+    write_mr_series(tmp_path, np.full((1, 16, 16), 2, dtype=np.int16), slope=1e-5)
+    try:
+        sid = client.post("/api/v1/dicom/loadFolder", json={"folderPath": str(tmp_path)}).json()["seriesId"]
+
+        def tile(width, center):
+            response = client.get("/api/v1/dicom/montage/tile",
+                                  params={"seriesId": sid, "sliceIndex": 0, "size": 96, "ww": width, "wl": center})
+            assert response.status_code == 200, response.text[:160]
+            with Image.open(BytesIO(response.content)) as image:
+                value = image.convert("L").getpixel((48, 48))
+            return value, response.content
+
+        first, body = tile(4e-5, 1e-5)
+        assert first == pytest.approx(191, abs=2)
+        assert tile(2e-5, 1e-5)[0] == pytest.approx(255, abs=2)
+        assert tile(4e-5, 2e-5)[0] == pytest.approx(127, abs=2)
+        assert tile(4e-5, 1e-5)[1] == body
+        assert sum(key[0] == owner for key in series_registry._montage_tile_cache) == 3
+    finally:
+        series_registry.clear(owner)
+
+
 def test_montage_tile_rejects_invalid_series_and_slice(tmp_path: Path) -> None:
     series_registry.clear()
     dicom_cache.clear()
@@ -420,20 +448,26 @@ def test_upload_dicom_files_registers_series(tmp_path: Path) -> None:
     _create_test_dicom(dicom_path)
 
     client = TestClient(fastapi_app)
-    with dicom_path.open("rb") as handle:
-        response = client.post(
+    def upload():
+        return client.post(
             "/api/v1/dicom/upload",
-            files=[("files", ("study/series/upload-test.dcm", handle.read(), "application/dicom"))],
+            files=[("files", ("study/series/upload-test.dcm", dicom_path.read_bytes(), "application/dicom"))],
             data={"relativePaths": "study/series/upload-test.dcm"},
         )
 
+    response = upload()
     assert response.status_code == 200
     data = response.json()
     assert len(data["seriesList"]) == 1
+    assert data["retiredMaskSeriesIds"] == []
     series = data["seriesList"][0]
     assert series["patientName"] == "Tag^Tester"
     assert series["instanceCount"] == 1
     assert series["folderPath"]
+    repeated = upload()
+    assert repeated.status_code == 200
+    assert repeated.json()["changedSeriesIds"] == []
+    assert repeated.json()["retiredMaskSeriesIds"] == [series["seriesId"]]
 
 
 def test_modify_dicom_tag_current_instance_returns_dicom_artifact(tmp_path: Path) -> None:
@@ -561,9 +595,15 @@ def test_modify_dicom_tag_series_scope_writes_all_instances(tmp_path: Path) -> N
     series_instance_uid = generate_uid()
     _create_test_dicom(tmp_path / "tag-edit-series-1.dcm", series_instance_uid=series_instance_uid, instance_number=1)
     _create_test_dicom(tmp_path / "tag-edit-series-2.dcm", series_instance_uid=series_instance_uid, instance_number=2)
+    other = tmp_path / "different-study.dcm"
+    _create_test_dicom(other, series_instance_uid=series_instance_uid, instance_number=3)
+    foreign = pydicom.dcmread(other)
+    foreign.StudyInstanceUID = generate_uid()
+    foreign.save_as(other, enforce_file_format=True)
 
     load_response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
-    series_id = load_response.series_list[0].series_id
+    assert sorted(s.instance_count for s in load_response.series_list) == [1, 2]
+    series_id, = [s.series_id for s in load_response.series_list if s.instance_count == 2]
     client = TestClient(fastapi_app)
     tags_response = client.post("/api/v1/dicom/tags", json={"seriesId": series_id, "index": 0})
     patient_name_row = next(item for item in tags_response.json()["items"] if item["keyword"] == "PatientName")
@@ -594,6 +634,7 @@ def test_modify_dicom_tag_series_scope_writes_all_instances(tmp_path: Path) -> N
 
     for modified_dataset in datasets:
         assert str(modified_dataset.PatientName) == "Edited^Series"
+        assert modified_dataset.StudyInstanceUID != foreign.StudyInstanceUID
 
 
 def test_deidentify_dicom_series_returns_zip_artifact(tmp_path: Path) -> None:

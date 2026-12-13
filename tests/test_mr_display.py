@@ -41,6 +41,7 @@ def test_mr_stack_preserves_zero_center_and_fractional_source(tmp_path, photomet
     frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
     assert view.current_index == 1
     assert frame.header.metadata["window_info"] == {"ww": .08, "wl": 0}
+    assert frame.header.metadata["cornerInfo"]["tags"]["windowLevel"] == ["W: 0.08 L: 0"]
     assert frame.header.layers[0].unit == "a.u."
     assert frame.header.layers[0].monochrome1 == (photometric == "MONOCHROME1")
     np.testing.assert_allclose(np.frombuffer(frame.pixels, "<f4").reshape(4, 6), stored[1] * .001)
@@ -63,6 +64,22 @@ def test_mr_auto_window_excludes_padding_and_retains_real_zero(tmp_path):
     assert automatic_mr_window(np.array([0, .001, .002, np.nan]))[0] < 1
     assert automatic_mr_window(np.array([np.nan])) == (1, .5)
     assert automatic_mr_window(np.zeros(12)) == (.001, 0)
+
+
+def test_remote_mpr_roi_uses_the_quantitative_plane_for_padding(tmp_path):
+    stored = np.full((5, 12, 14), 400, dtype=np.int16)
+    stored[:, :, :4] = -2048
+    for path in write_ct_series(tmp_path, stored).paths:
+        ds = pydicom.dcmread(path)
+        ds.add_new(0x00280120, "SS", -2048)
+        ds.save_as(path, enforce_file_format=True)
+    view = create_view(load(tmp_path).series_id, "AX")
+    numeric = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+    visible = np.frombuffer(numeric.pixels, "<f4").reshape(
+        numeric.header.geometry.height, numeric.header.geometry.width)
+    measured, _, _ = viewer_service._resolve_measurement_source_context(view)
+    assert np.isnan(visible).any() and np.isfinite(visible).any()
+    np.testing.assert_array_equal(measured, visible)
 
 
 @pytest.mark.parametrize("photometric", ["MONOCHROME1", "MONOCHROME2"])
@@ -148,24 +165,26 @@ def test_rendered_roi_respects_scalar_ct_padding_without_masking_rgb(tmp_path, r
     assert metrics.mean == pytest.approx(np.nanmean(expected))
 
 
-@pytest.mark.parametrize("unit,expected_mean", [("source", 3750), ("kBqml", 3.75)])
-def test_rendered_pet_roi_preserves_requested_unit_and_zero(tmp_path, unit, expected_mean):
+@pytest.mark.parametrize(("unit", "scale"), [("source", 1.), ("kBqml", .001)])
+@pytest.mark.parametrize("marked_padding", [False, True])
+def test_rendered_pet_roi_distinguishes_zero_from_declared_padding(tmp_path, unit, scale, marked_padding):
     pixels = np.full((3, 2, 2), 5000, dtype=np.float32)
     pixels[:, 0, 0] = 0
     phantom = write_pet_bqml_series(tmp_path, pixels)
-    for path in phantom.paths:
-        dataset = pydicom.dcmread(path)
-        dataset.add_new(0x00280120, "SS" if dataset.PixelRepresentation else "US", 0)
-        dataset.save_as(path, enforce_file_format=True)
+    if marked_padding:
+        for path in phantom.paths:
+            dataset = pydicom.dcmread(path)
+            dataset.add_new(0x00280120, "US", 0)
+            dataset.save_as(path, enforce_file_format=True)
     view = create_view(load(tmp_path).series_id, "PET")
     view.pet_unit = unit
     source, spacing, _ = viewer_service._resolve_measurement_source_context(view)
     metrics, _ = build_measurement_metrics(
         "rect", (MeasurementPoint(x=0, y=0), MeasurementPoint(x=1, y=1)), source, spacing,
     )
-    assert np.count_nonzero(np.isfinite(source)) == 4
-    assert metrics.minimum == 0
-    assert metrics.mean == pytest.approx(expected_mean)
+    assert np.count_nonzero(np.isfinite(source)) == (3 if marked_padding else 4)
+    assert metrics.minimum == (5000 * scale if marked_padding else 0)
+    assert metrics.mean == pytest.approx((5000 if marked_padding else 3750) * scale)
 
 
 @pytest.mark.parametrize("view_type", ["AX", "COR", "SAG"])
@@ -262,3 +281,19 @@ def test_legacy_window_bounds_respect_zero_center():
         view=SimpleNamespace(window_width=.08, window_center=0),
         cached=SimpleNamespace(window_width=100, window_center=50))
     assert BaseImageLayer.window_bounds(context) == (-.04, .04)
+
+
+@pytest.mark.parametrize("view_type", ["Stack", "AX"])
+@pytest.mark.parametrize("size", [512, 640, 1024])
+def test_mr_window_respects_periodic_contrast_in_both_stack_and_mpr(tmp_path, size, view_type):
+    y, x = np.ogrid[:size, :size]
+    pixels = (100 + 900 * (x % 2) + y % 101).astype(np.int16)
+    stored = np.repeat(pixels[None], 3, axis=0)
+    write_mr_series(tmp_path, stored, slope=1)
+    series = load(tmp_path)
+    view = create_view(series.series_id, view_type)
+    frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+    low, high = np.percentile(stored, (1, 99))
+    assert frame.header.metadata["window_info"] == {"ww": high - low, "wl": (high + low) / 2}
+    if view_type == "Stack":
+        np.testing.assert_array_equal(np.frombuffer(frame.pixels, "<f4").reshape(size, size), pixels)

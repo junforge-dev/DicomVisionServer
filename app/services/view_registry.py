@@ -81,6 +81,12 @@ def _resolve_fusion_pair(primary_series_id: str, secondary_series_id: str, works
     raise HTTPException(status_code=400, detail="PET/CT fusion requires one CT series and one PT/PET series")
 
 
+def _require_volume_compatible(series: SeriesRecord) -> None:
+    compatibility = get_series_volume_compatibility(series)
+    if not compatibility.supported:
+        raise HTTPException(422, compatibility.blocked_reason or "The series cannot be used for volume display.")
+
+
 class ViewRegistry:
     def publication_guard(self):
         """Pin target ownership after the series guard, never during rendering."""
@@ -104,6 +110,8 @@ class ViewRegistry:
                 payload.secondary_series_id,
                 normalized_workspace_id,
             )
+            _require_volume_compatible(ct_series)
+            _require_volume_compatible(pet_series)
             create_series_id = ct_series.series_id
             create_secondary_series_id = pet_series.series_id
         else:
@@ -111,12 +119,9 @@ class ViewRegistry:
             if payload.view_type == "PET" and not _is_pet_series(series):
                 raise HTTPException(status_code=400, detail="PET view requires a PT/PET series")
             if payload.view_type in VOLUME_VIEW_TYPES:
-                volume_compatibility = get_series_volume_compatibility(series)
-                if not volume_compatibility.supported:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=volume_compatibility.blocked_reason or "The series cannot be used for volume display.",
-                    )
+                _require_volume_compatible(series)
+            elif any(instance.requires_frame_decoding for instance in series.instances):
+                raise HTTPException(422, "Enhanced or multi-frame DICOM is not supported yet.")
             create_series_id = payload.series_id
             create_secondary_series_id = payload.secondary_series_id
 

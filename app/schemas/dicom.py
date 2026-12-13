@@ -87,6 +87,12 @@ class LoadFolderRequest(BaseModel):
 class LoadFolderResponse(BaseModel):
     series_id: str | None = Field(default=None, alias="seriesId")
     series_list: list[SeriesSummary] = Field(default_factory=list, alias="seriesList")
+    changed_series_ids: list[str] = Field(default_factory=list, alias="changedSeriesIds",
+        description="Existing series whose registered content or presentation changed during this import.")
+    removed_series_ids: list[str] = Field(default_factory=list, alias="removedSeriesIds",
+        description="Previously available series removed or fully attached as presentation states during this import.")
+    retired_mask_series_ids: list[str] = Field(default_factory=list, alias="retiredMaskSeriesIds",
+        description="Source and virtual phase IDs whose mask registrations and edit history retired during this import.")
 
     model_config = {"populate_by_name": True}
 

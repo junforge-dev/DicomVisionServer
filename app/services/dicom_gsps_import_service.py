@@ -1,6 +1,7 @@
 """GSPS import adapter delegating DICOM presentation-state parsing to isotome_core.gsps."""
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -36,11 +37,27 @@ def parse_gsps_dataset(dataset: Any, path: Path) -> list[PresentationStateRecord
     )
     pixel_center = 1.0 if old_dicomvision else 0.5
     parsed = _parse_gsps_dataset(dataset, path, pixel_center=pixel_center)
+    # The kernel groups graphics by SOP UID. Retain the declared series and
+    # class constraints for workspace matching, including contradictory ones.
+    series_by_uid = defaultdict(set)
+    classes_by_uid = defaultdict(set)
+    for sequence in ("ReferencedSeriesSequence", "GraphicAnnotationSequence"):
+        for group in getattr(dataset, sequence, ()) or ():
+            series_uid = str(getattr(group, "SeriesInstanceUID", "") or "").strip()
+            for ref in getattr(group, "ReferencedImageSequence", ()) or ():
+                uid = str(getattr(ref, "ReferencedSOPInstanceUID", "") or "").strip()
+                class_uid = str(getattr(ref, "ReferencedSOPClassUID", "") or "").strip()
+                if series_uid:
+                    series_by_uid[uid].add(series_uid)
+                if class_uid:
+                    classes_by_uid[uid].add(class_uid)
     return [
         PresentationStateRecord(
             path=item.path,
             sop_instance_uid=item.sop_instance_uid,
             referenced_sop_instance_uid=item.referenced_sop_instance_uid,
+            referenced_series_uids=frozenset(series_by_uid[item.referenced_sop_instance_uid]),
+            referenced_sop_class_uids=frozenset(classes_by_uid[item.referenced_sop_instance_uid]),
             measurements=tuple(
                 PresentationMeasurementRecord(
                     measurement_id=m.measurement_id,

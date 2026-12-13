@@ -13,6 +13,10 @@ class VolumeGeometry:
     ijk_to_world: np.ndarray
     world_to_ijk: np.ndarray
     spacing_hint_mm: tuple[float, float, float]
+    patient_referenced: bool = True
+
+    def grid_key(self) -> tuple:
+        return (self.shape_ijk, self.ijk_to_world.tobytes(), self.patient_referenced)
 
 
 def _affine_from_origin_and_axes(origin: np.ndarray, axis_vectors: tuple[np.ndarray, np.ndarray, np.ndarray]) -> np.ndarray:
@@ -48,6 +52,7 @@ def build_identity_geometry(shape_ijk: tuple[int, int, int]) -> VolumeGeometry:
         ijk_to_world=ijk_to_world,
         world_to_ijk=world_to_ijk,
         spacing_hint_mm=(1.0, 1.0, 1.0),
+        patient_referenced=False,
     )
 
 

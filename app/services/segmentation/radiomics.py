@@ -62,6 +62,7 @@ def prepare(folder, source, mask):
             mask.offset_zyx,
             source.ijk_to_lps,
             padding_hu_ranges=source.padding_hu_ranges,
+            stored_padding_planes=source.stored_padding_planes,
             max_voxels=LIMITS.max_voxels,
         )
     except IsotomeValueError as exc:

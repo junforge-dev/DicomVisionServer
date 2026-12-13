@@ -263,6 +263,7 @@ class NumericExportAnnotation(BaseModel):
 
 
 class NumericExportLayerDisplay(BaseModel):
+    window_function: Literal["LINEAR", "LINEAR_EXACT", "SIGMOID", "LUT"] = Field(default="LINEAR_EXACT", alias="windowFunction")
     width: FiniteFloat = Field(gt=0)
     center: FiniteFloat
     scale: FiniteFloat = Field(gt=0)
@@ -838,6 +839,7 @@ class PetInfo(BaseModel):
 
 
 class MontageDisplayConfigResponse(BaseModel):
+    source_voi_lut: bool = Field(default=False, alias="sourceVoiLut")
     series_id: str = Field(alias="seriesId")
     modality: str
     window_info: WindowInfo = Field(alias="windowInfo")

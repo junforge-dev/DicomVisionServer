@@ -16,3 +16,5 @@ dist/
 docs/
 tests/
 README*.md
+/generated-demo/
+/sample-data/

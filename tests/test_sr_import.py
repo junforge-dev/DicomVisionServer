@@ -83,6 +83,7 @@ def test_load_folder_registers_sr_as_dicom_document_series(tmp_path) -> None:
         )
         sr_path = tmp_path / "measurement-report.dcm"
         sr_path.write_bytes(exported)
+        (tmp_path / "measurement-report-copy.dcm").write_bytes(exported)
 
         response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
 
@@ -130,3 +131,22 @@ def test_load_folder_keeps_image_series_before_sr_documents(tmp_path) -> None:
     finally:
         series_registry.clear()
         dicom_cache.clear()
+
+def test_segmentation_storage_opens_in_tag_view(tmp_path):
+    import pydicom
+    from pydicom.uid import SegmentationStorage
+
+    path = tmp_path / "seg.dcm"
+    _create_image_dicom(path)
+    ds = pydicom.dcmread(path)
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = SegmentationStorage
+    ds.Modality = "SEG"
+    ds.save_as(path, enforce_file_format=True)
+    series_registry.clear()
+    try:
+        summary, = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_list
+        assert summary.standard_object_type == "DICOM_SEG"
+        assert not summary.is_image_series
+        assert summary.preferred_view_type == "Tag"
+    finally:
+        series_registry.clear()

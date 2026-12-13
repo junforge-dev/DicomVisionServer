@@ -48,11 +48,17 @@ def phase_pair(root, change=None):
             file_order=tuple(reversed(range(len(z)))) if phase else None)
         missing_all = change in ('unknown-grid', 'unknown-heterogrid')
         edited_paths = phantom.paths if missing_all else ()
+        if mismatch in ('patient', 'issuer'):
+            edited_paths = phantom.paths
         if mismatch in ('mixed-frame', 'missing-frame'):
             edited_paths = phantom.paths[-1:]
         for path in edited_paths:
             ds = dcmread(path)
-            if mismatch == 'mixed-frame':
+            if mismatch == 'patient':
+                ds.PatientID = 'OTHER'
+            elif mismatch == 'issuer':
+                ds.IssuerOfPatientID = 'OTHER'
+            elif mismatch == 'mixed-frame':
                 ds.FrameOfReferenceUID = generate_uid()
             elif missing_all or mismatch == 'missing-frame':
                 del ds.FrameOfReferenceUID
@@ -74,6 +80,18 @@ def sync(source, target):
         sourceViewId=source.view_id, opType="mprStateSync"))
 
 
+@pytest.mark.parametrize('change', ['patient', 'issuer'])
+def test_matching_study_and_geometry_cannot_join_different_patients(tmp_path, change):
+    a, b = phase_pair(tmp_path, change)
+    assert not a.is_four_d_series and not b.is_four_d_series
+    source, target = view(a), view(b, 'COR')
+    before = deepcopy(target.view_group)
+    with pytest.raises(HTTPException) as error:
+        sync(source, target)
+    assert error.value.status_code == 422
+    assert target.view_group == before
+
+
 @pytest.mark.parametrize('change', ['unknown-grid', None])
 def test_direct_sync_rejects_incomplete_geometry(tmp_path, change):
     a, b = phase_pair(tmp_path, change)
@@ -89,7 +107,22 @@ def test_direct_sync_rejects_incomplete_geometry(tmp_path, change):
     assert target.view_group == before
 
 
-@pytest.mark.parametrize('change', ['origin', 'orientation', 'frame', 'mixed-frame', 'missing-frame', 'unknown-heterogrid'])
+@pytest.mark.parametrize('change', ['mixed-frame', 'missing-frame'])
+def test_phase_with_inconsistent_frame_of_reference_cannot_be_reconstructed(tmp_path, change):
+    valid, mixed = phase_pair(tmp_path, change)
+    assert valid.view_capabilities['mpr'].supported
+    assert mixed.view_capabilities['stack'].supported
+    assert mixed.view_capabilities['mpr'].blocked_code == 'mixed-frame-of-reference'
+    with pytest.raises(HTTPException) as error:
+        view(mixed)
+    assert error.value.status_code == 422
+    for phase in (valid, mixed):
+        manifest = four_d_service.get_four_d_phases(phase.series_id, series_registry.list_all())
+        assert manifest.view_capability == phase.view_capabilities['4d']
+        assert manifest.view_capability.blocked_code == 'phase-mpr-unavailable'
+
+
+@pytest.mark.parametrize('change', ['origin', 'orientation', 'frame', 'unknown-heterogrid'])
 def test_valid_individual_volumes_are_not_necessarily_synchronizable(tmp_path, change):
     a, b = phase_pair(tmp_path, change)
     assert a.view_capabilities['mpr'].supported and b.view_capabilities['mpr'].supported

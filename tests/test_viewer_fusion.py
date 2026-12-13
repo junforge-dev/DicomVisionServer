@@ -1998,7 +1998,7 @@ def test_fusion_pet_bqml_can_be_displayed_as_suvbw() -> None:
     dataset = Dataset()
     dataset.Units = "BQML"
     dataset.PatientWeight = 70.0
-    dataset.CorrectedImage = ["DECY"]
+    dataset.CorrectedImage = ["DECY", "ATTN"]
     dataset.DecayCorrection = "START"
     dataset.AcquisitionDate = "20200101"
     dataset.AcquisitionTime = "120000"

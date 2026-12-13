@@ -59,6 +59,8 @@ class ViewerStackMixin:
         pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(spacing_xy)
 
         native_pet_slice = np.asarray(cached.source_pixels, dtype=np.float32)
+        if hasattr(cached.dataset, "PixelPaddingValue"):
+            native_pet_slice = cached.numeric_pixels()
         if abs(pet_display.scale - 1.0) > 1e-12 or abs(pet_display.offset) > 1e-12:
             native_pet_slice = native_pet_slice * np.float32(pet_display.scale) + np.float32(pet_display.offset)
         source_pixels = self._prepare_pet_standalone_source_pixels(
@@ -183,7 +185,7 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
-        frame_id, data_version = self._build_remote_frame_identity(view, series, instance=instance)
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 mtfPlane=_mtf_plane(instance, view.current_index, source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
@@ -242,7 +244,7 @@ class ViewerStackMixin:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
 
         cache_started_at = perf_counter()
-        cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = compat.dicom_cache.get_registered(instance)
         cache_ms = (perf_counter() - cache_started_at) * 1000.0
         metadata_started_at = perf_counter()
         spacing_xy = self._get_stack_spacing_xy(cached.dataset)
@@ -268,6 +270,7 @@ class ViewerStackMixin:
             image_transform,
             spacing_xy,
         )
+        voi_lut = getattr(cached, "voi_lut", None) if view.prefer_voi_lut else None
         slice_corner_info = self._build_slice_corner_info_overlay(
             view,
             series,
@@ -275,6 +278,7 @@ class ViewerStackMixin:
             current_index=view.current_index,
             total_slices=len(series.instances),
             viewport_label="Stack",
+            voi_lut_active=voi_lut is not None,
         )
         include_stack_overlay_payloads = not (
             fast_preview
@@ -282,11 +286,15 @@ class ViewerStackMixin:
         )
         visible_measurements = self._build_visible_measurements(view) if include_stack_overlay_payloads else ()
         visible_annotations = self._build_visible_annotations(view) if include_stack_overlay_payloads else ()
+        pixels = cached.source_pixels
+        if pixels.ndim == 2 and hasattr(cached.dataset, "PixelPaddingValue"):
+            pixels = cached.numeric_pixels()
         context = RenderContext(
             view=render_plan.render_view,
-            source_pixels=cached.source_pixels,
+            source_pixels=pixels,
             pixel_min=cached.pixel_min,
             pixel_max=cached.pixel_max,
+            voi_lut=voi_lut,
             instance=instance,
             cached=cached,
             image_transform=image_transform,
@@ -348,7 +356,7 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
-        frame_id, data_version = self._build_remote_frame_identity(view, series, instance=instance)
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=view.current_index, total=len(series.instances)),

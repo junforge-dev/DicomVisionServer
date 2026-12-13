@@ -16,6 +16,8 @@ from isotome_core.connected_components import label_components_2d
 from isotome_core.errors import IsotomeError, error_code
 from app.schemas.mtf_sensitivity import MtfSensitivityAxis, MtfSensitivityRow
 
+MAX_WEIGHTED_FFT_POINTS = 4_194_304
+
 MtfMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
 
 
@@ -254,6 +256,10 @@ class MtfAnalyzer:
     @staticmethod
     def _translate_isotome_error(exc: ValueError, *, method: MtfMethod) -> ValueError:
         key = error_code(exc)
+        if key == "mtf.noDetectableSource":
+            return ValueError("MTF ROI does not contain a detectable point-source signal")
+        if key == "mtf.snrTooLow":
+            return ValueError("MTF ROI point-source SNR is below the minimum reliable value of 3")
         if key == "mtf.sourceOutsideBounds":
             return ValueError("The detected point source is outside the selected ROI.")
         if key in {
@@ -267,7 +273,7 @@ class MtfAnalyzer:
                     "Gaussian sidelobe fallback: Insufficient real background around the selected MTF source."
                 )
             return ValueError("Insufficient real background around the selected MTF source.")
-        if key == "text.0253" and method == "direct_fft":
+        if key == "text.0253" and method in ("direct_fft", "gaussian"):
             return ValueError("Direct FFT requires positive, stable signed DC after background subtraction.")
         if key == "text.0237":
             return ValueError("MTF ROI produced an invalid zero-frequency response")
@@ -300,6 +306,8 @@ class MtfAnalyzer:
                 include_baseline_in_sensitivity=True,
                 source_bounds=source_bounds,
                 allow_negative_polarity=True,
+                min_direct_snr=3.0,
+                min_relative_peak=1e-9,
             )
         except ValueError as exc:
             raise MtfAnalyzer._translate_isotome_error(exc, method=method) from exc
@@ -320,7 +328,10 @@ class MtfAnalyzer:
         else:
             psf = details.prepared_psf
             if psf is not None:
-                frequencies, values = MtfAnalyzer._psf_to_radial_mtf(psf, dx=dx, dy=dy)
+                frequencies, values = MtfAnalyzer._psf_to_radial_mtf(
+                    psf, dx=dx, dy=dy,
+                    max_fft_points=MAX_WEIGHTED_FFT_POINTS if actual_method == "tukey_fft" else None,
+                )
                 mtf50 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.5)
                 mtf10 = MtfAnalyzer._find_frequency_at(frequencies, values, 0.1)
             else:
@@ -376,6 +387,11 @@ class MtfAnalyzer:
             elif key == "text.0254":
                 add_warning("low-snr", "Estimated point-source SNR is low; use a larger or cleaner ROI.")
 
+        if result.noise > 0 and details.signal_peak < 10 * result.noise:
+            snr = details.signal_peak / result.noise
+            add_warning("low-snr", f"Estimated point-source SNR is low ({snr:.1f}); use a larger or cleaner ROI.")
+        if result.noise > details.signal_peak * 0.10:
+            add_warning("nonuniform-background", "Background residual variation exceeds 10% of the point-source peak.")
         if roi_array.shape[0] < 21 or roi_array.shape[1] < 21:
             add_warning("roi-small", "The ROI is smaller than 21 x 21 pixels; frequency estimates may be unstable.")
         if result.x.fwhm is None:
@@ -662,10 +678,14 @@ class MtfAnalyzer:
         return np.fft.rfftfreq(n_fft, d=spacing), values
 
     @staticmethod
-    def _psf_to_radial_mtf(psf: np.ndarray, *, dx: float, dy: float) -> tuple[np.ndarray, np.ndarray]:
+    def _psf_to_radial_mtf(
+        psf: np.ndarray, *, dx: float, dy: float, max_fft_points: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         try:
-            return psf_to_radial_mtf(psf, dx=dx, dy=dy)
+            return psf_to_radial_mtf(psf, dx=dx, dy=dy, max_fft_points=max_fft_points)
         except IsotomeError as exc:
+            if exc.code == "mtf.fftBudgetExceeded":
+                raise ValueError("Weighted MTF integration exceeds the supported FFT grid.") from exc
             raise ValueError("MTF ROI produced an invalid zero-frequency response") from exc
 
     @staticmethod

@@ -1,5 +1,6 @@
 ﻿from dataclasses import dataclass, field
 from pathlib import Path
+from isotome_core.pet_quantification import PetQuantificationContext
 from weakref import ReferenceType
 
 
@@ -55,6 +56,15 @@ class InstanceRecord:
     gated_ct_source: GatedCTSource | None = None
     media_storage_sop_instance_uid: str | None = None
     instance_key: str = ""
+    content_digest: bytes | None = field(default=None, repr=False, compare=False)
+    enhanced_image: bool = False
+    pet_quantification: PetQuantificationContext | None = field(default=None, repr=False, compare=False)
+    has_pet_rwvm: bool = False
+    sop_class_uid: str | None = None
+
+    @property
+    def requires_frame_decoding(self) -> bool:
+        return self.enhanced_image or (self.number_of_frames or 1) > 1
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,9 @@ class PresentationStateRecord:
     referenced_sop_instance_uid: str
     measurements: tuple[PresentationMeasurementRecord, ...] = field(default_factory=tuple)
     annotations: tuple[PresentationAnnotationRecord, ...] = field(default_factory=tuple)
+    referenced_series_uids: frozenset[str] = frozenset()
+    referenced_sop_class_uids: frozenset[str] = frozenset()
+    registered_stamp: FileStamp | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -123,6 +136,9 @@ class SeriesRecord:
     presentation_states_by_sop_uid: dict[str, list[PresentationStateRecord]] = field(default_factory=dict)
     ambiguous_sop_instance_uids: set[str] = field(default_factory=set)
     source_lease: UploadLease | None = field(default=None, repr=False, compare=False)
+    gsps_records_by_path: dict[Path, list[PresentationStateRecord]] = field(default_factory=dict, repr=False)
+    gsps_fully_attached: bool = False
+    patient_id_issuer: str | None = None
 
 
 @dataclass
@@ -530,6 +546,7 @@ class ViewGroupRecord:
     mpr_mip: MprMipState = field(default_factory=MprMipState)
     mpr_segmentation: MprSegmentationState = field(default_factory=MprSegmentationState)
     mpr_cursor: MprCursorRecord | None = None
+    mpr_cursor_grid: tuple | None = None
     mpr_crosshair_angles: dict[str, tuple[float, float]] = field(default_factory=dict)
     mpr_crosshair_mode: str = "orthogonal"
     mpr_independent_plane_normals: dict[str, Vec3] = field(default_factory=dict)
@@ -574,6 +591,7 @@ class ViewRecord:
     measurements: list[MeasurementRecord] = field(default_factory=list)
     annotations: list[AnnotationRecord] = field(default_factory=list)
     is_initialized: bool = False
+    prefer_voi_lut: bool = True
 
     @property
     def zoom(self) -> float:

@@ -396,7 +396,8 @@ def _verify(python, cancel, tool):
     if tool == 'totalseg':
         models = python.parents[2] / 'models'
         verify_model(models, cancel)
-        caps = probe_environment(LocalAiConfig(python, models, probe_timeout_seconds=120), cancel=cancel)
+        # On first launch macOS validates the newly installed native libraries before the model probe.
+        caps = probe_environment(LocalAiConfig(python, models, probe_timeout_seconds=300), cancel=cancel)
         _check(cancel)
         if caps.reason == 'busy':
             raise WorkerBusy('busy')

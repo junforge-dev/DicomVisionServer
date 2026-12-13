@@ -1,6 +1,6 @@
 [project]
 name = "dicomvision-server"
-version = "3.5.0"
+version = "3.6.0"
 description = "FastAPI backend for reading DICOM files and serving rendered images"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -37,9 +37,9 @@ dev = [
 package = false
 
 [tool.uv.sources]
-isotome-core = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-core", tag = "v0.1.0" }
-isotome-pacs = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-pacs", tag = "v0.1.0" }
-isotome-ai = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-ai", tag = "v0.1.0" }
+isotome-core = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-core", rev = "17cc5d91987b4c8578941d5e3e3d7f24460292b4" }
+isotome-pacs = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-pacs", rev = "17cc5d91987b4c8578941d5e3e3d7f24460292b4" }
+isotome-ai = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-ai", rev = "17cc5d91987b4c8578941d5e3e3d7f24460292b4" }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

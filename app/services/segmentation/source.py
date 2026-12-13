@@ -99,7 +99,7 @@ def _file_stamp(path: Path) -> tuple[int, int, int, int]:
 
 
 def _file_content_key(instance: InstanceRecord, *, expected_stamp: tuple[int, int, int, int] | None = None) -> str:
-    # Do not rely on the viewer's size/mtime memoization for AI freshness checks.
+    # Independently hash the source so a viewer cache entry cannot certify its own freshness.
     before = _file_stamp(instance.path)
     if expected_stamp is not None and before != expected_stamp:
         raise SegmentationValidationError("source-changed", "The source changed after its header was read.")
@@ -351,6 +351,7 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
     }))
     volume = np.empty((len(planes), *first.shape), dtype=np.float32)
     padding_ranges = []
+    stored_padding_planes = {}
     for k, (plane, (_, content_key)) in enumerate(zip(planes, keys)):
         padding = None
         if 'PixelPaddingValue' in plane.header:
@@ -358,15 +359,25 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
             try:
                 endpoints = np.asarray((
                     plane.header.PixelPaddingValue,
-                    getattr(plane.header, 'PixelPaddingRangeLimit', plane.header.PixelPaddingValue)), dtype=np.float32)
-                # Match dicom_cache: float32 array multiply, then float32 add.
-                padding = tuple(sorted(float(value) for value in endpoints * slope + intercept))
+                    getattr(plane.header, 'PixelPaddingRangeLimit', plane.header.PixelPaddingValue)), dtype=np.float64)
+                calibrated = (endpoints * slope + intercept).astype(np.float32)
+                padding = tuple(sorted(float(value) for value in calibrated))
             except (TypeError, ValueError, OverflowError) as exc:
                 raise SegmentationValidationError('invalid-padding', 'Invalid source padding range.') from exc
             if not np.isfinite(padding).all():
                 raise SegmentationValidationError('invalid-padding', 'Invalid source padding range.')
         padding_ranges.append(padding)
         try:
+            # A same-size, same-mtime rewrite is indistinguishable to the original
+            # registration's clients. Keep their last displayed revision authoritative
+            # until the viewer refreshes, the series is reimported, or its cache is cleared.
+            stamp = plane.instance.registered_stamp
+            if stamp is not None and plane.file_stamp[:2] == (stamp.size, stamp.mtime_ns):
+                registered_key = dicom_cache.registered_content_key(
+                    plane.instance.sop_instance_uid, plane.instance.path, stamp,
+                )
+                if registered_key is not None and registered_key != content_key:
+                    raise SegmentationValidationError("source-changed", "The registered source changed; reload the series.")
             if dicom_cache.build_instance_content_key(plane.instance.sop_instance_uid, plane.instance.path) != content_key:
                 raise SegmentationValidationError("source-changed", "Cached source identity is stale; reload the source cache.")
             cached = dicom_cache.get(plane.instance.sop_instance_uid, plane.instance.path)
@@ -377,14 +388,24 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
             raise SegmentationValidationError("inconsistent-dimensions", "Decoded source dimensions differ from native headers.")
         if not np.all(np.isfinite(pixels)):
             raise SegmentationValidationError("nonfinite-pixels", "Source HU pixels must all be finite.")
+        if padding is not None and cached.padding_mask is not None:
+            from_hu = (pixels >= padding[0]) & (pixels <= padding[1])
+            if not np.array_equal(from_hu, cached.padding_mask):
+                stored_padding_planes[k] = np.packbits(cached.padding_mask, axis=1).tobytes()
         volume[k] = pixels
         digest.update(np.asarray(volume[k], dtype="<f4").tobytes(order="C"))
     current_keys = [(str(instance.path), _file_content_key(instance)) for instance in tuple(series.instances)]
     if _revision(series, phase_id, current_keys) != revision:
         raise SegmentationValidationError("source-changed", "Source changed during snapshot capture.")
     digest.update(_json_bytes(padding_ranges))
+    if stored_padding_planes:
+        digest.update(b"stored-padding-v1")
+        for k, packed in sorted(stored_padding_planes.items()):
+            digest.update(k.to_bytes(8, "little"))
+            digest.update(packed)
     return SourceSnapshot(SourceKey(series.workspace_id, series.series_id, phase_id, revision),
-                          digest.hexdigest(), volume, affine, frame_uid, frames, tuple(leases), tuple(padding_ranges)), proof
+                          digest.hexdigest(), volume, affine, frame_uid, frames, tuple(leases),
+                          tuple(padding_ranges), stored_padding_planes), proof
 
 
 def assert_source_current(snapshot: SourceSnapshot, series: SeriesRecord) -> None:

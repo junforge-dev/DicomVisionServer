@@ -40,9 +40,13 @@ def test_two_lobes_do_not_bridge_the_dip():
     assert "multiple-lobes" in r.warnings
 
 
-@pytest.mark.parametrize("roi", [np.ones((3,7)), np.ones((1,10)), np.full((2,10),np.nan)])
-def test_unusable_profile_is_rejected(roi):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(("roi", "reason"), [
+    (np.ones((3, 7)), "at least eight source pixel centers"),
+    (np.ones((1, 10)), "No positive wire-ramp peak"),
+    (np.full((2, 10), np.nan), "padding or invalid samples"),
+])
+def test_unusable_profile_is_rejected(roi, reason):
+    with pytest.raises(ValueError, match=reason):
         measure_ramp(roi, (1,1), "x", "half_height", 23)
 
 

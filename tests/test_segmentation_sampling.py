@@ -116,6 +116,7 @@ def test_numeric_confirmed_pairing_and_cache(confirmed, monkeypatch):
     import base64
     mod, view, source, full, frame, _, _ = confirmed
     ref = frame.header.metadata['maskPlane']
+    assert ref['dataVersion'] == frame.header.data_version
     assert ref['frameId'] == frame.header.frame_id
     first = request(confirmed)
     assert first.status_code == 200, first.text
@@ -542,8 +543,7 @@ def test_source_change_during_base_volume_retrieval_cannot_confirm(confirmed, mo
     if change == 'phase':
         replacement = replace(replacement, is_virtual=True, source_series_id=parent.series_id,
                               four_d_phase_sort_value=2.)
-    owner, name = (viewer_service, '_get_series_volume') if transport == 'legacy' else (slice_service, '_numeric_volume')
-    original = getattr(owner, name)
+    original = viewer_service._get_series_volume
     changed = []
 
     def change_after_read(*args, **kwargs):
@@ -563,8 +563,19 @@ def test_source_change_during_base_volume_retrieval_cannot_confirm(confirmed, mo
             changed.append(True)
         return volume
 
-    monkeypatch.setattr(owner, name, change_after_read)
+    monkeypatch.setattr(viewer_service, '_get_series_volume', change_after_read)
     before = mod.mask_sampling.cache_info()['frames']
+    if change == 'data':
+        # Reference headers must not come from a later file than the sampled base volume.
+        with pytest.raises(HTTPException) as error:
+            if transport == 'legacy':
+                viewer_service.render_view_snapshot(snapshot)
+            else:
+                slice_service.sample_view(viewer_service, snapshot)
+        assert error.value.status_code == 409
+        assert changed == [True] and mod.mask_sampling.cache_info()['frames'] <= before
+        assert request(confirmed).status_code == 409
+        return
     if transport == 'legacy':
         rendered = viewer_service.render_view_snapshot(snapshot)
         ref = rendered.meta.mask_plane

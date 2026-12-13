@@ -51,3 +51,18 @@ def test_signed_one_sided_tail_expands_only_horizontal_context(mass):
         phase=np.outer(frequencies,spacing*np.arange(len(profile)))
         truth=np.abs(np.exp(-2j*np.pi*phase)@profile)/profile.sum()
         np.testing.assert_allclose(mtf,truth,atol=.006)
+
+
+@pytest.mark.parametrize("method", ["tukey_fft", "gaussian"])
+def test_weighted_radial_fft_budget_checked_before_allocation(method, monkeypatch):
+    from app.services import mtf
+
+    # Force a small budget to exercise the same guarded calculation on both
+    # direct Tukey and automatic Gaussian fallback, without allocating a large FFT.
+    monkeypatch.setattr(mtf, "MAX_WEIGHTED_FFT_POINTS", 1024)
+    x = np.arange(-64, 65) / 2
+    profile = (2 - x*x) * np.exp(-.5*x*x)
+    image = 80 + 1000 * np.outer(profile, profile)
+    monkeypatch.setattr(np.fft, "fft2", lambda *a, **kw: pytest.fail("FFT allocated before budget check"))
+    with pytest.raises(ValueError, match="supported FFT grid"):
+        MtfAnalyzer.analyze_roi(image, method=method)

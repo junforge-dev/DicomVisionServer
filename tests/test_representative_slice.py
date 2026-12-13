@@ -47,10 +47,10 @@ def test_representative_stack_index_prefers_slice_with_real_content(monkeypatch)
         "1.2.3.4": background,
     }
 
-    fake_cache = SimpleNamespace(
-        get=lambda instance_uid, path: SimpleNamespace(source_pixels=pixels_by_uid[instance_uid])
+    monkeypatch.setattr(
+        "app.services.viewer_service.dicom_cache.get",
+        lambda instance_uid, path: SimpleNamespace(source_pixels=pixels_by_uid[instance_uid]),
     )
-    monkeypatch.setattr("app.services.viewer_service.dicom_cache", fake_cache)
 
     service = ViewerService()
     assert service._resolve_representative_stack_index(_build_series(5)) == 2
@@ -58,8 +58,8 @@ def test_representative_stack_index_prefers_slice_with_real_content(monkeypatch)
 
 def test_representative_stack_index_falls_back_to_middle_for_blank_series(monkeypatch) -> None:
     background = np.full((16, 16), -1000.0, dtype=np.float32)
-    fake_cache = SimpleNamespace(get=lambda instance_uid, path: SimpleNamespace(source_pixels=background))
-    monkeypatch.setattr("app.services.viewer_service.dicom_cache", fake_cache)
+    monkeypatch.setattr("app.services.viewer_service.dicom_cache.get",
+                        lambda instance_uid, path: SimpleNamespace(source_pixels=background))
 
     service = ViewerService()
     assert service._resolve_representative_stack_index(_build_series(5)) == 2

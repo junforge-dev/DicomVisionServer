@@ -234,6 +234,9 @@ def test_dimse_download_job_registers_retrieved_series(monkeypatch, tmp_path: Pa
         assert (folder / "IM_0002.dcm").read_bytes() == b"DICOM 2"
         return LoadFolderResponse(
             seriesId="series-1",
+            changedSeriesIds=["series-1"],
+            removedSeriesIds=["retired"],
+            retiredMaskSeriesIds=["replaced"],
             seriesList=[
                 SeriesSummary(
                     seriesId="series-1",
@@ -266,6 +269,9 @@ def test_dimse_download_job_registers_retrieved_series(monkeypatch, tmp_path: Pa
     assert status.processed_count == 2
     assert status.total_count == 2
     assert status.series_id == "series-1"
+    assert status.changed_series_ids == ["series-1"]
+    assert status.removed_series_ids == ["retired"]
+    assert status.retired_mask_series_ids == ["replaced"]
     assert status.series_list[0].series_instance_uid == "4.5.6"
 
 

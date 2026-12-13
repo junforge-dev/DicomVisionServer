@@ -52,6 +52,13 @@ class VolumePatientTransform:
         step_vector = self.direction_step_to_patient(normalize_oblique_vector(direction, fallback=(1.0, 0.0, 0.0)))
         return max(float(np.linalg.norm(step_vector)), 1e-3)
 
+    def vtk_model_to_patient(self, spacing_xyz: tuple[float, float, float]) -> tuple[float, ...]:
+        """Map VTK's spacing-scaled XYZ coordinates to the DICOM LPS frame."""
+        matrix = np.eye(4)
+        matrix[:3, :3] = np.column_stack(self.axis_vectors[::-1]) / np.asarray(spacing_xyz)
+        matrix[:3, 3] = self.origin
+        return tuple(float(value) for value in matrix.ravel())
+
     def spacing_xyz(self) -> tuple[float, float, float]:
         return tuple(max(float(np.linalg.norm(self.axis_vectors[index])), 1e-3) for index in (2, 1, 0))
 

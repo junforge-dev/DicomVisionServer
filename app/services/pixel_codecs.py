@@ -1,6 +1,11 @@
 """Shared stored-pixel decoding backed by isotome_core.pixel_codecs. Color output is RGB, never modality-scaled."""
 
 from pydicom.pixels import get_decoder
+from pydicom.uid import (
+    EnhancedCTImageStorage, EnhancedMRColorImageStorage, EnhancedMRImageStorage,
+    EnhancedPETImageStorage, LegacyConvertedEnhancedCTImageStorage,
+    LegacyConvertedEnhancedMRImageStorage, LegacyConvertedEnhancedPETImageStorage,
+)
 
 from isotome_core.pixel_codecs import (
     PLUGINS as DECODE_PLUGINS,
@@ -8,7 +13,13 @@ from isotome_core.pixel_codecs import (
     decode_pixels as _isotome_decode_pixels,
 )
 
-__all__ = ["DECODE_PLUGINS", "PixelDecodeError", "decode_pixels", "get_decoder"]
+ENHANCED_SCALAR_CLASSES = frozenset({
+    EnhancedCTImageStorage, EnhancedMRColorImageStorage, EnhancedMRImageStorage,
+    EnhancedPETImageStorage, LegacyConvertedEnhancedCTImageStorage,
+    LegacyConvertedEnhancedMRImageStorage, LegacyConvertedEnhancedPETImageStorage,
+})
+
+__all__ = ["DECODE_PLUGINS", "PixelDecodeError", "decode_pixels", "get_decoder", "ENHANCED_SCALAR_CLASSES"]
 
 
 def decode_pixels(dataset):

@@ -103,12 +103,12 @@ class DicomDeidentifyService:
 
         try:
             with open(instance.path, "rb", opener=opener) as stream:
-                stamp = FileStamp.from_stat(os.fstat(stream.fileno()))
+                stamp = FileStamp.from_stream(instance.path, stream)
                 if instance.registered_stamp is not None and stamp != instance.registered_stamp:
                     raise changed()
                 dataset = pydicom.dcmread(stream, force=True, stop_before_pixels=header_only,
                                           specific_tags=list(DicomDeidentifyService._UID_TAGS) if header_only else None)
-                if stamp != FileStamp.from_stat(os.fstat(stream.fileno())) or stamp != FileStamp.from_stat(instance.path.stat()):
+                if stamp != FileStamp.from_stream(instance.path, stream) or stamp != FileStamp.from_path(instance.path):
                     raise changed()
                 if instance.sop_instance_uid and str(getattr(dataset, "SOPInstanceUID", "")) != instance.sop_instance_uid:
                     raise changed()

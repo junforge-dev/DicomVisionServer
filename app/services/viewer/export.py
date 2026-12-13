@@ -2,7 +2,10 @@ from __future__ import annotations
 
 """Viewer exports and registration artifacts."""
 
+from copy import deepcopy
+
 from app.services.viewer.shared import *  # noqa: F403
+from app.core.source_file import FileStamp
 from app.schemas.view import NumericViewExportSnapshot, PngGuides
 from app.schemas.view import ExportMeasurementQuantity
 from app.services.measurement_geometry import freeform_pixel_boundary
@@ -75,13 +78,16 @@ class ViewerExportMixin:
         view = compat.view_registry.get(view_id, workspace_id=workspace_id)
         safe_view_type = str(view.view_type or "view").lower()
 
+        if export_format != "png":
+            view = deepcopy(view)
+            sources = self._dicom_export_sources(view)
         if export_format in {"dicom-sr", "dicom-gsps"}:
             reference_dataset = self._get_export_reference_dataset(view)
-            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
-            self._require_unambiguous_reference_sop(series, reference_dataset, view_type=view.view_type)
+            self._check_dicom_export_sources(sources, reference_dataset, view.view_type)
             overlays = self._resolve_freeform_dicom_overlays(view, overlays, reference_dataset, export_format)
         if export_format == "dicom-sr":
             dicom_sr_bytes = build_measurement_sr_dicom_bytes(view, overlays, reference_dataset)
+            self._check_dicom_export_sources(sources, reference_dataset, view.view_type)
             return ExportedFileResult(
                 file_bytes=dicom_sr_bytes,
                 file_name=f"{view.view_id}-{safe_view_type}-measurements-sr.dcm",
@@ -90,6 +96,7 @@ class ViewerExportMixin:
 
         if export_format == "dicom-gsps":
             gsps_bytes = build_gsps_dicom_bytes(view, overlays, reference_dataset)
+            self._check_dicom_export_sources(sources, reference_dataset, view.view_type)
             return ExportedFileResult(
                 file_bytes=gsps_bytes,
                 file_name=f"{view.view_id}-{safe_view_type}-presentation-state.dcm",
@@ -122,8 +129,7 @@ class ViewerExportMixin:
         if overlays and (overlays.annotations or overlays.measurements or overlays.corner_info):
             image = self._apply_export_overlays(image, overlays, frame_measurements=rendered.meta.measurements)
 
-        reference_dataset = self._get_export_reference_dataset(view)
-        dicom_bytes = self._build_secondary_capture_dicom_bytes(view, image, reference_dataset)
+        dicom_bytes = self._encode_registered_secondary_capture(view, image, sources)
         return ExportedFileResult(
             file_bytes=dicom_bytes,
             file_name=f"{view.view_id}-{safe_view_type}.dcm",
@@ -259,6 +265,54 @@ class ViewerExportMixin:
             }))
         return overlays.model_copy(update={"measurements":resolved})
 
+    def _dicom_export_sources(self, view):
+        registry = compat.series_registry
+        ids = [view.series_id]
+        if self._is_fusion_view_type(view.view_type) and view.secondary_series_id:
+            ids.append(view.secondary_series_id)
+        with registry.publication_guard():
+            return tuple(registry.get(series_id, workspace_id=view.workspace_id)
+                         for series_id in ids)
+
+    def _check_dicom_export_sources(self, sources, reference, view_type, *, structured=True):
+        registry = compat.series_registry
+        sop = str(getattr(reference, "SOPInstanceUID", "") or "")
+        for series in sources:
+            instances = series.instances
+            if view_type in {"Stack", "PET"} and sop:
+                instances = [i for i in instances if i.sop_instance_uid == sop]
+                if not instances and any(i.registered_stamp for i in series.instances):
+                    raise HTTPException(409, "Export reference differs from the registered source.")
+            try:
+                current_files = all(i.registered_stamp is None or FileStamp.from_path(i.path) == i.registered_stamp
+                                    for i in instances)
+            except OSError:
+                current_files = False
+            if not current_files:
+                raise HTTPException(409, "Export source file changed; reload the series.")
+        with registry.publication_guard():
+            for series in sources:
+                try:
+                    current = registry.get(series.series_id, workspace_id=series.workspace_id)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    current = None
+                if current is not series:
+                    raise HTTPException(409, "Export source was removed or replaced; reopen the current frame.")
+                if not structured:
+                    continue
+                if len(sources) > 1 and series.ambiguous_sop_instance_uids:
+                    raise HTTPException(409, "Cannot export DICOM GSPS/SR with ambiguous fusion sources.")
+                self._require_unambiguous_reference_sop(series, reference, view_type=view_type)
+
+    def _encode_registered_secondary_capture(self, view, image, sources):
+        reference = self._get_export_reference_dataset(view)
+        self._check_dicom_export_sources(sources, reference, view.view_type, structured=False)
+        data = self._build_secondary_capture_dicom_bytes(view, image, reference)
+        self._check_dicom_export_sources(sources, reference, view.view_type, structured=False)
+        return data
+
     @staticmethod
     def _require_unambiguous_reference_sop(series: SeriesRecord, reference_dataset: Dataset | None, *, view_type: str) -> None:
         ambiguous = getattr(series, "ambiguous_sop_instance_uids", ())
@@ -288,22 +342,26 @@ class ViewerExportMixin:
         view = self.snapshot_view_by_id_for_render(view_id, workspace_id=workspace_id)
         if self._is_mpr_view_type(view.view_type) and snapshot.expected_mpr_revision is None:
             raise HTTPException(422, "Numeric MPR export requires the sampling revision")
+        structured = export_format in {"dicom-sr", "dicom-gsps"}
+        if export_format != "png":
+            sources = self._dicom_export_sources(view)
         frame = sample_view(self, view, SliceRequest(
             viewId=view_id, sliceIndex=snapshot.slice_index,
             expectedMprRevision=snapshot.expected_mpr_revision,
         ))
         if frame.header.frame_id != snapshot.frame_id or frame.header.data_version != snapshot.data_version:
             raise HTTPException(409, "Export source has changed; wait for the current slice and retry")
-        if export_format in {"dicom-sr", "dicom-gsps"}:
+        if structured:
             from app.services.numeric_dicom_export import export_numeric_dicom
             if not snapshot.measurements and (export_format == "dicom-sr" or not snapshot.annotations):
                 raise HTTPException(422, "No current numeric measurements available for structured export")
-            series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
+            series = sources[0]
             if export_format == "dicom-sr" and self._is_mpr_view_type(view.view_type):
                 _require_mpr_report_frame(series, frame.header.geometry.frame_of_reference_uid)
             reference = self._get_export_reference_dataset(view)
-            self._require_unambiguous_reference_sop(series, reference, view_type=view.view_type)
+            self._check_dicom_export_sources(sources, reference, view.view_type)
             content = export_numeric_dicom(view, frame, snapshot, reference, export_format, series=series)
+            self._check_dicom_export_sources(sources, reference, view.view_type)
             return ExportedFileResult(file_bytes=content, file_name=f"{view_id}-{export_format}.dcm", media_type="application/dicom")
         if snapshot.width * snapshot.height > _CANVAS_PIXEL_BUDGET:
             raise HTTPException(422, "Export canvas exceeds the pixel budget")
@@ -325,8 +383,7 @@ class ViewerExportMixin:
                                       extra_headers={"X-DicomVision-Png-Guides": "1"} if png_guides is not None else None)
         if overlays:
             image = self._apply_export_overlays(image, overlays, snapshot=snapshot)
-        reference = self._get_export_reference_dataset(view)
-        return ExportedFileResult(file_bytes=self._build_secondary_capture_dicom_bytes(view, image, reference),
+        return ExportedFileResult(file_bytes=self._encode_registered_secondary_capture(view, image, sources),
                                   file_name=f"{view_id}-slice.dcm", media_type="application/dicom")
 
     def export_fusion_registration(

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 """MPR rendering, segmentation, VOI, and geometry."""
 
+from app.services.render_layers.base_image_layer import BaseImageLayer
+from app.services.mr_display import finite_pixel_range
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -120,8 +122,7 @@ class ViewerMprMixin:
             metadata_image_transform,
             self._get_mpr_spacing_xy_from_pose(target_plane_pose),
         )
-        plane_min = float(np.min(plane_pixels))
-        plane_max = float(np.max(plane_pixels))
+        plane_min, plane_max = finite_pixel_range(plane_pixels)
         mpr_crosshair_overlay = self._build_mpr_crosshair_overlay(
             view,
             volume.shape,
@@ -298,12 +299,7 @@ class ViewerMprMixin:
             mask_reason = mask_reason or 'patient-geometry-unavailable'
 
         mpr_revision = self._get_mpr_revision(view.view_group)
-        frame_id, data_version = self._build_remote_frame_identity(
-            view,
-            series,
-            slice_index=current,
-            mpr_revision=mpr_revision,
-        )
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=current, total=total),
@@ -402,33 +398,12 @@ class ViewerMprMixin:
             )
             return Image.fromarray(transformed)
 
-        window_width = context.view.window_width
-        window_center = context.view.window_center
-        if window_width is not None and window_width > 0 and window_center is not None:
-            lower = float(window_center) - float(window_width) / 2.0
-            upper = float(window_center) + float(window_width) / 2.0
-        else:
-            lower = float(context.pixel_min)
-            upper = float(context.pixel_max)
-        dataset = context.cached.dataset if context.cached is not None else None
-        is_monochrome1 = str(getattr(dataset, "PhotometricInterpretation", "") or "").upper() == "MONOCHROME1"
         transformed_scalar = self._get_cached_fast_base_pixels(
             context,
             order=order,
-            scalar_padding=upper if is_monochrome1 else lower,
+            scalar_padding=BaseImageLayer.scalar_padding(context),
         )
-        base_pixels = self._window_array(
-            transformed_scalar,
-            window_width,
-            window_center,
-            pixel_min=context.pixel_min,
-            pixel_max=context.pixel_max,
-        )
-        if is_monochrome1:
-            base_pixels = np.subtract(255, base_pixels, dtype=np.uint8)
-        if context.view.pseudocolor_preset != DEFAULT_PSEUDOCOLOR_PRESET:
-            base_pixels = apply_pseudocolor(base_pixels, context.view.pseudocolor_preset)
-        return Image.fromarray(base_pixels)
+        return Image.fromarray(BaseImageLayer().render_pixels(context, transformed_scalar))
 
     def _get_cached_fast_base_pixels(
         self,
@@ -3288,6 +3263,8 @@ class ViewerMprMixin:
         viewport_key: str | None = None,
         output_shape: tuple[int, int] | None = None,
         interpolation_order: int = 1,
+        *,
+        ignore_invalid: bool = False,
     ) -> tuple[np.ndarray, int, int]:
         target_viewport = viewport_key or self._resolve_mpr_viewport(view)
         full_plane_shape = self._get_mpr_plane_shape(volume.shape, target_viewport)
@@ -3298,6 +3275,8 @@ class ViewerMprMixin:
             effective_output_shape,
             interpolation_order,
         )
+        if ignore_invalid:
+            cache_key += ("valid-samples",)
         cached_plane = self._mpr_plane_cache.get(cache_key)
         if cached_plane is not None:
             self._mpr_plane_cache.move_to_end(cache_key)
@@ -3343,6 +3322,7 @@ class ViewerMprMixin:
             plane_pose,
             mip_config,
             interpolation_order=interpolation_order,
+            **({"ignore_invalid": True, "boundary_mode": "constant", "boundary_cval": np.nan} if ignore_invalid else {}),
         )
         current, total = self._get_mpr_viewport_index_info(view, volume.shape, target_viewport, cursor=cursor, geometry=geometry)
         if target_viewport == MPR_VIEWPORT_AXIAL:

@@ -15,11 +15,31 @@ from pydicom.sequence import Sequence
 from pydicom.tag import Tag
 from pydicom.valuerep import DSfloat, DSdecimal, IS, PersonName
 
+from app.core.source_file import FileStamp
 from app.schemas.dicom import DicomTagItem, DicomTagModifyRequest, DicomTagsRequest, DicomTagsResponse
 from app.services.series_registry import series_registry
 
 
 DicomTagModifyProgressCallback = Callable[[int, int], None]
+
+
+def _check_tag_sources(series, instances):
+    try:
+        current = all(i.registered_stamp is None or FileStamp.from_path(i.path) == i.registered_stamp
+                      for i in instances)
+    except OSError:
+        current = False
+    if not current:
+        raise HTTPException(409, "Registered DICOM source changed or is unavailable; reload the series.")
+    with series_registry.publication_guard():
+        try:
+            registered = series_registry.get(series.series_id, workspace_id=series.workspace_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            registered = None
+        if registered is not series:
+            raise HTTPException(409, "The DICOM series registration changed; reload the series.")
 
 
 @dataclass(frozen=True)
@@ -72,11 +92,15 @@ class DicomTagService:
         index = max(0, min(payload.index, len(series.instances) - 1))
         instance = series.instances[index]
 
+        _check_tag_sources(series, [instance])
         try:
             dataset = pydicom.dcmread(str(instance.path), defer_size=1024, force=True)
+            items = self._dataset_to_items(dataset)
         except Exception as exc:
+            _check_tag_sources(series, [instance])
             raise HTTPException(status_code=400, detail=f"Failed to read DICOM tags: {exc}") from exc
 
+        _check_tag_sources(series, [instance])
         return DicomTagsResponse(
             seriesId=series.series_id,
             index=index,
@@ -84,7 +108,7 @@ class DicomTagService:
             instanceNumber=instance.instance_number,
             sopInstanceUid=instance.sop_instance_uid,
             filePath=str(instance.path),
-            items=self._dataset_to_items(dataset),
+            items=items,
         )
 
     def _dataset_to_items(self, dataset: Dataset) -> list[DicomTagItem]:
@@ -169,10 +193,12 @@ class DicomTagService:
         if progress_callback is not None:
             progress_callback(0, total_count)
 
+        _check_tag_sources(series, target_instances)
         for write_index, instance in enumerate(target_instances, start=1):
             try:
                 dataset = pydicom.dcmread(str(instance.path), force=True)
             except Exception as exc:
+                _check_tag_sources(series, [instance])
                 raise HTTPException(status_code=400, detail=f"Failed to read DICOM file: {exc}") from exc
 
             element = self._resolve_element_by_path(dataset, payload.tag_path)
@@ -193,6 +219,7 @@ class DicomTagService:
             if progress_callback is not None:
                 progress_callback(write_index, total_count)
 
+        _check_tag_sources(series, target_instances)
         if len(modified_files) == 1 and payload.scope == "current":
             file_name, content = modified_files[0]
             return DicomTagModifyArtifact(

@@ -5,6 +5,7 @@ from threading import Condition, Thread
 from uuid import uuid4
 
 import numpy as np
+from isotome_ai.ct_pixels import unpack_padding_region
 
 from app.models.segmentation import SegmentationValidationError, SourceKey
 from app.services.segmentation.store import _validate_mask, segmentation_store
@@ -41,12 +42,22 @@ def _stats_crop(source, mask, *, copy):
     slices = tuple(slice(start, start + size) for start, size in zip(mask.offset_zyx, mask.voxels_zyx.shape))
     hu = np.asarray(source.hu_zyx[slices])
     affine = np.asarray(source.ijk_to_lps)
-    if copy:
-        # Views keep the entire source backing buffer alive. Detach only after admission.
-        hu, affine = hu.copy(), affine.copy()
-        hu.flags.writeable = affine.flags.writeable = False
     k = mask.offset_zyx[0]
-    return _StatsCrop(source.key, hu, affine, source.padding_hu_ranges[k:k + hu.shape[0]])
+    ranges = list(source.padding_hu_ranges[k:k + hu.shape[0]])
+    overrides = [(i - k, data) for i, data in source.stored_padding_planes.items() if k <= i < k + hu.shape[0]]
+    if copy or overrides:
+        # Views keep the entire source backing buffer alive. Detach only after admission.
+        hu = hu.copy()
+        for local_k, data in overrides:
+            invalid = unpack_padding_region(data, source.hu_zyx.shape[1:], *slices[1:])
+            hu[local_k][invalid] = np.nan
+            if ranges:
+                ranges[local_k] = None
+        hu.flags.writeable = False
+    if copy:
+        affine = affine.copy()
+        affine.flags.writeable = False
+    return _StatsCrop(source.key, hu, affine, tuple(ranges))
 
 
 def compute_stats(source, mask):

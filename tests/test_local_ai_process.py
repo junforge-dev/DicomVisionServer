@@ -16,6 +16,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.worker_slot import isolated_worker_slot
+
+pytestmark = pytest.mark.usefixtures('isolated_worker_slot')
+
 
 def supervisor():
     assert importlib.util.find_spec('app.services.local_ai') is not None, 'Task 4 package missing'
@@ -152,7 +156,9 @@ def test_two_processes_share_one_slot(tmp_path):
 sys.path.insert(0,{server!r})
 from pathlib import Path
 from app.services.local_ai.process import _run_command
-_run_command({command("from pathlib import Path; import time; Path('started').touch(); time.sleep(2)")!r}, cancel=threading.Event(), on_stage=lambda s:None, timeout=5, cwd=Path({str(tmp_path)!r}), env=os.environ.copy())
+from tests.support.worker_slot import synthetic_worker_slot
+with synthetic_worker_slot(Path({str(tmp_path)!r})):
+    _run_command({command("from pathlib import Path; import time; Path('started').touch(); time.sleep(2)")!r}, cancel=threading.Event(), on_stage=lambda s:None, timeout=5, cwd=Path({str(tmp_path)!r}), env=os.environ.copy())
 """
     owner = subprocess.Popen(command(code), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -965,7 +971,7 @@ def tensor_child(queue):
     check_tensor_ipc(queue.put)
     queue.put({'checked': 8})
     if TERMINAL != 'normal':
-        time.sleep(30)
+        time.sleep(90)
 
 def main():
     import multiprocessing as mp
@@ -979,13 +985,14 @@ def main():
             queue = manager.Queue(1)
             child = context.Process(target=tensor_child, args=(queue,))
             child.start()
-            assert queue.get(timeout=6) == {'checked': 8}
+            # Spawn imports the installed native Torch runtime a second time.
+            assert queue.get(timeout=30) == {'checked': 8}
             Path('pids.json').write_text(json.dumps([os.getpid(), manager._process.pid, child.pid]))
             event('stage', stage='running')
             if TERMINAL == 'completed_leader':
                 os._exit(0)
             if TERMINAL != 'normal':
-                time.sleep(30)
+                time.sleep(90)
             child.join(5)
             assert child.exitcode == 0
     except BaseException:
@@ -1023,7 +1030,7 @@ def main():
         monkeypatch.setattr(process._Slot, 'close', close)
         def execute():
             return process._run_command([python, '-I', '-B', str(script)], cancel=cancel,
-                on_stage=stage, timeout=7 if terminal == 'timeout' else 20,
+                on_stage=stage, timeout=40 if terminal == 'timeout' else 60,
                 cwd=root, env=process._worker_environment(root))
         expected = {'cancel': process.WorkerCancelled, 'timeout': process.WorkerTimeout}.get(terminal)
         if expected:

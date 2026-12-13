@@ -116,7 +116,8 @@ def test_series_summary_defers_compatibility_issues_until_explicit_check() -> No
     registry = SeriesRegistry()
     series = _build_series([_build_complete_instance(pixel_spacing=None)])
 
-    summary = registry._build_series_summary("series-key", series)
+    registry._register_series("series-key", series)
+    summary = registry._build_series_summary(series)
 
     assert summary.compatibility_issues == []
     assert [issue.code for issue in registry.check_compatibility(series.series_id)] == ["missing-pixel-spacing"]

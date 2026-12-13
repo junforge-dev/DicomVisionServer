@@ -10,6 +10,7 @@ def inference_hu(source, *, invalid_code='invalid-inference-hu'):
         return prepare_inference_hu(
             source.hu_zyx,
             source.padding_hu_ranges,
+            stored_padding_planes=source.stored_padding_planes,
             invalid_code=invalid_code,
         )
     except IsotomeValueError as exc:

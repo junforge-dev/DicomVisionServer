@@ -21,8 +21,7 @@ class LayeredRenderer:
 
         source_pixels = context.source_pixels
         if source_pixels.ndim == 2:
-            lower, upper = self._base_layer.window_bounds(context)
-            scalar_padding = upper if self._base_layer.is_monochrome1(context) else lower
+            scalar_padding = self._base_layer.scalar_padding(context)
             transformed_scalar = viewport_transformer.apply_affine_array(
                 np.asarray(source_pixels, dtype=np.float32),
                 canvas_width,

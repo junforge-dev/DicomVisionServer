@@ -110,6 +110,31 @@ def test_totalseg_requires_supported_torch_platform(monkeypatch, machine, versio
     assert mgr.target('totalseg') == expected
 
 
+def test_install_verifies_a_slow_first_native_import(tmp_path, monkeypatch):
+    from app.services.local_ai import process
+
+    python = mgr.interpreter(tmp_path)
+    python.parent.mkdir(parents=True)
+    python.touch()
+    model = tmp_path / 'models' / mgr.MODEL / mgr.TRAINER
+    model.mkdir(parents=True)
+    (model / 'weights').write_bytes(b'weights')
+    monkeypatch.setattr(mgr, 'MODEL_DIGESTS', {'weights': hashlib.sha256(b'weights').hexdigest()})
+
+    def cold_probe(config, *, root, cancel, admission):
+        # A fresh macOS installation took 146 seconds loading and verifying native libraries.
+        if config.probe_timeout_seconds < 146:
+            raise process.WorkerTimeout()
+        (root / 'result.json').write_text(json.dumps(dict(
+            protocol=1, config_generation=config.generation, engine_version='2.18.0',
+            devices=['cpu'], organs=[f'organ_{i}' for i in range(117)], model_ready=True, reason=None,
+        )))
+        return process.WorkerResult(0, '')
+
+    monkeypatch.setattr(process, '_run_probe', cold_probe)
+    mgr._verify(python, Event(), 'totalseg')
+
+
 @pytest.mark.skipif(not all(os.environ.get(key) for key in ('DICOMVISION_TEST_TOTALSEG_ROOT',
                     'DICOMVISION_TEST_TOTALSEG_REFERENCE')), reason='requires local verified CT and reference masks')
 def test_managed_worker_matches_reference_in_patient_space(tmp_path):

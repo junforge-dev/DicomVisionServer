@@ -211,7 +211,8 @@ def test_incremental_phase_load_uses_existing_series_for_four_d_manifest(tmp_pat
     phase_zero_series_id = first_response.series_list[0].series_id
 
     second_response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path / "phase-50")))
-    assert len(second_response.series_list) == 1
+    assert second_response.changed_series_ids == [phase_zero_series_id]
+    assert [s.series_id for s in second_response.series_list[1:]] == [phase_zero_series_id]
     phase_fifty_summary = second_response.series_list[0]
 
     assert phase_fifty_summary.is_four_d_series is True

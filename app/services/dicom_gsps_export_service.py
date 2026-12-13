@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
+from isotome_core.dicom_loader import source_voi_lut
 from isotome_core.errors import IsotomeValueError
 from isotome_core.gsps import (
     GSPS_ANNOTATION_LAYER,
@@ -22,6 +23,8 @@ def build_gsps_dicom_bytes(
     view: ViewRecord,
     overlays: ViewExportOverlaysPayload | None,
     reference_dataset: Dataset | None,
+    *,
+    use_source_voi: bool | None = None,
 ) -> bytes:
     if view.view_type != "Stack":
         raise HTTPException(status_code=400, detail="DICOM GSPS export is only supported for Stack views")
@@ -52,8 +55,11 @@ def build_gsps_dicom_bytes(
         for item in annotations
     ]
 
+    if use_source_voi is None:
+        use_source_voi = view.prefer_voi_lut
     try:
         return _build_gsps_dicom_bytes(
+            voi_lut=source_voi_lut(reference_dataset) if use_source_voi else None,
             measurements=mapped_measurements,
             annotations=mapped_annotations,
             reference_dataset=reference_dataset,

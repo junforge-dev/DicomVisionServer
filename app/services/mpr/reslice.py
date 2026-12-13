@@ -83,5 +83,8 @@ def reslice_plane(
         boundary_mode="constant" if boundary_mode == "constant" else "nearest",
         boundary_cval=float(boundary_cval),
         ignore_invalid=ignore_invalid,
+        # Quantitative MPR preserves missing source neighborhoods; CPR uses
+        # the kernel's finite-neighbor interpolation for its curved reference.
+        renormalize_missing=False,
     )
     return np.asarray(sampled.pixels, dtype=np.float32)

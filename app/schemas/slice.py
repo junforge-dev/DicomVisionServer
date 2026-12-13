@@ -88,6 +88,40 @@ class SliceGeometry(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class PlanarSliceGeometry(SliceGeometry):
+    kind: Literal["planar"] = "planar"
+    pixel_to_patient: Matrix4 = Field(alias="pixelToPatient")
+    patient_to_pixel: Matrix4 = Field(alias="patientToPixel")
+    spacing: tuple[float, float]
+
+
+class UnreferencedSliceGeometry(SliceGeometry):
+    kind: Literal["unreferenced"] = "unreferenced"
+    source_frame_id: str = Field(alias="sourceFrameId", min_length=1)
+    pixel_to_patient: None = Field(default=None, alias="pixelToPatient")
+    patient_to_pixel: None = Field(default=None, alias="patientToPixel")
+
+
+class CurvedSliceGeometry(SliceGeometry):
+    kind: Literal["curved"] = "curved"
+    pixel_to_patient: None = Field(default=None, alias="pixelToPatient")
+    patient_to_pixel: None = Field(default=None, alias="patientToPixel")
+    path_id: str = Field(alias="pathId", min_length=1)
+    path_revision: int = Field(alias="pathRevision", ge=1)
+    centers: list[tuple[float, float, float]]
+    laterals: list[tuple[float, float, float]]
+    distances_mm: list[float] = Field(alias="distancesMm")
+    offsets_mm: list[float] = Field(alias="offsetsMm")
+
+
+def frame_geometry(plane: SliceGeometry, frame_id: str):
+    if isinstance(plane, CurvedSliceGeometry):
+        return plane
+    if plane.pixel_to_patient is None:
+        return UnreferencedSliceGeometry(**plane.model_dump(), sourceFrameId=frame_id)
+    return PlanarSliceGeometry(**plane.model_dump())
+
+
 class SliceLayer(BaseModel):
     key: Literal["image", "ct", "pet"]
     dtype: Literal["float32", "uint8"]
@@ -108,7 +142,7 @@ class SliceFrameHeader(BaseModel):
     frame_id: str = Field(alias="frameId")
     data_version: str = Field(alias="dataVersion")
     byte_order: Literal["little"] = Field(default="little", alias="byteOrder")
-    geometry: SliceGeometry
+    geometry: PlanarSliceGeometry | CurvedSliceGeometry | UnreferencedSliceGeometry
     layers: list[SliceLayer]
     metadata: dict[str, Any]
 

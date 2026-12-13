@@ -13,7 +13,8 @@ from app.schemas.view import QaStackSliceIdentity
 from app.services.qa_source import qa_source_fingerprint
 from app.services.ramp_qa import measure_ramp
 from app.services.measurement_geometry import freeform_pixel_boundary
-from app.services.mr_display import is_mr, scalar_unit, without_padding
+from app.services.mr_display import is_mr, scalar_unit
+from app.services.series_references import current_presentation_states
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -36,59 +37,31 @@ class ViewerInteractionMixin:
         self,
         view: ViewRecord,
         series: SeriesRecord | None,
-        *,
-        instance=None,
-        slice_index: int | None = None,
-        mpr_revision: int | None = None,
-        fusion_revision: int | None = None,
-        secondary_series_id: str | None = None,
     ) -> tuple[str, str]:
-        series_id = getattr(series, "series_id", None) or getattr(view, "series_id", "")
-        series_uid = getattr(series, "series_instance_uid", None) or ""
-        instances = tuple(getattr(series, "instances", ()) or ())
-        resolved_index = int(getattr(view, "current_index", 0) if slice_index is None else slice_index)
-        active_instance = instance
-        if active_instance is None and 0 <= resolved_index < len(instances):
-            active_instance = instances[resolved_index]
-        instance_identity = (
-            getattr(active_instance, "instance_key", None)
-            or getattr(active_instance, "sop_instance_uid", None)
-            or str(resolved_index)
-        )
-        group = getattr(view, "view_group", None)
-        view_type = str(getattr(view, "view_type", "")).upper()
-        is_mpr = view_type in {"MPR", "AX", "COR", "SAG"}
-        is_fusion = group is not None and getattr(group, "group_type", "") == "fusion"
-        if mpr_revision is None and is_mpr and group is not None:
-            mpr_revision = getattr(group, "mpr_revision", None)
-        if fusion_revision is None and is_fusion:
-            fusion_revision = getattr(group, "fusion_revision", None)
-        if secondary_series_id is None and is_fusion:
-            secondary_series_id = getattr(group, "fusion_pet_series_id", None)
-        data_seed = "|".join(
-            [
-                str(series_id),
-                str(series_uid),
-                str(len(instances)),
-                str(secondary_series_id or ""),
-                str(getattr(instances[0], "instance_key", "") if instances else ""),
-                str(getattr(instances[-1], "instance_key", "") if instances else ""),
-            ]
-        )
-        data_version = hashlib.sha256(data_seed.encode("utf-8")).hexdigest()[:24]
-        frame_seed = "|".join(
-            [
-                str(getattr(view, "view_id", "")),
-                str(getattr(view, "view_type", "")),
-                str(resolved_index),
-                str(instance_identity),
-                str(getattr(view, "phase_index", "")),
-                str("" if mpr_revision is None else mpr_revision),
-                str("" if fusion_revision is None else fusion_revision),
-                data_version,
-            ]
-        )
-        frame_id = hashlib.sha256(frame_seed.encode("utf-8")).hexdigest()[:24]
+        group = view.view_group
+        is_mpr = self._is_mpr_view_type(view.view_type)
+        is_fusion = group is not None and group.group_type == "fusion"
+        data_version = self._build_series_volume_cache_key(series) if series is not None else ""
+        if is_fusion:
+            _, ct, pet = self._resolve_fusion_group_series(view)
+            data_version += ":" + self._build_series_volume_cache_key(ct) + ":" + self._build_series_volume_cache_key(pet)
+
+        if is_mpr:
+            # COR/SAG are planes through the shared cursor, not stack instance indices.
+            viewport = self._resolve_mpr_viewport(view)
+            indices = (view.mpr_axial_index, view.mpr_coronal_index, view.mpr_sagittal_index)
+            plane = (viewport, indices, self._get_mpr_revision(group), getattr(group, "mpr_sampling_revision", None))
+        elif is_fusion:
+            plane = (view.fusion_pane_role, group.fusion_axial_index, group.fusion_revision, group.fusion_pet_unit)
+        else:
+            plane = (view.current_index, view.pet_unit)
+
+        # Hover coordinates are normalized to the presented canvas. A pan, flip,
+        # fit, or resize can change the source pixel under the same pointer.
+        identity = (view.view_id, view.view_type, data_version, plane, view.width, view.height,
+                    view.zoom, view.offset_x, view.offset_y, view.rotation_degrees,
+                    view.hor_flip, view.ver_flip, getattr(view, "phase_index", None))
+        frame_id = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
         return frame_id, data_version
 
     def handle_view_hover(
@@ -96,25 +69,29 @@ class ViewerInteractionMixin:
         payload: ViewHoverRequest,
         workspace_id: str | None = None,
     ) -> ViewHoverResponse:
-        view = compat.view_registry.get(payload.view_id, workspace_id=workspace_id)
-        row, col, pixel_value, value_label, value_unit = self._resolve_hover_sample_for_workspace(
-            view,
-            payload.x,
-            payload.y,
-            workspace_id=workspace_id,
-        )
+        live_view = compat.view_registry.get(payload.view_id, workspace_id=workspace_id)
+        # Render also works on a private view snapshot. Sampling a mutable live
+        # transform and identifying it afterwards can attach a new ID to old pixels.
+        view = deepcopy(live_view)
+        registration = compat.series_registry.registration_version(view.workspace_id)
         try:
             series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
-        except Exception:
+        except HTTPException:
             series = None
-        group = getattr(view, "view_group", None)
-        mpr_revision = getattr(group, "mpr_revision", None) if group is not None else None
+        group = view.view_group
+        mpr_revision = getattr(group, "mpr_revision", None)
         fusion_revision = getattr(group, "fusion_revision", None) if getattr(group, "group_type", "") == "fusion" else None
         frame_id, data_version = self._build_remote_frame_identity(view, series)
-        stale = bool(
-            (payload.frame_id and payload.frame_id != frame_id)
-            or (payload.data_version and payload.data_version != data_version)
-        )
+        stale = bool((payload.frame_id and payload.frame_id != frame_id)
+                     or (payload.data_version and payload.data_version != data_version))
+        row, col, pixel_value, value_label, value_unit = 0, 0, None, None, None
+        if not stale:
+            row, col, pixel_value, value_label, value_unit = self._resolve_hover_sample_for_workspace(
+                view, payload.x, payload.y, workspace_id=workspace_id)
+            stale = (registration is not compat.series_registry.registration_version(view.workspace_id)
+                     or (frame_id, data_version) != self._build_remote_frame_identity(live_view, series))
+            if stale:
+                row, col, pixel_value = 0, 0, None
         return ViewHoverResponse(
             viewId=view.view_id,
             row=row,
@@ -382,15 +359,23 @@ class ViewerInteractionMixin:
         target = QaStackSliceIdentity(seriesId=view.series_id,index=index,sopInstanceUid=instance.sop_instance_uid)
         if expected is not None and expected != target:
             raise HTTPException(status_code=409, detail="The requested ramp source no longer matches this view.")
-        cached = compat.dicom_cache.get(target.sop_instance_uid, instance.path)
+        # The QA identity endpoint explicitly fingerprints the file's current samples.
+        try:
+            cached = compat.dicom_cache.get(target.sop_instance_uid, instance.path)
+        except OSError as exc:
+            raise HTTPException(409, "The ramp source is unavailable; reload the series.") from exc
         ds = cached.dataset
+        identity = (("SOPInstanceUID", target.sop_instance_uid), ("SeriesInstanceUID", series.series_instance_uid),
+                    ("StudyInstanceUID", series.study_instance_uid), ("PatientID", series.patient_id))
+        if any(value and str(ds.get(tag, "")).strip() != value for tag, value in identity):
+            raise HTTPException(409, "The requested ramp source no longer matches this view.")
         spacing = self._get_stack_spacing_xy(ds)
         pixels = cached.source_pixels
         if (spacing is None or pixels.ndim != 2 or getattr(ds, "SamplesPerPixel", None) != 1
                 or getattr(ds, "PhotometricInterpretation", None) not in ("MONOCHROME1", "MONOCHROME2")):
             raise HTTPException(status_code=422, detail="Wire-ramp QA needs monochrome pixels with valid patient PixelSpacing.")
         if hasattr(ds, "PixelPaddingValue"):
-            pixels = without_padding(pixels, ds)
+            pixels = cached.numeric_pixels()
         if cached.ramp_source_fingerprint is None:
             domain = f"ramp-source-v1:{ds.PhotometricInterpretation}:{scalar_unit(ds)}:{getattr(ds, 'Units', '')}"
             cached.ramp_source_fingerprint = qa_source_fingerprint(ds, pixels, spacing, domain=domain)
@@ -449,7 +434,7 @@ class ViewerInteractionMixin:
         if sample_view.view_type == "Stack":
             instance = series.instances[sample_view.current_index]
             if instance.sop_instance_uid:
-                dataset = compat.dicom_cache.get(instance.sop_instance_uid, instance.path).dataset
+                dataset = compat.dicom_cache.get_registered(instance).dataset
         return self._water_phantom_qa_service.analyze(payload, sample_view, source_dataset=dataset)
 
     def _resolve_hover_row_col(self, view: ViewRecord, normalized_x: float, normalized_y: float) -> tuple[int, int]:
@@ -522,7 +507,7 @@ class ViewerInteractionMixin:
         instance_index = max(0, min(int(view.current_index), len(series.instances) - 1)) if series.instances else 0
         instance = series.instances[instance_index] if series.instances else None
         cached = (
-            compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+            compat.dicom_cache.get_registered(instance)
             if instance is not None and instance.sop_instance_uid
             else None
         )
@@ -539,7 +524,7 @@ class ViewerInteractionMixin:
                 self._initialize_mpr_viewport(view)
                 view.is_initialized = True
             target_viewport = self._resolve_mpr_viewport(view)
-            source_pixels, _, _ = self._extract_mpr_plane(view, volume, target_viewport)
+            source_pixels, _, _ = self._extract_mpr_plane(view, volume, target_viewport, ignore_invalid=True)
             if pet_display is not None:
                 return source_pixels, dataset, modality, "PET", pet_display.unit_label
         elif self._is_pet_series(series):
@@ -553,7 +538,8 @@ class ViewerInteractionMixin:
             source_pixels = np.asarray(pet_display.volume[index], dtype=np.float32)
             return source_pixels, dataset, modality, "PET", pet_display.unit_label
         elif cached is not None:
-            source_pixels = cached.source_pixels
+            source_pixels = (cached.numeric_pixels()
+                             if hasattr(dataset, "PixelPaddingValue") and cached.source_pixels.ndim == 2 else cached.source_pixels)
         else:
             source_pixels = np.empty((0, 0), dtype=np.float32)
 
@@ -624,7 +610,7 @@ class ViewerInteractionMixin:
         instance = series.instances[view.current_index]
         if not instance.sop_instance_uid:
             return (0, 0)
-        cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = compat.dicom_cache.get_registered(instance)
         return (int(cached.source_pixels.shape[1]), int(cached.source_pixels.shape[0]))
 
     def _resolve_normalized_point_to_image_point(
@@ -659,7 +645,7 @@ class ViewerInteractionMixin:
                 requested_unit = view.view_group.pet_unit if view.view_group is not None else view.pet_unit
                 volume = self._build_fusion_pet_display_volume(series, volume, requested_unit).volume
             target_viewport = self._resolve_mpr_viewport(view)
-            plane_pixels, current_index, _ = self._extract_mpr_plane(view, volume, target_viewport)
+            plane_pixels, current_index, _ = self._extract_mpr_plane(view, volume, target_viewport, ignore_invalid=True)
             pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
             # An identity fallback plane is a display grid, not millimeter calibration.
             transform = self._get_series_patient_transform(series)
@@ -675,10 +661,10 @@ class ViewerInteractionMixin:
         instance = series.instances[view.current_index]
         if not instance.sop_instance_uid:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
-        cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = compat.dicom_cache.get_registered(instance)
         source_pixels = cached.source_pixels
-        if is_mr(cached.dataset) or (instance.ct_hu_supported and hasattr(cached.dataset, "PixelPaddingValue")):
-            source_pixels = without_padding(source_pixels, cached.dataset)
+        if source_pixels.ndim == 2 and (is_mr(cached.dataset) or hasattr(cached.dataset, "PixelPaddingValue")):
+            source_pixels = cached.numeric_pixels()
         if self._is_pet_series(series):
             pet_display = self._build_fusion_pet_display_volume(
                 series,
@@ -1285,7 +1271,7 @@ class ViewerInteractionMixin:
         if sop_uid in getattr(series, "ambiguous_sop_instance_uids", ()):
             return ()
 
-        presentation_states = series.presentation_states_by_sop_uid.get(sop_uid, [])
+        presentation_states = current_presentation_states(series, sop_uid)
         return tuple(
             measurement
             for presentation_state in presentation_states
@@ -1303,7 +1289,7 @@ class ViewerInteractionMixin:
         if sop_uid in getattr(series, "ambiguous_sop_instance_uids", ()):
             return ()
 
-        presentation_states = series.presentation_states_by_sop_uid.get(sop_uid, [])
+        presentation_states = current_presentation_states(series, sop_uid)
         return tuple(
             annotation
             for presentation_state in presentation_states

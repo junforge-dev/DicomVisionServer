@@ -10,6 +10,7 @@ import pytest
 from app.models.segmentation import SegmentationValidationError, SourceKey, SourceSnapshot
 from app.services.local_ai import nodules
 from app.services.segmentation.nrrd import NrrdVolume, write_nrrd
+from tests.support.worker_slot import isolated_worker_slot
 
 
 def snapshot(data, affine=None, padding=()):
@@ -45,7 +46,7 @@ def test_fill_padding_only_on_exchange_copy():
 
 
 @pytest.mark.parametrize('position', [None,[0,0,0],[45,22,43]])
-def test_nodule_probe_requires_a_localized_phantom_detection(monkeypatch,position):
+def test_nodule_probe_requires_a_localized_phantom_detection(monkeypatch,position,isolated_worker_slot):
     def fake(source, **kw):
         assert source.hu_zyx[43,22,45] == 50 and source.hu_zyx[0,0,0] == -850
         assert kw['python']==Path('/staged/python') and kw['bundle']==Path('/staged/models')

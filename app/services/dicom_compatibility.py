@@ -1,7 +1,10 @@
 from dataclasses import dataclass
 
-from app.models.viewer import InstanceRecord, SeriesRecord
 import numpy as np
+from isotome_core.dicom_grid import get_standardized_axis_mapping, standardized_stack_affine
+from isotome_core.pet_grid import plan_pet_grid
+
+from app.models.viewer import InstanceRecord, SeriesRecord
 
 from app.schemas.dicom import DicomCompatibilityIssue, DicomCompatibilitySeverity, SeriesViewCapability
 
@@ -40,11 +43,11 @@ def _normalized_orientation(value: object) -> tuple[np.ndarray, np.ndarray, np.n
     column = orientation[3:]
     row_norm = float(np.linalg.norm(row))
     column_norm = float(np.linalg.norm(column))
-    if row_norm <= 1e-6 or column_norm <= 1e-6:
+    if not np.isclose(row_norm, 1.0, atol=1e-4) or not np.isclose(column_norm, 1.0, atol=1e-4):
         return None
     row /= row_norm
     column /= column_norm
-    if abs(float(np.dot(row, column))) > 1e-3:
+    if abs(float(np.dot(row, column))) > 1e-4:
         return None
     normal = np.cross(row, column)
     normal_norm = float(np.linalg.norm(normal))
@@ -60,7 +63,7 @@ def _normalized_pixel_spacing(value: object) -> np.ndarray | None:
     return np.abs(spacing)
 
 
-def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> SeriesVolumeCompatibility:
+def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modality: str = "") -> SeriesVolumeCompatibility:
     mr_error = next((item.mr_image_error for item in instances if item.mr_image_error), None)
     if mr_error:
         return SeriesVolumeCompatibility(False, "unsupported-mr-pixels", mr_error)
@@ -70,7 +73,7 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
     if len(signatures) > 1:
         return SeriesVolumeCompatibility(False, "mixed-mr-acquisition",
             "MR slices have different echo, timing, diffusion, component, or reference-space metadata. Select a homogeneous acquisition before MPR or 3D.")
-    if any((instance.number_of_frames or 1) > 1 for instance in instances):
+    if any(instance.requires_frame_decoding for instance in instances):
         return SeriesVolumeCompatibility(
             supported=False,
             blocked_code="multiframe-unsupported",
@@ -85,6 +88,12 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
             blocked_code="insufficient-slices",
             blocked_reason="MPR, 3D, and 4D require at least two image slices.",
         )
+
+    if any((item.samples_per_pixel or 1) != 1 or
+           (item.photometric_interpretation or "").upper() not in {"", "MONOCHROME1", "MONOCHROME2"}
+           for item in instances):
+        return SeriesVolumeCompatibility(False, "non-scalar-volume",
+            "Volume reconstruction requires scalar monochrome slices. Use Stack or Montage for color images.")
 
     dimensions = {(instance.rows, instance.columns) for instance in instances}
     if any(
@@ -144,8 +153,14 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
         )
     reference_row, reference_column, reference_normal = reference_axes
 
-    projections: list[float] = []
-    for instance in instances:
+    reference = instances[0]
+    # Even a small angular or spacing change can displace a distant pixel by
+    # millimetres. Compare all in-plane corners in physical coordinates.
+    ref_col_extent = reference_row * reference_spacing[1] * (reference.columns - 1)
+    ref_row_extent = reference_column * reference_spacing[0] * (reference.rows - 1)
+    pet = modality.upper() in {"PET", "PT"}
+    positions = []
+    for instance, pixel_spacing in zip(instances, pixel_spacings):
         axes = _normalized_orientation(instance.image_orientation_patient)
         position = _finite_vector(instance.image_position_patient, 3)
         if axes is None or position is None:
@@ -155,8 +170,16 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
                 blocked_reason="The series contains invalid orientation or position coordinates.",
             )
         row, column, normal = axes
+        if pet and (not np.allclose(instance.image_orientation_patient, reference.image_orientation_patient,
+                                    rtol=1e-4, atol=1e-5) or not np.allclose(pixel_spacing, reference_spacing,
+                                                                           rtol=1e-4, atol=1e-5)):
+            return SeriesVolumeCompatibility(False, "mixed-pet-plane-geometry",
+                "PET reconstruction requires parallel source planes with consistent in-plane sampling.")
+        col_error = row * pixel_spacing[1] * (instance.columns - 1) - ref_col_extent
+        row_error = column * pixel_spacing[0] * (instance.rows - 1) - ref_row_extent
         if (
-            float(np.dot(row, reference_row)) < 0.999
+            max(np.linalg.norm(delta) for delta in (col_error, row_error, col_error + row_error)) > 0.1
+            or float(np.dot(row, reference_row)) < 0.999
             or float(np.dot(column, reference_column)) < 0.999
             or float(np.dot(normal, reference_normal)) < 0.999
         ):
@@ -165,10 +188,33 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
                 blocked_code="mixed-slice-orientations",
                 blocked_reason="The series contains mixed in-plane or slice orientations and requires resampling before volume display.",
             )
-        projections.append(float(np.dot(position, reference_normal)))
+        positions.append(position)
 
-    projections.sort()
-    spacing = np.diff(np.asarray(projections, dtype=np.float64))
+    if pet:
+        units = {instance.pet_quantification.source_units for instance in instances
+                 if instance.pet_quantification is not None}
+        if len(units) > 1:
+            return SeriesVolumeCompatibility(False, "mixed-pet-source-units",
+                "PET reconstruction requires the same source units on all frames.")
+        try:
+            plan = plan_pet_grid(reference.image_orientation_patient, positions)
+        except ValueError:
+            return SeriesVolumeCompatibility(False, "irregular-pet-grid",
+                "PET source positions exceed the supported parallel-plane spacing or alignment tolerance.")
+        frames = {item.frame_of_reference_uid for item in instances}
+        if len(frames) != 1 or (plan.requires_resampling and not reference.frame_of_reference_uid):
+            return SeriesVolumeCompatibility(False, "mixed-pet-reference",
+                "PET resampling requires a common frame of reference.")
+        return SeriesVolumeCompatibility(supported=True)
+
+    if len({item.frame_of_reference_uid for item in instances}) > 1:
+        return SeriesVolumeCompatibility(False, "mixed-frame-of-reference",
+            "Volume reconstruction requires slices in a common frame of reference.")
+
+    ordered = np.asarray(positions)
+    ordered = ordered[np.argsort(ordered @ reference_normal)]
+    projections = ordered @ reference_normal
+    spacing = np.diff(projections)
     if spacing.size and bool(np.any(spacing <= 1e-3)):
         return SeriesVolumeCompatibility(
             supported=False,
@@ -184,11 +230,24 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord]) -> Serie
                 blocked_code="irregular-slice-spacing",
                 blocked_reason="The series contains irregular slice spacing and requires resampling before volume display.",
             )
+    # Keep capabilities, volume transfer and numeric MPR on the same affine.
+    # A constant lateral step is a representable gantry shear. Intermediate
+    # IPPs must lie on the line between the first and last slice origins.
+    mapping = get_standardized_axis_mapping(np.concatenate((reference_row, reference_column)))
+    native_shape = (len(ordered), reference.rows, reference.columns)
+    if mapping is None or standardized_stack_affine(mapping, ordered, tuple(reference_spacing), native_shape, 0.) is None:
+        step = (projections[-1] - projections[0]) / (len(ordered) - 1)
+        expected = projections[0] + np.arange(len(ordered)) * step
+        if np.max(np.abs(projections - expected)) > max(0.1, 0.05 * step):
+            return SeriesVolumeCompatibility(False, "irregular-slice-spacing",
+                "The series contains irregular slice spacing and requires resampling before volume display.")
+        return SeriesVolumeCompatibility(False, "non-affine-slice-positions",
+            "The slice positions do not form one affine grid. Use the native stack or resample before volume display.")
     return SeriesVolumeCompatibility(supported=True)
 
 
 def get_series_volume_compatibility(series: SeriesRecord) -> SeriesVolumeCompatibility:
-    return get_instances_volume_compatibility(series.instances)
+    return get_instances_volume_compatibility(series.instances, modality=series.modality)
 
 
 def get_series_volume_block_reason(series: SeriesRecord) -> str | None:
@@ -198,7 +257,7 @@ def get_series_volume_block_reason(series: SeriesRecord) -> str | None:
 def build_series_view_capabilities(series: SeriesRecord) -> dict[str, SeriesViewCapability]:
     multiframe_reason = (
         "Enhanced or multi-frame DICOM is not supported yet."
-        if any((instance.number_of_frames or 1) > 1 for instance in series.instances)
+        if any(instance.requires_frame_decoding for instance in series.instances)
         else None
     )
     volume_capability = get_series_volume_compatibility(series).to_view_capability()
@@ -334,7 +393,7 @@ def build_dicom_compatibility_issues(series: SeriesRecord) -> list[DicomCompatib
         )
 
     multi_frame_instances = [
-        instance for instance in instances if instance.number_of_frames is not None and instance.number_of_frames > 1
+        instance for instance in instances if instance.requires_frame_decoding
     ]
     add_issue(
         "multiframe-unsupported",

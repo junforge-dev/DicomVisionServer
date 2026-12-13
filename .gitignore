@@ -12,5 +12,8 @@ tmp_pytest_basetemp/
 dist/
 build/
 *.png
+!docs/validation/isotome-migration-20261212/*.png
 *.jpg
 *.jpeg
+/generated-demo/
+/sample-data/

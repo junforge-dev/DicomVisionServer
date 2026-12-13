@@ -10,7 +10,7 @@ primary_region = "nrt"
   APP_PORT = "8000"
   CORS_ORIGINS = "[\"*\"]"
   LOG_LEVEL = "INFO"
-  WEB_SAMPLE_DICOM_PATH = "/app/sample-data/test"
+  WEB_SAMPLE_DICOM_PATH = "/app/generated-demo"
 
 [processes]
   app = "uvicorn app.main:app --host 0.0.0.0 --port 8000"

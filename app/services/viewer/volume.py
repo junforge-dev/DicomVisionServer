@@ -72,6 +72,7 @@ class ViewerVolumeMixin:
         scale_fast_preview_canvas: bool = True,
         volume_token: str | None = None,
         is_pet: bool = False,
+        model_to_patient: tuple[float, ...] | None = None,
     ) -> VolumeRenderRequest:
         """Build the shared VTK request payload used by 3D render and drag paths."""
 
@@ -106,6 +107,7 @@ class ViewerVolumeMixin:
             fast_preview=fast_preview,
             volume_token=volume_token,
             is_pet=is_pet,
+            model_to_patient=model_to_patient,
         )
 
     @staticmethod
@@ -133,6 +135,7 @@ class ViewerVolumeMixin:
         fast_preview: bool,
         volume_token: str | None = None,
         progress_callback: ViewRenderProgressCallback | None = None,
+        model_to_patient: tuple[float, ...] | None = None,
     ) -> SurfaceRenderRequest:
         """Build the shared VTK request payload used by 3D surface render and drag paths."""
 
@@ -147,6 +150,7 @@ class ViewerVolumeMixin:
             offset_y=float(view.offset_y),
             rotation_quaternion=tuple(float(value) for value in view.rotation_quaternion),
             surface_config=view.surface_render_config,
+            model_to_patient=model_to_patient,
             fast_preview=fast_preview,
             volume_token=volume_token,
             progress_callback=progress_callback,
@@ -636,6 +640,8 @@ class ViewerVolumeMixin:
             volume_token = f"{volume_token}:pet:{pet_display.unit}:{pet_display.scale:.12g}:{pet_display.offset:.12g}"
 
         spacing_xyz = self._get_3d_spacing_xyz(series)
+        transform = self._get_series_patient_transform(series)
+        model_to_patient = transform.vtk_model_to_patient(spacing_xyz) if transform is not None else None
         render_volume, render_volume_token = self._prepare_3d_render_volume(
             view,
             series,
@@ -662,6 +668,7 @@ class ViewerVolumeMixin:
                 view,
                 volume=render_volume,
                 spacing_xyz=spacing_xyz,
+                model_to_patient=model_to_patient,
                 fast_preview=fast_preview,
                 volume_token=render_volume_token,
                 progress_callback=progress_callback,
@@ -692,6 +699,7 @@ class ViewerVolumeMixin:
                 view,
                 volume=render_volume,
                 spacing_xyz=spacing_xyz,
+                model_to_patient=model_to_patient,
                 fast_preview=fast_preview,
                 scale_fast_preview_canvas=not fast_preview_full_resolution,
                 volume_token=render_volume_token,

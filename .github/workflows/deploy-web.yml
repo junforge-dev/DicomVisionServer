@@ -12,7 +12,7 @@ jobs:
       - name: Checkout client
         uses: actions/checkout@v4
         with:
-          repository: l5769389/DicomVisionClient
+          repository: junforge-dev/DicomVisionClient
           ref: main
           path: DicomVisionClient
 
@@ -21,7 +21,21 @@ jobs:
         with:
           path: DicomVisionServer
 
+      - name: Check the paired web versions
+        id: pair
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, pathlib, tomllib
+          client = json.loads(pathlib.Path("DicomVisionClient/package.json").read_text())["version"]
+          server = tomllib.loads(pathlib.Path("DicomVisionServer/pyproject.toml").read_text())["project"]["version"]
+          if client != server:
+              print(f"::notice::Waiting for matching versions. Client {client}, Server {server}.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"ready={str(client == server).lower()}", file=output)
+          PYTHON
+
       - name: Deploy on server
+        if: steps.pair.outputs.ready == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.JDCLOUD_DEPLOY_HOST || '111.228.1.213' }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'root' }}

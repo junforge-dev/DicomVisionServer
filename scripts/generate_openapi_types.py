@@ -167,9 +167,10 @@ def _body_type(writer: TypeScriptSchemaWriter, body: dict[str, Any] | None, *, b
     schema = media.get("application/json", {}).get("schema")
     if schema:
         return writer.type_for_schema(schema)
-    binary_schema = media.get("application/octet-stream", {}).get("schema", {})
-    if binary_schema.get("type") == "string" and binary_schema.get("format") == "binary":
-        return binary
+    for media_type in ("application/octet-stream", "application/dicom"):
+        binary_schema = media.get(media_type, {}).get("schema", {})
+        if binary_schema.get("type") == "string" and binary_schema.get("format") == "binary":
+            return binary
     return missing
 
 

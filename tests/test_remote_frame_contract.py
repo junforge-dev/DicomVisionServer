@@ -70,3 +70,59 @@ def test_remote_frame_identity_and_hover_staleness(monkeypatch) -> None:
         ViewHoverRequest(viewId="v1", x=0.5, y=0.5, frameId=frame1, dataVersion="outdated-version"),
     )
     assert stale_version.stale is True
+
+
+def test_presented_mpr_and_stack_hover_follow_actual_plane_and_transform(tmp_path, monkeypatch):
+    import numpy as np
+    from app.schemas.dicom import LoadFolderRequest
+    from app.schemas.view import ViewCreateRequest
+    from tests.support.dicom_phantoms import write_ct_series
+
+    z, y, x = np.indices((5, 16, 16))
+    write_ct_series(tmp_path, 100 * z + 2 * y + x)
+    service = ViewerService()
+    sid = compat.series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_id
+    for kind in ('Stack', 'AX', 'COR', 'SAG'):
+        created = compat.view_registry.create(ViewCreateRequest(seriesId=sid, viewType=kind, viewGroupKey='hover'))
+        view = compat.view_registry.get(created.view_id)
+        view.width = view.height = 256
+        frame = service.render_view_by_id(view.view_id, image_format='png').meta
+        request = ViewHoverRequest(viewId=view.view_id, x=.5, y=.5, frameId=frame.frame_id, dataVersion=frame.data_version)
+        assert not service.handle_view_hover(request).stale
+        assert frame.data_version == service._build_series_volume_cache_key(compat.series_registry.get(sid))
+        if kind == 'Stack':
+            view.offset_x += 48
+            assert service.handle_view_hover(request).stale
+            view.offset_x -= 48
+            sample = service._resolve_hover_sample_for_workspace
+            def sample_during_pan(snapshot, *args, **kwargs):
+                view.offset_x += 48
+                assert snapshot.offset_x == 0
+                return sample(snapshot, *args, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(service, '_resolve_hover_sample_for_workspace', sample_during_pan)
+                delayed = service.handle_view_hover(request)
+                assert delayed.stale and delayed.pixel_value is None
+
+
+
+def test_remote_hover_omits_marked_mr_padding(tmp_path):
+    import numpy as np
+    from app.schemas.dicom import LoadFolderRequest
+    from app.schemas.view import ViewCreateRequest
+    from tests.support.dicom_phantoms import write_mr_series
+
+    values = np.full((3, 16, 16), -32768)
+    values[:, :4, :4] = np.arange(16).reshape((4, 4))
+    write_mr_series(tmp_path, values, padding=-32768, photometric='MONOCHROME1')
+    service = ViewerService()
+    sid = compat.series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_id
+    for kind in ('Stack', 'AX'):
+        created = compat.view_registry.create(ViewCreateRequest(seriesId=sid, viewType=kind))
+        view = compat.view_registry.get(created.view_id)
+        view.width = view.height = 256
+        frame = service.render_view_by_id(view.view_id, image_format='png').meta
+        request = ViewHoverRequest(viewId=view.view_id, x=.5, y=.5, frameId=frame.frame_id, dataVersion=frame.data_version)
+        sample = service.handle_view_hover(request)
+        assert not sample.stale
+        assert sample.pixel_value is None and sample.display_text is None

@@ -46,6 +46,7 @@ class VolumeRenderRequest:
     fast_preview: bool = False
     volume_token: str | None = None
     is_pet: bool = False
+    model_to_patient: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -63,3 +64,4 @@ class SurfaceRenderRequest:
     fast_preview: bool = False
     volume_token: str | None = None
     progress_callback: Callable[[dict[str, object]], None] | None = None
+    model_to_patient: tuple[float, ...] | None = None

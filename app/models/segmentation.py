@@ -55,6 +55,8 @@ class SourceSnapshot:
     frames: tuple[SourceFrame, ...]
     source_leases: tuple[UploadLease, ...] = field(repr=False, compare=False)
     padding_hu_ranges: tuple[tuple[float, float] | None, ...] = ()
+    # Exact stored-domain padding for planes where float32 HU cannot identify it.
+    stored_padding_planes: Mapping[int, bytes] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # A readonly owning ndarray can be made writable again. A bytes buffer cannot.
@@ -71,6 +73,18 @@ class SourceSnapshot:
         )):
             raise SegmentationValidationError("invalid-padding", "Padding ranges must match the immutable source frames.")
         object.__setattr__(self, "padding_hu_ranges", ranges)
+        planes = dict(self.stored_padding_planes)
+        if planes:
+            depth, height, width = self.hu_zyx.shape
+            packed_bytes = height * ((width + 7) // 8)
+            if any(type(k) is not int or not 0 <= k < depth or
+                   not isinstance(data, bytes) or len(data) != packed_bytes for k, data in planes.items()):
+                raise SegmentationValidationError("invalid-padding", "Stored padding must match the immutable source grid.")
+        object.__setattr__(self, "stored_padding_planes", MappingProxyType(planes))
+
+    @property
+    def pixel_bytes(self) -> int:
+        return self.hu_zyx.nbytes + sum(map(len, self.stored_padding_planes.values()))
 
 
 MAX_MASK_BYTES = 512 * 1024 * 1024

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 """View initialization, reset, PET, and shared state handling."""
 
+from app.services.pet_quantification import shared_pet_quantification_context
 from app.services.viewer.shared import *  # noqa: F403
+from app.services.mr_display import finite_pixel_range
 from app.services.four_d_service import PHASE_GEOMETRY_REQUIRED, compatible_phase_geometry
 
 
@@ -102,13 +104,14 @@ class ViewerStateMixin:
         if not instance.sop_instance_uid:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
 
-        cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = compat.dicom_cache.get_registered(instance)
         image_height, image_width = cached.source_pixels.shape[:2]
         view.zoom = self._calculate_stack_fit_zoom_for_size(view, series, cached=cached)
         view.offset_x = 0.0
         view.offset_y = 0.0
         view.rotation_degrees = 0
         view.pseudocolor_preset = DEFAULT_PSEUDOCOLOR_PRESET
+        view.prefer_voi_lut = True
         view.window_width = cached.window_width or self._derive_default_window_width(cached)
         view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
         self._reset_drag_state(view)
@@ -138,7 +141,7 @@ class ViewerStateMixin:
             instance = series.instances[current_index]
             if not instance.sop_instance_uid:
                 return 1.0
-            cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+            cached = compat.dicom_cache.get_registered(instance)
 
         image_height, image_width = cached.source_pixels.shape[:2]
         pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(
@@ -219,7 +222,7 @@ class ViewerStateMixin:
                 source_kind="native",
             )
             window_width, window_center = self._derive_default_pet_window_for_display_volume(display)
-            _auto_low, auto_high = derive_pet_auto_range(display.volume, display.unit)
+            _auto_low, auto_high = display.auto_range
             control_window_max = derive_pet_control_range_max(auto_high, display.unit)
             pet_info = self._build_pet_info(
                 series,
@@ -253,6 +256,7 @@ class ViewerStateMixin:
         return MontageDisplayConfigResponse(
             seriesId=series.series_id,
             modality=str(series.modality or ""),
+            sourceVoiLut=getattr(cached, "voi_lut", None) is not None,
             windowInfo=WindowInfo(ww=window_width, wl=window_center),
         )
 
@@ -285,7 +289,7 @@ class ViewerStateMixin:
             view.pending_pet_pseudocolor_preset or PET_STANDALONE_PSEUDOCOLOR_PRESET
         )
         view.pending_pet_pseudocolor_preset = None
-        auto_low, auto_high = derive_pet_auto_range(pet_display.volume, pet_display.unit)
+        auto_low, auto_high = pet_display.auto_range
         view.window_width = auto_high - auto_low
         view.window_center = (auto_high + auto_low) / 2.0
         view.pet_control_window_max = derive_pet_control_range_max(auto_high, pet_display.unit)
@@ -399,7 +403,7 @@ class ViewerStateMixin:
         else:
             view.window_width, view.window_center = existing_pet_window
         if pet_display is not None and view.view_group is not None:
-            _auto_low, auto_high = derive_pet_auto_range(pet_display.volume, pet_display.unit)
+            _auto_low, auto_high = pet_display.auto_range
             if view.view_group.pet_control_window_max is None:
                 view.view_group.pet_control_window_max = derive_pet_control_range_max(
                     auto_high,
@@ -448,6 +452,8 @@ class ViewerStateMixin:
         cross_series = source_series.series_id != target_series.series_id
         if cross_series and (
             not source_series.study_instance_uid or source_series.study_instance_uid != target_series.study_instance_uid
+            or source_series.patient_id != target_series.patient_id
+            or source_series.patient_id_issuer != target_series.patient_id_issuer
             or not compatible_phase_geometry((source_series.instances, target_series.instances))
         ):
             raise HTTPException(status_code=422, detail=PHASE_GEOMETRY_REQUIRED)
@@ -513,12 +519,11 @@ class ViewerStateMixin:
         if pet_display is not None:
             view.window_width, view.window_center = self._derive_default_pet_window_for_display_volume(pet_display)
         elif first_instance is not None and first_instance.sop_instance_uid:
-            cached = compat.dicom_cache.get(first_instance.sop_instance_uid, first_instance.path)
+            cached = compat.dicom_cache.get_registered(first_instance)
             view.window_width = cached.window_width or self._derive_default_window_width(cached)
-            view.window_center = cached.window_center or self._derive_default_window_center(cached)
+            view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
         else:
-            pixel_min = float(np.min(volume))
-            pixel_max = float(np.max(volume))
+            pixel_min, pixel_max = finite_pixel_range(volume)
             view.window_width = max(WINDOW_WIDTH_MIN, pixel_max - pixel_min)
             view.window_center = (pixel_max + pixel_min) / 2.0
 
@@ -707,38 +712,32 @@ class ViewerStateMixin:
             volume_cache_key,
             source_kind,
             actual_unit,
-            round(float(mapping.scale), 12),
-            round(float(mapping.offset), 12),
+            mapping.scale,
+            mapping.offset,
         )
         with self._cache_index_lock:
-            display_volume = self._pet_display_volume_cache.get(display_cache_key)
-            if display_volume is not None:
+            display = self._pet_display_volume_cache.get(display_cache_key)
+            if display is not None:
                 self._pet_display_volume_cache.move_to_end(display_cache_key)
-            else:
-                display_volume = apply_pet_mapping(pet_volume, mapping)
-                display_bytes = int(display_volume.nbytes)
-                if display_bytes <= PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
-                    self._pet_display_volume_cache[display_cache_key] = display_volume
-                    self._pet_display_volume_cache_bytes += display_bytes
-                    while (
-                        self._pet_display_volume_cache_bytes > PET_DISPLAY_VOLUME_CACHE_MAX_BYTES
-                        and self._pet_display_volume_cache
-                    ):
-                        _, evicted = self._pet_display_volume_cache.popitem(last=False)
-                        self._pet_display_volume_cache_bytes = max(
-                            0,
-                            self._pet_display_volume_cache_bytes - int(evicted.nbytes),
-                        )
-        source_units = str(getattr(cached.dataset, "Units", "") or "").strip() if cached is not None else None
-        return FusionPetDisplayVolume(
-            volume=display_volume,
-            unit=actual_unit,
-            unit_label=actual_label,
-            source_units=source_units or None,
-            scale=float(mapping.scale),
-            offset=float(mapping.offset),
-            context=context,
-        )
+                return display
+            source_units = str(getattr(cached.dataset, "Units", "") or "").strip() if cached is not None else None
+            display = FusionPetDisplayVolume(
+                volume=apply_pet_mapping(pet_volume, mapping),
+                unit=actual_unit,
+                unit_label=actual_label,
+                source_units=source_units or None,
+                scale=float(mapping.scale),
+                offset=float(mapping.offset),
+                context=context,
+            )
+            display_bytes = int(display.volume.nbytes)
+            if display_bytes <= PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
+                self._pet_display_volume_cache[display_cache_key] = display
+                self._pet_display_volume_cache_bytes += display_bytes
+                while self._pet_display_volume_cache_bytes > PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
+                    _, evicted = self._pet_display_volume_cache.popitem(last=False)
+                    self._pet_display_volume_cache_bytes -= int(evicted.volume.nbytes)
+            return display
 
     def _resolve_pet_display_mapping(
         self,
@@ -753,11 +752,33 @@ class ViewerStateMixin:
         volume_cache_key = self._build_series_volume_cache_key(pet_series)
         with self._cache_index_lock:
             context = self._pet_quantification_context_cache.get(volume_cache_key)
-            if context is None:
-                references = {getattr(instance, "pet_start_reference", None) for instance in pet_series.instances}
-                reference = next(iter(references), None) if len(references) <= 1 else ""
-                context = build_pet_quantification_context(dataset, series_reference=reference)
-                self._pet_quantification_context_cache[volume_cache_key] = context
+        if context is None:
+            references = {getattr(instance, "pet_start_reference", None) for instance in pet_series.instances}
+            reference = next(iter(references), None) if len(references) <= 1 else ""
+            base = build_pet_quantification_context(
+                dataset, series_reference=reference, stored_range=getattr(cached, "pet_stored_range", None),
+            )
+            empty_reference = (cached is not None and bool(dataset.get("RealWorldValueMappingSequence"))
+                               and cached.pet_stored_range is None)
+            frames = []
+            for instance in pet_series.instances:
+                frame_context = instance.pet_quantification
+                if instance.has_pet_rwvm:
+                    # RWVM bounds apply to *stored* samples. Ordinary PET uses its
+                    # registered metadata and needs no pixel I/O here.
+                    frame = compat.dicom_cache.get_registered(instance)
+                    if frame.pet_stored_range is None:
+                        continue
+                    frame_context = build_pet_quantification_context(
+                        frame.dataset, series_reference=reference, stored_range=frame.pet_stored_range,
+                    )
+                    if empty_reference:
+                        base, empty_reference = frame_context, False
+                if frame_context is not None:
+                    frames.append(frame_context)
+            context = shared_pet_quantification_context(base, frames)
+            with self._cache_index_lock:
+                context = self._pet_quantification_context_cache.setdefault(volume_cache_key, context)
         if context.support_status == "unsupported":
             raise HTTPException(
                 status_code=422,
@@ -782,7 +803,7 @@ class ViewerStateMixin:
         self,
         display: FusionPetDisplayVolume,
     ) -> tuple[float, float]:
-        low, high = derive_pet_auto_range(display.volume, display.unit)
+        low, high = display.auto_range
         # PET uptake values can legitimately live far below 1.0 (for example
         # low-activity BQML/SUV animal acquisitions).  The CT-wide minimum
         # window width of 1 would silently expand 0..0.8 into a different
@@ -805,7 +826,7 @@ class ViewerStateMixin:
         if context is None:
             _, cached = self._get_reference_instance_and_cache(series)
             context = build_pet_quantification_context(cached.dataset if cached is not None else None)
-        auto_low, auto_high = derive_pet_auto_range(display.volume, display.unit)
+        auto_low, auto_high = display.auto_range
         status = (
             "unsupported"
             if context.support_status == "unsupported"
@@ -911,13 +932,12 @@ class ViewerStateMixin:
     def _derive_default_window_for_volume(self, series: SeriesRecord, volume: np.ndarray) -> tuple[float, float]:
         first_instance = next((instance for instance in series.instances if instance.sop_instance_uid), None)
         if first_instance is not None and first_instance.sop_instance_uid:
-            cached = compat.dicom_cache.get(first_instance.sop_instance_uid, first_instance.path)
+            cached = compat.dicom_cache.get_registered(first_instance)
             return (
                 float(cached.window_width or self._derive_default_window_width(cached)),
-                float(cached.window_center or self._derive_default_window_center(cached)),
+                float(cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)),
             )
-        pixel_min = float(np.min(volume))
-        pixel_max = float(np.max(volume))
+        pixel_min, pixel_max = finite_pixel_range(volume)
         return (max(WINDOW_WIDTH_MIN, pixel_max - pixel_min), (pixel_min + pixel_max) / 2.0)
 
     @staticmethod
@@ -1248,7 +1268,7 @@ class ViewerStateMixin:
             group.fusion_pet_window.window_width = pet_ww
             group.fusion_pet_window.window_center = pet_wl
             group.fusion_pet_control_window_max = derive_pet_control_range_max(
-                derive_pet_auto_range(pet_display.volume, pet_display.unit)[1],
+                pet_display.auto_range[1],
                 pet_display.unit,
             )
             group.fusion_pet_pseudocolor_preset = normalize_pseudocolor_preset(
@@ -1352,7 +1372,7 @@ class ViewerStateMixin:
             group.fusion_pet_window.window_width = pet_ww
             group.fusion_pet_window.window_center = pet_wl
             group.fusion_pet_control_window_max = derive_pet_control_range_max(
-                derive_pet_auto_range(pet_display.volume, pet_display.unit)[1],
+                pet_display.auto_range[1],
                 pet_display.unit,
             )
             if role == FUSION_PANE_PET_AXIAL:
@@ -1446,7 +1466,7 @@ class ViewerStateMixin:
         instance = series.instances[current_index]
         if not instance.sop_instance_uid:
             return False
-        cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = compat.dicom_cache.get_registered(instance)
         view.zoom = self._calculate_stack_fit_zoom_for_size(view, series, cached=cached)
         self._reset_drag_state(view)
         view.is_initialized = True
@@ -1585,14 +1605,10 @@ class ViewerStateMixin:
 
     def _reset_mpr_view_window(self, view: ViewRecord, series: SeriesRecord, volume: np.ndarray) -> None:
         if str(getattr(series, "modality", None) or "").upper() == "MR":
-            from app.services.mr_display import automatic_mr_window, without_padding, MR_WINDOW_SAMPLE_LIMIT
+            from app.services.mr_display import automatic_mr_window
 
-            stride = max(1, int(np.ceil(volume.size / MR_WINDOW_SAMPLE_LIMIT)))
-            samples = []
-            for instance in series.instances:
-                cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
-                samples.append(without_padding(cached.source_pixels, cached.dataset).ravel()[::stride].copy())
-            view.window_width, view.window_center = automatic_mr_window(np.concatenate(samples))
+            # The standardized MR grid already excludes stored padding via NaN.
+            view.window_width, view.window_center = automatic_mr_window(volume)
             return
         if self._is_pet_series(series):
             unit = view.view_group.pet_unit if view.view_group is not None else view.pet_unit
@@ -1607,12 +1623,11 @@ class ViewerStateMixin:
             return
         first_instance = next((instance for instance in series.instances if instance.sop_instance_uid), None)
         if first_instance is not None and first_instance.sop_instance_uid:
-            cached = compat.dicom_cache.get(first_instance.sop_instance_uid, first_instance.path)
+            cached = compat.dicom_cache.get_registered(first_instance)
             view.window_width = cached.window_width or self._derive_default_window_width(cached)
-            view.window_center = cached.window_center or self._derive_default_window_center(cached)
+            view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
             return
-        pixel_min = float(np.min(volume))
-        pixel_max = float(np.max(volume))
+        pixel_min, pixel_max = finite_pixel_range(volume)
         view.window_width = max(WINDOW_WIDTH_MIN, pixel_max - pixel_min)
         view.window_center = (pixel_max + pixel_min) / 2.0
 

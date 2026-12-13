@@ -28,7 +28,7 @@ def _write_oriented_slice(
     dataset = FileDataset(str(path), {}, file_meta=file_meta, preamble=b"\0" * 128)
     dataset.SOPClassUID = file_meta.MediaStorageSOPClassUID
     dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
-    dataset.StudyInstanceUID = generate_uid()
+    dataset.StudyInstanceUID = generate_uid(entropy_srcs=["geometry-study", str(series_uid)])
     dataset.SeriesInstanceUID = series_uid
     dataset.PatientName = "Geometry^Truth"
     dataset.PatientID = "GEOMETRY-TRUTH"

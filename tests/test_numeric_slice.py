@@ -74,6 +74,7 @@ def test_http_numeric_slice_has_binary_contract_and_workspace_isolation(volume_s
     size = struct.unpack_from("<I", response.content)[0]
     header = json.loads(response.content[4:4+size])
     assert header["frameId"] == response.headers["x-slice-frame-id"]
+    assert header["geometry"]["kind"] == "planar"
     assert header["metadata"]["slice_info"]["current"] == 2
     assert client.post("/api/v1/view/slice", json=payload, headers={WORKSPACE_HEADER: "another-workspace"}).status_code == 404
 
@@ -84,6 +85,10 @@ def test_mpr_affine_maps_sample_centers_to_source_patient(volume_series, view_ty
     view = create_view(series_id, view_type)
     frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
     geometry = frame.header.geometry
+    wire = frame.header.model_dump(by_alias=True)
+    assert wire["geometry"]["kind"] == "planar"
+    if ref := wire["metadata"]["maskPlane"]:
+        assert (ref["frameId"], ref["dataVersion"]) == (wire["frameId"], wire["dataVersion"])
     forward, inverse = np.array(geometry.pixel_to_patient), np.array(geometry.patient_to_pixel)
     np.testing.assert_allclose(inverse @ forward, np.eye(4), atol=1e-10)
     assert len(frame.pixels) == geometry.width * geometry.height * 4
@@ -254,11 +259,15 @@ def test_http_cpr_frames_are_bound_to_source_and_path(volume_series):
         assert geom["frameOfReferenceUid"] == source.geometry.frame_of_reference_uid
         pixels = np.frombuffer(response.content[4+length:], dtype="<f4").reshape(geom["height"], geom["width"])
         if changes:
+            assert geom["kind"] == "planar"
             assert header["metadata"]["studyInstanceUid"] == source.metadata["studyInstanceUid"]
             assert header["metadata"]["cprPixelFingerprint"] == hashlib.sha256(response.content[4+length:]).hexdigest()
             np.testing.assert_allclose(np.array(geom["pixelToPatient"]) @ [2, 2, 0, 1], [1.5, 4, 6, 1])
             assert pixels[2, 2] == volume[2, 2, 3]
         else:
+            assert geom["kind"] == "curved"
+            for field in ("pathId", "pathRevision", "centers", "laterals", "distancesMm", "offsetsMm"):
+                assert geom[field] == meta[field]
             assert geom["pixelToPatient"] is None and geom["spacing"] is None
             np.testing.assert_allclose(meta["centers"][2], [1.5, 4, 6])
             np.testing.assert_allclose(pixels[2], volume[2, 2, 1:6])
@@ -278,7 +287,10 @@ def test_padding_is_masked_after_modality_conversion():
     dataset.PixelPaddingRangeLimit = 2
     dataset.RescaleSlope = 2
     dataset.RescaleIntercept = -10
-    actual = _without_padding(np.array([[-10, -8, -6, -4, np.inf]], dtype=np.float32), dataset)
+    stored = np.array([[0, 1, 2, 3, 4]], dtype=np.uint16)
+    from app.services.mr_display import stored_padding_mask
+    actual = _without_padding(np.array([[-10, -8, -6, -4, np.inf]], dtype=np.float32), dataset,
+                              stored_mask=stored_padding_mask(stored, dataset))
     np.testing.assert_array_equal(np.isnan(actual), [[True, True, True, False, True]])
     assert actual[0, 3] == -4
 
@@ -544,3 +556,29 @@ def test_fusion_returns_numeric_layers_without_compositing(tmp_path, view_type, 
             np.testing.assert_allclose(values[np.isfinite(values)], 300 if layer.key == "ct" else 5000)
     finally:
         _clear_viewer_state()
+
+
+def test_source_sigmoid_matches_remote_gray_and_clears_outside_image(tmp_path):
+    from pydicom import dcmread
+    from app.services.render_layers.base_image_layer import BaseImageLayer
+    from app.services.render_layers.render_context import RenderContext
+
+    pixels = np.tile([-2, 0, 2], (2, 1))
+    phantom = write_ct_series(tmp_path, np.stack([pixels] * 3))
+    for path in phantom.paths:
+        ds = dcmread(path)
+        ds.WindowWidth, ds.WindowCenter, ds.VOILUTFunction = 4, 0, "SIGMOID"
+        ds.save_as(path, enforce_file_format=True)
+    result = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    view = create_view(result.series_list[0].series_id, "Stack")
+    frame = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id)
+    assert frame.header.metadata["windowFunction"] == "SIGMOID"
+    cached = viewer_service._get_indexed_instance_and_cache(series_registry.get(view.series_id), 0)[1]
+    context = RenderContext(view=view, cached=cached, source_pixels=cached.source_pixels, pixel_min=-2, pixel_max=2,
+                            image_transform=None)
+    layer = BaseImageLayer()
+    np.testing.assert_array_equal(layer.render_pixels(context)[0], [30, 127, 224])
+    background = np.array([[layer.scalar_padding(context)]], dtype=np.float32)
+    assert layer.render_pixels(context, background).item() == 0
+    view.window_width = 8
+    assert request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header.metadata["windowFunction"] == "LINEAR_EXACT"

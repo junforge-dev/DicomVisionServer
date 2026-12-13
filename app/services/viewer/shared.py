@@ -7,6 +7,7 @@ from collections import OrderedDict
 from datetime import datetime
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from importlib import import_module
 from pathlib import Path
 from time import perf_counter
@@ -279,6 +280,10 @@ class FusionPetDisplayVolume:
     scale: float = 1.0
     offset: float = 0.0
     context: PetQuantificationContext | None = None
+
+    @cached_property
+    def auto_range(self) -> tuple[float, float]:
+        return derive_pet_auto_range(self.volume, self.unit)
 
 
 @dataclass(frozen=True)

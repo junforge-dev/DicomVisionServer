@@ -86,6 +86,93 @@ def test_sr_source_coordinates_and_reference_follow_requested_frame(volume_serie
     assert view.current_index == original_index
 
 
+@pytest.mark.parametrize("kind", ["dicom-sr", "dicom-gsps"])
+@pytest.mark.parametrize("numeric", [False, True])
+def test_structured_export_rechecks_source_conflicts_after_encoding(volume_series, tmp_path, monkeypatch, kind, numeric):
+    from app.schemas.dicom import LoadFolderRequest
+    from app.services import numeric_dicom_export
+    from app.services.viewer import export as legacy_export
+
+    view = create_view(volume_series[0], "Stack")
+    _, snapshot = snapshot_for(view, index=1)
+    view.current_index = 1
+    source = series_registry.get(view.series_id, view.workspace_id).instances[1]
+    incoming = tmp_path / "later-import"
+    incoming.mkdir()
+    collision = dcmread(source.path)
+    collision.PixelData = (collision.pixel_array + 10).astype("<i2").tobytes()
+    collision.save_as(incoming / "different.dcm", enforce_file_format=True)
+    module = numeric_dicom_export if numeric else legacy_export
+    name = "build_measurement_sr_dicom_bytes" if kind == "dicom-sr" else "build_gsps_dicom_bytes"
+    encode = getattr(module, name)
+
+    def import_during_export(*args, **kwargs):
+        encoded = encode(*args, **kwargs)
+        series_registry.load_folder(LoadFolderRequest(folderPath=str(incoming)), workspace_id=view.workspace_id)
+        return encoded
+
+    monkeypatch.setattr(module, name, import_during_export)
+    overlays = ViewExportOverlaysPayload(measurements=[dict(measurementId="line", toolType="line",
+        points=[dict(x=0., y=0.), dict(x=1., y=1.)], labelLines=["Length 2 mm"])])
+    with pytest.raises(HTTPException) as caught:
+        viewer_service.export_view_by_id(view.view_id, kind, workspace_id=view.workspace_id,
+            client_snapshot=snapshot if numeric else None, overlays=None if numeric else overlays)
+    assert caught.value.status_code == 409
+
+
+@pytest.mark.parametrize("reregister", [False, True])
+def test_numeric_sr_rejects_source_replaced_after_sampling(volume_series, monkeypatch, reregister):
+    from app.schemas.dicom import LoadFolderRequest
+    from app.services import slice_service
+
+    view = create_view(volume_series[0], "Stack")
+    _, snapshot = snapshot_for(view)
+    source = series_registry.get(view.series_id, view.workspace_id).instances[1].path
+    sample = slice_service.sample_view
+
+    def sample_and_reload(*args, **kwargs):
+        frame = sample(*args, **kwargs)
+        replacement = dcmread(source)
+        replacement.PatientID = "REPLACEMENT"
+        replacement.save_as(source, enforce_file_format=True)
+        if reregister:
+            series_registry.load_folder(LoadFolderRequest(folderPath=str(source.parent)), workspace_id=view.workspace_id)
+        return frame
+
+    monkeypatch.setattr(slice_service, "sample_view", sample_and_reload)
+    with pytest.raises(HTTPException) as caught:
+        export(view, snapshot, "dicom-sr")
+    assert caught.value.status_code == 409
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+def test_secondary_capture_rejects_patient_change_after_pixels_were_captured(volume_series, monkeypatch, numeric):
+    from app.services import slice_service
+
+    view = create_view(volume_series[0], "Stack")
+    _, snapshot = snapshot_for(view)
+    view.current_index = 1
+    bitmap = io.BytesIO()
+    Image.new("RGB", (snapshot.width, snapshot.height)).save(bitmap, "PNG")
+    snapshot.image_png = base64.b64encode(bitmap.getvalue()).decode()
+    path = series_registry.get(view.series_id, view.workspace_id).instances[1].path
+    target, method = (slice_service, "sample_view") if numeric else (viewer_service, "_render_by_view_type")
+    capture_pixels = getattr(target, method)
+
+    def replace_source(*args, **kwargs):
+        pixels = capture_pixels(*args, **kwargs)
+        replacement = dcmread(path)
+        replacement.PatientID = "CHANGED-AFTER-CAPTURE"
+        replacement.save_as(path, enforce_file_format=True)
+        return pixels
+
+    monkeypatch.setattr(target, method, replace_source)
+    with pytest.raises(HTTPException) as caught:
+        viewer_service.export_view_by_id(view.view_id, "dicom", workspace_id=view.workspace_id,
+                                         client_snapshot=snapshot if numeric else None)
+    assert caught.value.status_code == 409
+
+
 def test_mpr_sr_uses_patient_coordinates_not_reference_image_pixels(volume_series):
     view = create_view(volume_series[0], "AX")
     frame, snapshot = snapshot_for(view)
@@ -271,11 +358,14 @@ def test_sr_keeps_full_precision_and_pet_unit_semantics(volume_series):
 
 
 def test_mpr_without_frame_of_reference_is_rejected_instead_of_inventing_one(volume_series):
-    # Remove the positive phantom's reference before any view or cache reads.
-    for instance in series_registry.get(volume_series[0]).instances:
+    from app.schemas.dicom import LoadFolderRequest
+
+    series = series_registry.get(volume_series[0])
+    for instance in series.instances:
         dataset = dcmread(instance.path)
         del dataset.FrameOfReferenceUID
         dataset.save_as(instance.path, enforce_file_format=True)
+    series_registry.load_folder(LoadFolderRequest(folderPath=series.folder_path))
     view = create_view(volume_series[0], "AX")
     frame, snapshot = snapshot_for(view)
     assert frame.header.geometry.frame_of_reference_uid is None
@@ -294,3 +384,14 @@ def test_gsps_exports_annotation_only_snapshot_without_legacy_overlays(volume_se
     assert list(annotation.GraphicObjectSequence[0].GraphicData) == [1.5, 2.5, 3.5, 4.5]
     assert annotation.TextObjectSequence[0].UnformattedTextValue == "Review"
     assert list(annotation.TextObjectSequence[0].AnchorPoint) == [3.5, 4.5]
+
+
+@pytest.mark.parametrize(("function", "width", "center"), [("SIGMOID", 4., 0.), ("LINEAR", 1., 1.)])
+def test_gsps_preserves_current_numeric_window_function(volume_series, function, width, center):
+    view = create_view(volume_series[0], "Stack")
+    _, snapshot = snapshot_for(view)
+    layer = snapshot.display.layers["image"]
+    layer.width, layer.center, layer.window_function = width, center, function
+    voi = export(view, snapshot, "dicom-gsps").SoftcopyVOILUTSequence[0]
+    assert (voi.VOILUTFunction, voi.WindowWidth, voi.WindowCenter) == (function, width / layer.scale,
+                                                                      (center - layer.offset) / layer.scale)

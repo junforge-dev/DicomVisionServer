@@ -7,6 +7,13 @@ from isotome_core.ramp_fwhm import compute_ramp_fwhm, ramp_slice_thickness
 
 from app.schemas.ramp import RampDirection, RampMethod, RampProfile, RampWarning
 
+_RAMP_ERROR_MESSAGES = {
+    "ramp.shortProfile": "The selected profile must contain at least eight source pixel centers along its axis.",
+    "ramp.noPeak": "No positive wire-ramp peak above the end background.",
+    "ramp.invalidSamples": "The ramp selection includes padding or invalid samples.",
+    "text.0243": "Gaussian profile fit did not converge.",
+}
+
 _RAMP_WARNING_MAP: dict[str, RampWarning] = {
     "ramp.lowSignal": "low-signal",
     "ramp.truncated": "truncated",
@@ -31,13 +38,19 @@ def measure_ramp(
 
     column_spacing, row_spacing = float(spacing_xy[0]), float(spacing_xy[1])
     analysis_method = "direct_fft" if method == "half_height" else "gaussian"
-    result = compute_ramp_fwhm(
-        roi,
-        row_spacing=row_spacing,
-        column_spacing=column_spacing,
-        direction=direction,
-        analysis_method=analysis_method,
-    )
+    try:
+        result = compute_ramp_fwhm(
+            roi,
+            row_spacing=row_spacing,
+            column_spacing=column_spacing,
+            direction=direction,
+            analysis_method=analysis_method,
+        )
+    except ValueError as exc:
+        reason = _RAMP_ERROR_MESSAGES.get(error_code(exc))
+        if reason is None:
+            raise
+        raise ValueError(reason) from exc
     thickness = ramp_slice_thickness(result.fwhm, angle)
     warnings: list[RampWarning] = []
     for warning in result.warnings:

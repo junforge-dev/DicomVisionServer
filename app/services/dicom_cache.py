@@ -10,10 +10,16 @@ from fastapi import HTTPException
 from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
 from pydicom.pixels import apply_modality_lut
-from app.services.pixel_codecs import decode_pixels
+from isotome_core.color_image import color_pixels, is_color
+from isotome_core.ct import ct_uses_stored_values
+from isotome_core.dicom_loader import source_voi_lut
+from isotome_core.model.dicom_types import VoiLut
+from app.services.pixel_codecs import ENHANCED_SCALAR_CLASSES, decode_pixels
 
+from app.core.source_file import FileStamp
 from app.core.logging import get_logger
-from app.services.mr_display import automatic_mr_window, is_mr, mr_image_error, without_padding
+from app.models.viewer import InstanceRecord
+from app.services.mr_display import automatic_mr_window, finite_pixel_range, is_mr, mr_image_error, stored_padding_mask, without_padding
 
 
 logger = get_logger(__name__)
@@ -32,6 +38,14 @@ class CachedDicom:
     pixel_max: float
     byte_size: int
     ramp_source_fingerprint: str | None = None
+    source_instance_content_key: str | None = None
+    padding_mask: np.ndarray | None = None
+    pet_stored_range: tuple[float, float] | None = None
+    voi_lut: VoiLut | None = None
+    source_fingerprint: str | None = None
+
+    def numeric_pixels(self) -> np.ndarray:
+        return without_padding(self.source_pixels, self.dataset, stored_mask=self.padding_mask)
 
 
 class DicomCache:
@@ -39,7 +53,7 @@ class DicomCache:
         self.max_entries = max_entries
         self.max_bytes = max_bytes
         self._cache: OrderedDict[str, CachedDicom] = OrderedDict()
-        self._fingerprints_by_path: dict[str, tuple[int, int, str]] = {}
+        self._fingerprints_by_path: dict[str, tuple[FileStamp, str]] = {}
         self._current_bytes = 0
         self._lock = RLock()
 
@@ -54,19 +68,40 @@ class DicomCache:
 
         logger.info("dicom cache miss key=%s path=%s", cache_key, path)
         dataset = pydicom.dcmread(str(path), force=True)
-        source_pixels = self._extract_source_pixels(dataset)
+        if self._build_cache_key(instance_uid, path) != cache_key:
+            raise HTTPException(409, "DICOM source changed during reading; reload the series.")
+        stored = self._decode_source_pixels(dataset)
+        source_pixels = self._convert_source_pixels(dataset, stored)
+        padding_mask = stored_padding_mask(stored, dataset) if source_pixels.ndim == 2 else None
+        pet_stored_range = None
+        if (str(dataset.get("Modality", "")).upper() in {"PT", "PET"}
+                and dataset.get("RealWorldValueMappingSequence") and stored.ndim == 2):
+            valid = stored if padding_mask is None else stored[~padding_mask]
+            if valid.size:
+                pet_stored_range = (float(valid.min()), float(valid.max()))
         window_width = self._get_first_number(getattr(dataset, "WindowWidth", None))
         window_center = self._get_first_number(getattr(dataset, "WindowCenter", None))
         if is_mr(dataset) and (window_width is None or window_width <= 0 or window_center is None):
-            window_width, window_center = automatic_mr_window(without_padding(source_pixels, dataset))
+            window_width, window_center = automatic_mr_window(without_padding(source_pixels, dataset, stored_mask=padding_mask))
+        valid_pixels = source_pixels if padding_mask is None else source_pixels[~padding_mask]
+        pixel_min, pixel_max = finite_pixel_range(valid_pixels)
+        voi_lut = source_voi_lut(dataset)
         cached = CachedDicom(
             dataset=dataset,
+            source_instance_content_key=cache_key if instance_uid else None,
+            # No SOP UID means the internal key contains a local path. Check
+            # the bytes without exposing that path in slice metadata.
+            source_fingerprint=cache_key.rsplit("::", 1)[-1],
             source_pixels=source_pixels,
             window_width=window_width,
             window_center=window_center,
-            pixel_min=float(np.min(source_pixels)),
-            pixel_max=float(np.max(source_pixels)),
-            byte_size=int(source_pixels.nbytes),
+            pixel_min=pixel_min,
+            pixel_max=pixel_max,
+            byte_size=int(source_pixels.nbytes + (padding_mask.nbytes if padding_mask is not None else 0)
+                          + (len(voi_lut.values) if voi_lut else 0)),
+            voi_lut=voi_lut,
+            padding_mask=padding_mask,
+            pet_stored_range=pet_stored_range,
         )
         with self._lock:
             existing = self._cache.get(cache_key)
@@ -77,6 +112,40 @@ class DicomCache:
             self._cache[cache_key] = cached
             self._current_bytes += cached.byte_size
             self._evict_if_needed()
+        return cached
+
+    @staticmethod
+    def _check_registered_key(instance: InstanceRecord, key: str | None) -> None:
+        digest = getattr(instance, "content_digest", None)
+        if digest is not None and key is not None:
+            expected = f"{instance.registered_stamp.size}:{digest.hex()}"
+            if key.rsplit("::", 1)[-1] != expected:
+                raise HTTPException(409, "Registered DICOM source changed; reload the series.")
+
+    def build_registered_content_key(self, instance: InstanceRecord) -> str:
+        try:
+            key = self.build_instance_content_key(instance.sop_instance_uid, instance.path)
+        except OSError as exc:
+            if getattr(instance, "registered_stamp", None) is None:
+                raise
+            raise HTTPException(409, "Registered DICOM source is unavailable; reload the series.") from exc
+        self._check_registered_key(instance, key)
+        return key
+
+    def get_registered(self, instance: InstanceRecord, cache_uid: str | None = None) -> CachedDicom:
+        try:
+            cached = self.get(cache_uid or instance.sop_instance_uid, instance.path)
+        except OSError as exc:
+            raise HTTPException(409, "Registered DICOM source is unavailable; reload the series.") from exc
+        except HTTPException:
+            # An overwritten file can also fail decoding. Report a source conflict
+            # in that case and preserve decoding errors for the registered bytes.
+            if getattr(instance, "content_digest", None) is not None:
+                self.build_registered_content_key(instance)
+            raise
+        self._check_registered_key(
+            instance, getattr(cached, "source_fingerprint", None) or getattr(cached, "source_instance_content_key", None)
+        )
         return cached
 
     def _evict_if_needed(self) -> None:
@@ -102,18 +171,12 @@ class DicomCache:
         logger.info("dicom cache cleared")
 
     def _extract_source_pixels(self, dataset: Dataset) -> np.ndarray:
-        if error := mr_image_error(dataset):
-            raise HTTPException(status_code=422, detail=error)
-        if "PixelData" not in dataset:
-            raise HTTPException(status_code=400, detail="DICOM file does not contain pixel data")
+        return self._convert_source_pixels(dataset, self._decode_source_pixels(dataset))
 
-        try:
-            pixels = decode_pixels(dataset)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to decode pixel data: {exc}") from exc
-
-        number_of_frames = int(getattr(dataset, "NumberOfFrames", 1) or 1)
-        if number_of_frames > 1:
+    @staticmethod
+    def _decode_source_pixels(dataset: Dataset) -> np.ndarray:
+        if (getattr(dataset, "SOPClassUID", None) in ENHANCED_SCALAR_CLASSES
+                or int(getattr(dataset, "NumberOfFrames", 1) or 1) > 1):
             raise HTTPException(
                 status_code=422,
                 detail=(
@@ -121,59 +184,41 @@ class DicomCache:
                     "Shared and per-frame functional groups must be decoded before display."
                 ),
             )
+        if error := mr_image_error(dataset):
+            raise HTTPException(status_code=422, detail=error)
+        if "PixelData" not in dataset:
+            raise HTTPException(status_code=400, detail="DICOM file does not contain pixel data")
+        try:
+            return decode_pixels(dataset)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to decode pixel data: {exc}") from exc
+
+    def _convert_source_pixels(self, dataset: Dataset, pixels: np.ndarray) -> np.ndarray:
         if pixels.ndim == 4:
             pixels = pixels[0]
 
-        if pixels.ndim == 3 and pixels.shape[-1] in (3, 4):
-            pixels = self._normalize_color_pixels(dataset, pixels)
-            logger.debug(
-                "color source pixels extracted rows=%s cols=%s channels=%s min=%.3f max=%.3f",
-                pixels.shape[0],
-                pixels.shape[1],
-                pixels.shape[2],
-                float(np.min(pixels)),
-                float(np.max(pixels)),
-            )
-            return pixels
+        if is_color(dataset):
+            try:
+                return np.ascontiguousarray(color_pixels(pixels, dataset)[..., :3])
+            except (ValueError, AttributeError, TypeError, IndexError, NotImplementedError) as exc:
+                raise HTTPException(422, "Invalid or unsupported DICOM color encoding.") from exc
 
-        if is_mr(dataset):
-            return np.asarray(apply_modality_lut(pixels, dataset), dtype=np.float32)
+        # Retain calibrated values separately from the stored-domain padding mask.
+        if ct_uses_stored_values(dataset):
+            return np.asarray(pixels, dtype=np.float32)
+        # Round once after the modality transform, including fractional CT rescale.
+        return np.asarray(apply_modality_lut(pixels, dataset), dtype=np.float32)
 
-        pixels = pixels.astype(np.float32)
-
-        slope = float(getattr(dataset, "RescaleSlope", 1.0))
-        intercept = float(getattr(dataset, "RescaleIntercept", 0.0))
-        pixels = pixels * slope + intercept
-
-        # Photometric Interpretation is presentation metadata. Never invert
-        # quantitative scalar values here.
-        logger.debug(
-            "source pixels extracted rows=%s cols=%s slope=%s intercept=%s min=%.3f max=%.3f",
-            pixels.shape[0],
-            pixels.shape[1],
-            slope,
-            intercept,
-            float(np.min(pixels)),
-            float(np.max(pixels)),
-        )
-        return pixels
-
-    @staticmethod
-    def _normalize_color_pixels(dataset: Dataset, pixels: np.ndarray) -> np.ndarray:
-        color_pixels = pixels
-
-        if color_pixels.shape[-1] == 4:
-            color_pixels = color_pixels[..., :3]
-
-        if color_pixels.dtype == np.uint8:
-            return np.ascontiguousarray(color_pixels)
-
-        color_pixels = np.asarray(color_pixels, dtype=np.float32)
-        bits_stored = DicomCache._get_first_number(getattr(dataset, "BitsStored", None))
-        upper = (2.0 ** bits_stored - 1.0) if bits_stored is not None and bits_stored > 0 else float(np.max(color_pixels))
-        if upper > 0:
-            color_pixels = color_pixels * (255.0 / upper)
-        return np.ascontiguousarray(np.clip(color_pixels, 0.0, 255.0).astype(np.uint8))
+    def registered_content_key(
+        self, instance_uid: str | None, path: Path, registered_stamp: FileStamp | None,
+    ) -> str | None:
+        """Last observed content of this registration, if it is still memoized."""
+        resolved = path.resolve()
+        with self._lock:
+            entry = self._fingerprints_by_path.get(resolved.as_posix())
+            if entry is None or entry[0] != registered_stamp:
+                return None
+            return f"{instance_uid or resolved.as_posix()}::{entry[1]}"
 
     def build_instance_content_key(self, instance_uid: str | None, path: Path) -> str:
         return self._build_cache_key(instance_uid, path)
@@ -184,23 +229,20 @@ class DicomCache:
         return f"{instance_uid or resolved_path.as_posix()}::{fingerprint}"
 
     def _get_file_fingerprint(self, path: Path) -> str:
-        stat = path.stat()
+        stamp = FileStamp.from_path(path)
         path_key = path.as_posix()
-        cached = self._fingerprints_by_path.get(path_key)
-        if cached is not None:
-            cached_size, cached_mtime_ns, cached_fingerprint = cached
-            if cached_size == stat.st_size and cached_mtime_ns == stat.st_mtime_ns:
-                return cached_fingerprint
+        with self._lock:
+            cached = self._fingerprints_by_path.get(path_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
 
-        digest = hashlib.sha256()
         with path.open("rb") as input_file:
-            while True:
-                chunk = input_file.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        fingerprint = f"{stat.st_size}:{digest.hexdigest()}"
-        self._fingerprints_by_path[path_key] = (stat.st_size, stat.st_mtime_ns, fingerprint)
+            digest = hashlib.file_digest(input_file, "sha256").hexdigest()
+            if FileStamp.from_stream(path, input_file) != stamp or FileStamp.from_path(path) != stamp:
+                raise HTTPException(409, "DICOM source changed during reading; reload the series.")
+        fingerprint = f"{stamp.size}:{digest}"
+        with self._lock:
+            self._fingerprints_by_path[path_key] = (stamp, fingerprint)
         return fingerprint
 
     @staticmethod

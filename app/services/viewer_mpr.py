@@ -45,7 +45,7 @@ def get_series_volume(
     for instance in series.instances:
         if not instance.sop_instance_uid:
             continue
-        cached = dicom_cache.get(instance.sop_instance_uid, instance.path)
+        cached = dicom_cache.get_registered(instance)
         dataset = cached.dataset
         orientation = get_dataset_orientation(dataset)
         position = get_dataset_position(dataset)

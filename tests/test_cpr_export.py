@@ -139,3 +139,33 @@ def test_opened_header_must_be_regular_before_parsing(tmp_path, monkeypatch):
     nonblock = getattr(os, "O_NONBLOCK", 0)
     assert opener.call_args.args[1] & nonblock == nonblock
     assert str(path) not in str(error.value)
+
+
+def test_historical_reference_reopens_long_plane_and_rejects_over_budget(tmp_path):
+    import hashlib
+
+    volume = np.arange(3 * 6 * 8, dtype=np.int16).reshape(3, 6, 8)
+    fixture = write_ct_series(tmp_path, volume, spacing_zyx_mm=(1, 1, 1))
+    uid = str(pydicom.dcmread(fixture.paths[0], stop_before_pixels=True).FrameOfReferenceUID)
+    _clear_viewer_state()
+    try:
+        series = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_list[0]
+        view = create_view(series.series_id, "AX")
+        record = series_registry.get(series.series_id)
+        expected = np.full(5000, np.nan, dtype="<f4")
+        expected[:8] = volume[1, 2]
+        pose = dict(center=[2499.5, 2, 1], row=[0, 1, 0], col=[1, 0, 0], normal=[0, 0, 1],
+                    width=5000, height=1, spacingRow=1, spacingCol=1)
+        request = dict(viewId=view.view_id, requestId="archive", generation=1,
+                       dataVersion=viewer_service._build_series_volume_cache_key(record),
+                       pose=pose, pixelFingerprint=hashlib.sha256(expected.tobytes()).hexdigest(),
+                       frameOfReferenceUid=uid)
+        client = TestClient(fastapi_app)
+        url = "/api/v1/view/cpr/reference/history"
+        response = client.post(url, json=request)
+        assert response.status_code == 200, response.text
+        assert response.content.endswith(expected.tobytes())
+        request["pose"] = {**pose, "height": 1000}
+        assert client.post(url, json=request).status_code == 422
+    finally:
+        _clear_viewer_state()

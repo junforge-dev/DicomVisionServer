@@ -426,14 +426,17 @@ def test_fast_preview_resamples_scalar_pixels_before_windowing(monkeypatch) -> N
     view.window_center = 50.0
 
     window_calls = 0
-    original_window_array = ViewerService._window_array
+    from app.services.render_layers.base_image_layer import BaseImageLayer
+    original_render = BaseImageLayer.render_pixels
 
-    def counted_window_array(*args, **kwargs):
+    def count_resampled_window(layer, context, pixels):
         nonlocal window_calls
+        assert pixels.shape == (8, 8)
+        assert pixels.dtype == np.float32
         window_calls += 1
-        return original_window_array(*args, **kwargs)
+        return original_render(layer, context, pixels)
 
-    monkeypatch.setattr(ViewerService, "_window_array", staticmethod(counted_window_array))
+    monkeypatch.setattr(BaseImageLayer, "render_pixels", count_resampled_window)
 
     def render_once() -> None:
         image_transform = viewport_transformer.build_image_to_canvas_transform(
@@ -1264,3 +1267,21 @@ def test_mpr_model_rotation_keeps_active_view_labels_and_updates_other_view_labe
         coronal_before.bottom,
         coronal_before.left,
     )
+
+
+def test_preview_nearest_ties_and_quantitative_slab_boundary():
+    from app.services.mpr.planes import PlanePose
+
+    volume = np.broadcast_to(np.arange(6, dtype=np.float32)[:, None, None], (6, 5, 4)).copy()
+    geometry = build_identity_geometry(volume.shape)
+    center = np.array([.5, 2., 2.])
+    pose = PlanePose("axial", center, center, *np.eye(3)[[1, 2, 0]], 1, 1, (1, 1), False)
+    for z in (.5, 2.5):
+        plane = replace(pose, center_world=np.array([z, 2, 2]))
+        assert reslice_plane(volume, geometry, plane, None, interpolation_order=0).item() == z + .5
+    edge = replace(pose, center_world=np.array([0, 2, 2]))
+    for mode, expected in [("average", 7), ("sum", 21), ("maximum", 11), ("minimum", 0)]:
+        mip = MipConfig(enabled=True, algorithm=mode, thickness=3)
+        assert reslice_plane(volume + 10, geometry, edge, mip, boundary_mode="constant").item() == expected
+    volume[0, 2, 2] = np.nan
+    assert np.isnan(reslice_plane(volume, geometry, pose, None).item())

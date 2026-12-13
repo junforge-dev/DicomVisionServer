@@ -25,6 +25,7 @@ from vtkmodules.vtkRenderingVolumeOpenGL2 import vtkSmartVolumeMapper
 
 from app.core.logging import get_logger
 from app.core.config import get_settings
+from app.services.volume_rendering.vtk_patient_geometry import set_actor_patient_matrix
 from app.services.volume_rendering.contracts import VolumeRenderRequest, VtkRenderTimings
 from app.services.volume_rendering.volume_dtype import prepare_vtk_volume
 from app.services.volume_rendering.camera_math import (
@@ -89,6 +90,7 @@ class VolumeRenderSession:
     transfer_function_token: tuple[object, ...] | None
     sampling_token: tuple[object, ...] | None
     render_quality_token: tuple[object, ...] | None
+    model_to_patient: tuple[float, ...] | None = None
 
 
 class VtkVolumeRenderer:
@@ -356,6 +358,9 @@ class VtkVolumeRenderer:
         )
 
     def _configure_session(self, session: VolumeRenderSession, request: VolumeRenderRequest) -> None:
+        if session.model_to_patient != request.model_to_patient:
+            set_actor_patient_matrix(session.volume_actor, request.model_to_patient)
+            session.model_to_patient = request.model_to_patient
         render_size = self._resolve_render_size(request)
         if session.canvas_size != render_size:
             session.render_window.SetSize(*render_size)

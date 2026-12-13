@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.models.segmentation import SourceKey, SourceSnapshot, SegmentationValidationError
 from app.services.segmentation.sampling import ConfirmedMaskPlane
+from tests.support.worker_slot import isolated_worker_slot
 from tests.test_segmentation_sampling import confirmed, volume_series, payload_for
 from tests.test_segmentation_store import _mask
 
@@ -300,7 +301,7 @@ def test_radiomics_protected_ct_report(confirmed):
     assert features['Mean'] == pytest.approx(np.mean(source.hu_zyx[full], dtype=np.float64))
 
 
-def test_radiomics_rechecks_mask_after_worker_returns(confirmed, monkeypatch):
+def test_radiomics_rechecks_mask_after_worker_returns(confirmed, monkeypatch, isolated_worker_slot):
     from app.services.segmentation import radiomics
     def change_during_run(*args, **kwargs):
         assert send(confirmed, metadata_command(confirmed, label='changed'), 'style').status_code == 200
@@ -369,7 +370,7 @@ def test_candidate_edit_starts_empty_and_reopens_painted_mask_without_a_new_revi
     assert post(dict(reopen,idempotency_key='second',edit_ref=candidate_ref(source,[0.,0.,0.,4.,3.,3.]))).json()['mask_id'] != mask.id
 
 
-def test_nodule_detection_is_frame_bound_and_cannot_select_an_executable(confirmed, monkeypatch):
+def test_nodule_detection_is_frame_bound_and_cannot_select_an_executable(confirmed, monkeypatch, isolated_worker_slot):
     from app.services.local_ai import nodules
     payload = {k:v for k,v in history_command(confirmed,'test').items()
                if k in ('view_id','confirmation_id','frame_id','source_key','expected_source_revision','expected_geometry_revision')}

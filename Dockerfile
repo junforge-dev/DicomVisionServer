@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.13-slim AS runtime-base
 
 ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
 ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
@@ -36,14 +36,25 @@ RUN sed -i \
       unar \
     && rm -rf /var/lib/apt/lists/*
 
+FROM runtime-base AS dependencies
+# The locked unrar2-cffi release ships a source distribution for Linux ARM64.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential libffi-dev \
+    && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir -i "${PYPI_INDEX_URL}" uv
 
 COPY pyproject.toml uv.lock .python-version ./
-RUN uv export --frozen --no-dev --no-hashes -o requirements.txt \
-    && pip install --no-cache-dir -i "${PYPI_INDEX_URL}" -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv "${UV_PROJECT_ENVIRONMENT}" \
+    && uv export --frozen --no-dev --no-hashes -o requirements.txt \
+    && "${UV_PROJECT_ENVIRONMENT}/bin/pip" install -i "${PYPI_INDEX_URL}" -r requirements.txt
 
+FROM runtime-base
+COPY --from=dependencies /opt/venv /opt/venv
 COPY app ./app
 COPY run.py ./
+COPY scripts/create_demo.py ./scripts/create_demo.py
+RUN python scripts/create_demo.py /app/generated-demo
 
 EXPOSE 8000
 

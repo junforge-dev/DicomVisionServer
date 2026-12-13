@@ -62,3 +62,29 @@ def test_sharp_kernel_falls_back_to_the_same_weighted_source():
     assert "gaussian-fallback-w" in codes and "gaussian-fallback-h" in codes and "tukey-expanded" in codes
     with pytest.raises(ValueError,match="background"):
         MtfAnalyzer.analyze_roi(crop,method="gaussian")
+
+
+@pytest.mark.parametrize("method", ["gaussian", "direct_fft"])
+def test_unreliable_point_source_preserves_api_rejection(method):
+    from fastapi import HTTPException
+    from app.services.mtf_analysis_service import MtfAnalysisService
+
+    y, x = np.indices((37, 37))
+    weak = 2 * ((x + y) % 2) - 1 + np.exp(-((x - 18)**2 + (y - 18)**2) / 8)
+    for image, code in ((weak, "mtf-snr-too-low"), (np.zeros_like(weak), "mtf-no-detectable-source")):
+        with pytest.raises(ValueError) as error:
+            MtfAnalyzer.analyze_roi(image, method=method)
+        with pytest.raises(HTTPException) as reply:
+            MtfAnalysisService._raise_value_error(error.value)
+        assert reply.value.status_code == 422
+        assert reply.value.detail["code"] == code
+        assert "text." not in reply.value.detail["message"]
+
+
+@pytest.mark.parametrize("method", ["gaussian", "direct_fft"])
+def test_background_noise_warnings_for_measurable_source(method):
+    y, x = np.indices((45, 45))
+    point = 100 * np.exp(-.5 * (((x - 21.31) / 1.7)**2 + ((y - 20.74) / 2.1)**2))
+    image = point + np.random.default_rng(2).normal(0, 17, point.shape)
+    result = MtfAnalyzer.analyze_roi(image, spacing_xy=(.65, 1.1), method=method)
+    assert {"low-snr", "nonuniform-background"} <= {w.code for w in result.quality_warnings}

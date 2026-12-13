@@ -2,9 +2,13 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
+**3.6.0 预发布版**与 [Client 3.6.0](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0) 配套。Windows 服务端压缩包与校验和在同一下载页。新增标准 DICOM SEG 编辑接口，修复跨患者引用和多图 GSPS 标注遗漏。
+
+Docker 演示使用自动生成的 27 层合成 CT。源码运行时可执行 `python scripts/create_demo.py generated-demo` 生成示例。需要自定义时，设置 `WEB_SAMPLE_DICOM_PATH` 指向获准展示的目录。
+
 **面向多端 DICOM 医学影像工作站的 FastAPI + Socket.IO + VTK 后端计算与渲染引擎**
 
-`Python >= 3.13` · `FastAPI + Socket.IO` · `VTK 9.6` · 共享内核 [`Isotome v0.1.0`](https://github.com/junforge-dev/isotome) · 支持 Electron / Web / iOS
+`Python >= 3.13` · `FastAPI + Socket.IO` · `VTK 9.6` · 共享内核 [`Isotome 17cc5d9`](https://github.com/junforge-dev/isotome/commit/17cc5d91987b4c8578941d5e3e3d7f24460292b4) · 支持 Electron / Web / iOS
 
 DicomVision Server 是 DicomVision 的核心服务层，承担 DICOM 解析发现、PACS 查询拉取、未加窗数值切片及体数据传输、MPR / CPR / 4D / VTK 3D 渲染、PET/CT 定量融合、分割、测量、物理 QA 与本地 AI 调度，并通过同一套 REST + Socket.IO 协议向桌面端、浏览器端与移动端提供一致状态。
 
@@ -45,7 +49,7 @@ flowchart LR
 | **3D 可视化** | VTK 体渲染与 Surface 渲染，支持自适应模板（AAA/CT/CTA/MR/CBCT）、去床板、自由裁剪、相机重置、移动端视口适配与 WebP/WebRTC 双传输。 |
 | **PET/CT 定量与融合** | PET `SUVbw` / `SUVbsa` / `SUL` / `kBq/ml` / `%ID/g` 定量计算、融合切面渲染、手动刚性配准与配准保存。 |
 | **定量 QA 与测量** | 实时 hover/draft 测量指标、点源 Bead MTF（高斯负旁瓣回退 Tukey 且背景不足时保留 `mtf-fallback-background-incomplete` HTTP 422 语义）、斜坡线 Ramp FWHM、水模 CT 值/噪声/均匀性与外部空气 QA。 |
-| **分割与本地 AI** | MPR 阈值分割、球形 VOI、NRRD / DICOM SEG 数据流（`/api/v1/segmentation/*`），以及本地 TotalSegmentator、MONAI 肺结节与 PyRadiomics 组学进程调度与边界校验（`/api/v1/ai/*`）。 |
+| **分割与本地 AI** | MPR 阈值分割、球形 VOI、工作区内标准二值 SEG 的源序列匹配、编辑与导出（`/api/v1/dicom/seg/{seriesId}/*`），AI 工作进程的 NRRD 交换、DicomVision 蒙版归档导入与导出（`/api/v1/segmentation/*`），以及本地 TotalSegmentator、MONAI 肺结节与 PyRadiomics 组学进程调度与边界校验（`/api/v1/ai/*`）。 |
 | **DICOM 编辑与导出** | VR 感知单条/批量 Tag 编辑、选择性元数据拷贝（不改动像素，不擦除烧录文字）、DICOM SR/GSPS 导出与导入、工作区生命周期接口（`/api/v1/workspace/*`）。 |
 
 ### 4D MPR 与门控 CT 一致性规则

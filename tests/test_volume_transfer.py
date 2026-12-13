@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+from pydicom.dataset import Dataset
 
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.slice import VolumeRequest
@@ -40,11 +41,10 @@ def test_volume_transfer_full_res_and_lod_budget(monkeypatch) -> None:
         world_to_ijk=np.linalg.inv(kji_to_patient),
         spacing_hint_mm=(2.5, 0.9, 0.4),
     )
-    dataset = SimpleNamespace(
-        Modality="CT",
-        PhotometricInterpretation="MONOCHROME2",
-        FrameOfReferenceUID="2.25.777",
-    )
+    dataset = Dataset()
+    dataset.Modality = "CT"
+    dataset.PhotometricInterpretation = "MONOCHROME2"
+    dataset.FrameOfReferenceUID = "2.25.777"
     series = SeriesRecord(
         series_id="s-vol",
         folder_path="/tmp/s-vol",

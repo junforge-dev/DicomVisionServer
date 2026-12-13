@@ -7,6 +7,7 @@ from PIL import Image
 from app.models.measurement import MeasurementRecord
 from app.models.viewer import InstanceRecord, ViewRecord
 from app.services.dicom_cache import CachedDicom
+from isotome_core.model.dicom_types import VoiLut
 from app.services.viewport_transformer import AffineTransform
 
 LayerSpace = Literal["image", "screen"]
@@ -70,6 +71,7 @@ class RenderContext:
     # A scalar is used for grayscale images. Colour images may provide one
     # value per channel so their padding follows the active colour LUT.
     background_cval: float | tuple[int, ...] = 0.0
+    voi_lut: VoiLut | None = None
 
 
 class RenderLayer(Protocol):

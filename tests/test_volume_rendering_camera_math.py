@@ -496,6 +496,7 @@ def test_volume_renderer_reuses_transfer_and_sampling_configuration(monkeypatch)
     request = _build_volume_request("view-a")
     calls: list[str] = []
     session = SimpleNamespace(
+        model_to_patient=None,
         canvas_size=(request.canvas_width, request.canvas_height),
         render_window=SimpleNamespace(SetSize=lambda *_args: None),
         transfer_function_token=None,

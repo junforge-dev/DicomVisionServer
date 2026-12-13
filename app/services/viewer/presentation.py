@@ -2,8 +2,11 @@ from __future__ import annotations
 
 """DICOM export, corner overlays, orientation, and formatting."""
 
-from app.services.webp_3d_encoder import encode_lossless_3d_webp
+from isotome_core.dicom_grid import standardized_stack_affine
+from isotome_core.pet_grid import plan_pet_grid
+
 from app.services.dicom_geometry import stack_patient_axes
+from app.services.webp_3d_encoder import encode_lossless_3d_webp
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -17,7 +20,7 @@ class ViewerPresentationMixin:
         if 0 <= view.current_index < len(series.instances):
             instance = series.instances[view.current_index]
             if instance.sop_instance_uid:
-                cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+                cached = compat.dicom_cache.get_registered(instance)
                 return cached.dataset
 
         _, cached = self._get_reference_instance_and_cache(series)
@@ -376,7 +379,7 @@ class ViewerPresentationMixin:
         for instance in series.instances:
             if not instance.sop_instance_uid:
                 continue
-            return instance, compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+            return instance, compat.dicom_cache.get_registered(instance)
         return None, None
 
     @staticmethod
@@ -390,7 +393,7 @@ class ViewerPresentationMixin:
         instance = series.instances[clamped_index]
         if not instance.sop_instance_uid:
             return compat.ViewerService._get_reference_instance_and_cache(series)
-        return instance, compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+        return instance, compat.dicom_cache.get_registered(instance)
 
     @staticmethod
     def _corner_info_tag(value: str | None) -> tuple[str, ...]:
@@ -616,6 +619,7 @@ class ViewerPresentationMixin:
         physical_position: np.ndarray | None = None,
         physical_normal: np.ndarray | None = None,
         resampled: bool = False,
+        voi_lut_active: bool = False,
     ) -> CornerInfoOverlay:
         zoom = self._format_number(view.zoom, precision=2, suffix="x")
         physical_location = None
@@ -634,7 +638,7 @@ class ViewerPresentationMixin:
             )
         viewport_location = self._join_non_empty("  ", viewport_label, physical_location)
         image_index = f"Im: {current_index + 1}/{total_slices}" if show_image_index and total_slices > 0 else None
-        window_level = self._build_window_label(view.window_width, view.window_center)
+        window_level = "VOI LUT" if voi_lut_active else self._build_window_label(view.window_width, view.window_center)
         slice_location = self._format_number(getattr(dataset, "SliceLocation", None), precision=2, suffix="mm")
         instance_number = self._safe_text(getattr(dataset, "InstanceNumber", None))
         sop_uid = self._safe_text(getattr(dataset, "SOPInstanceUID", None))
@@ -852,93 +856,56 @@ class ViewerPresentationMixin:
         return np.asarray(fallback_center, dtype=np.float64)
 
     def _get_series_patient_transform(self, series: SeriesRecord) -> VolumePatientTransform | None:
-        cached_transform = self._series_patient_transform_cache.get(series.series_id, Ellipsis)
-        if cached_transform is not Ellipsis:
-            return cached_transform
+        key = self._build_series_volume_cache_key(series)
+        cached = self._series_patient_transform_cache.get(key, Ellipsis)
+        if cached is not Ellipsis:
+            return cached
+        transform = self._build_series_patient_transform(series)
+        self._series_patient_transform_cache[key] = transform
+        return transform
 
-        slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, Dataset]] = []
-        for instance in series.instances:
-            if not instance.sop_instance_uid:
-                continue
-            cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
-            dataset = cached.dataset
-            slice_entries.append((
-                cached.source_pixels,
-                self._get_dataset_orientation(dataset),
-                self._get_dataset_position(dataset),
-                dataset,
-            ))
-
-        if not slice_entries:
-            self._series_patient_transform_cache[series.series_id] = None
+    def _build_series_patient_transform(self, series: SeriesRecord) -> VolumePatientTransform | None:
+        datasets = [
+            compat.dicom_cache.get_registered(instance).dataset
+            for instance in series.instances if instance.sop_instance_uid
+        ]
+        if not datasets:
             return None
-
-        orientation = next((item[1] for item in slice_entries if item[1] is not None), None)
-        if orientation is None:
-            self._series_patient_transform_cache[series.series_id] = None
+        first = datasets[0]
+        orientation = self._get_dataset_orientation(first)
+        mapping = get_standardized_axis_mapping(orientation) if orientation is not None else None
+        if mapping is None:
             return None
-
-        axis_mapping = get_standardized_axis_mapping(orientation)
-        if axis_mapping is None:
-            self._series_patient_transform_cache[series.series_id] = None
-            return None
-
-        positions = [item[2] for item in slice_entries]
+        positions = [self._get_dataset_position(dataset) for dataset in datasets]
         if any(position is None for position in positions):
-            ordered_entries = slice_entries
+            return None
+        if self._is_pet_series(series):
+            try:
+                plan = plan_pet_grid(orientation, positions)
+            except ValueError:
+                return None
+            ordered = np.asarray(plan.origin_patient) + plan.target_distances_mm[:, None] * mapping.slice_direction
         else:
-            ordered_entries = sorted(
-                slice_entries,
-                key=lambda item: float(np.dot(item[2], axis_mapping.slice_direction)) if item[2] is not None else 0.0,
-            )
-
-        first_dataset = ordered_entries[0][3]
-        pixel_spacing = getattr(first_dataset, "PixelSpacing", None)
-        if pixel_spacing is None or len(pixel_spacing) < 2:
-            self._series_patient_transform_cache[series.series_id] = None
-            return None
-
+            ordered = np.asarray(sorted(positions, key=lambda pos: float(pos @ mapping.slice_direction)))
         try:
-            row_spacing = abs(float(pixel_spacing[0]))
-            col_spacing = abs(float(pixel_spacing[1]))
-        except (TypeError, ValueError):
-            self._series_patient_transform_cache[series.series_id] = None
+            row_mm, col_mm = map(float, first.PixelSpacing)
+            shape = (len(ordered), int(first.Rows), int(first.Columns))
+        except (AttributeError, ValueError, TypeError):
             return None
-
-        ordered_positions = [item[2] for item in ordered_entries if item[2] is not None]
-        slice_spacing = self._estimate_slice_spacing(ordered_positions, axis_mapping.slice_direction, first_dataset)
-
-        raw_axis_vectors = (axis_mapping.slice_direction, axis_mapping.column_direction, axis_mapping.row_direction)
-        raw_axis_steps = (slice_spacing, row_spacing, col_spacing)
-        raw_lengths = (
-            len(ordered_entries),
-            int(getattr(first_dataset, "Rows", 0) or 0),
-            int(getattr(first_dataset, "Columns", 0) or 0),
+        affine = standardized_stack_affine(
+            mapping, ordered, (row_mm, col_mm), shape,
+            self._estimate_slice_spacing([], mapping.slice_direction, first),
         )
-        if any(length <= 0 for length in raw_lengths):
-            self._series_patient_transform_cache[series.series_id] = None
+        if affine is None:
             return None
-
-        if ordered_entries[0][2] is None:
-            self._series_patient_transform_cache[series.series_id] = None
-            return None
-
-        origin = np.asarray(ordered_entries[0][2], dtype=np.float64)
-        for canonical_axis, raw_axis in enumerate(axis_mapping.transpose_order):
-            if axis_mapping.canonical_signs[canonical_axis] < 0:
-                origin = origin + raw_axis_vectors[raw_axis] * raw_axis_steps[raw_axis] * float(raw_lengths[raw_axis] - 1)
-
-        axis_vectors = tuple(
-            raw_axis_vectors[raw_axis] * raw_axis_steps[raw_axis] * float(axis_mapping.canonical_signs[canonical_axis])
-            for canonical_axis, raw_axis in enumerate(axis_mapping.transpose_order)
+        return VolumePatientTransform(
+            origin=affine[:3, 3], axis_vectors=tuple(affine[:3, i] for i in range(3)),
+            shape=tuple(shape[i] for i in mapping.transpose_order),
         )
-        shape = tuple(raw_lengths[raw_axis] for raw_axis in axis_mapping.transpose_order)
-        result = VolumePatientTransform(origin=origin, axis_vectors=axis_vectors, shape=shape)
-        self._series_patient_transform_cache[series.series_id] = result
-        return result
 
     def _get_series_volume_geometry(self, series: SeriesRecord, volume_shape: tuple[int, int, int]) -> VolumeGeometry:
-        cached_geometry = self._series_volume_geometry_cache.get(series.series_id)
+        key = self._build_series_volume_cache_key(series)
+        cached_geometry = self._series_volume_geometry_cache.get(key)
         normalized_shape = tuple(int(value) for value in volume_shape)
         if cached_geometry is not None and cached_geometry.shape_ijk == normalized_shape:
             return cached_geometry
@@ -947,7 +914,7 @@ class ViewerPresentationMixin:
         geometry = build_geometry_from_patient_transform(transform) if transform is not None else build_identity_geometry(normalized_shape)
         if geometry.shape_ijk != normalized_shape:
             geometry = build_identity_geometry(normalized_shape)
-        self._series_volume_geometry_cache[series.series_id] = geometry
+        self._series_volume_geometry_cache[key] = geometry
         return geometry
 
     @staticmethod
@@ -974,6 +941,15 @@ class ViewerPresentationMixin:
             return legacy_frame_to_cursor(frame, geometry, reference_center=frame.center)
 
         group = view.view_group
+        grid_key = geometry.grid_key()
+        if group.mpr_cursor_grid is not None and group.mpr_cursor_grid != grid_key:
+            group.mpr_cursor = None
+            group.mpr_reference_center = None
+            group.mpr_model_rotation_pivot_world = None
+            group.mpr_independent_plane_normals.clear()
+            group.rotation_drag = None
+            group.numeric_crosshair_drag = None
+        group.mpr_cursor_grid = grid_key
         if group.mpr_cursor is not None:
             return self._deserialize_mpr_cursor_record(group.mpr_cursor)
 
@@ -1097,6 +1073,7 @@ class ViewerPresentationMixin:
             for value in world_to_ijk_point(geometry, cursor.reference_center_world)
         )
         group.mpr_cursor = self._serialize_mpr_cursor_record(cursor)
+        group.mpr_cursor_grid = geometry.grid_key()
         center_ijk = world_to_ijk_point(geometry, cursor.center_world)
         group.axial_index = int(max(0, min(int(np.round(center_ijk[0])), volume_shape[0] - 1)))
         group.coronal_index = int(max(0, min(int(np.round(center_ijk[1])), volume_shape[1] - 1)))
@@ -1513,11 +1490,11 @@ class ViewerPresentationMixin:
 
     @staticmethod
     def _build_window_label(window_width: float | None, window_center: float | None) -> str | None:
-        ww = compat.ViewerService._format_number(window_width, precision=0)
-        wl = compat.ViewerService._format_number(window_center, precision=0)
-        if ww is None and wl is None:
+        if window_width is None and window_center is None:
             return None
-        return f"W: {ww or '-'} L: {wl or '-'}"
+        ww = "-" if window_width is None else f"{window_width:.6g}"
+        wl = "-" if window_center is None else f"{window_center:.6g}"
+        return f"W: {ww} L: {wl}"
 
     @staticmethod
     def _resolve_window_min(window_width: float | None, window_center: float | None) -> float | None:

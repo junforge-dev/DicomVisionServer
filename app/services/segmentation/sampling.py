@@ -211,7 +211,7 @@ class MaskSamplingService:
     def cache_info(self):
         with self._lock:
             return dict(frames=len(self._frames), sources=len(self._sources), layers=len(self._layers),
-                        source_bytes=sum(s.hu_zyx.nbytes for s in self._sources.values()),
+                        source_bytes=sum(s.pixel_bytes for s in self._sources.values()),
                         layer_bytes=sum(len(v.data) for v in self._layers.values()))
 
     def prune_sources(self):
@@ -417,10 +417,10 @@ class MaskSamplingService:
                         self._layers.move_to_end(key)
                 while len(self._layers) > MAX_LAYERS or sum(len(v.data) for v in self._layers.values()) > MAX_CACHE_BYTES:
                     self._layers.popitem(last=False)
-                if source.hu_zyx.nbytes <= MAX_SOURCE_CACHE_BYTES:
+                if source.pixel_bytes <= MAX_SOURCE_CACHE_BYTES:
                     self._sources[frame.start.ticket] = source
                     self._sources.move_to_end(frame.start.ticket)
-                while len(self._sources) > MAX_SOURCES or sum(s.hu_zyx.nbytes for s in self._sources.values()) > MAX_SOURCE_CACHE_BYTES:
+                while len(self._sources) > MAX_SOURCES or sum(s.pixel_bytes for s in self._sources.values()) > MAX_SOURCE_CACHE_BYTES:
                     self._sources.popitem(last=False)
                 return _slice(source, plane, layers, collection.revision, mask_epoch, phase_key)
 

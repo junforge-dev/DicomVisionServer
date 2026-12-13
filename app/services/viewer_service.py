@@ -35,7 +35,7 @@ class ViewerService(
             max_bytes=VOLUME_CACHE_MAX_BYTES,
             on_evict=self._handle_series_volume_cache_evict,
         )
-        self._pet_display_volume_cache: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
+        self._pet_display_volume_cache: OrderedDict[tuple[object, ...], FusionPetDisplayVolume] = OrderedDict()
         self._pet_display_volume_cache_bytes = 0
         self._pet_quantification_context_cache: dict[str, PetQuantificationContext] = {}
         self._mpr_plane_cache: OrderedDict[tuple[object, ...], tuple[np.ndarray, int, int]] = OrderedDict()

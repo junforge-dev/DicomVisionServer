@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -59,8 +58,7 @@ class DicomUploadRoute(APIRoute):
 
 router = APIRouter(prefix="/dicom", tags=["dicom"], route_class=DicomUploadRoute)
 settings = get_settings()
-BUNDLED_SAMPLE_DICOM_PATH = Path(__file__).resolve().parents[3] / "sample-data" / "test"
-MAC_LOCAL_SAMPLE_DICOM_PATH = Path("/Users/jun/Documents/test_dicom/py_test_path/py_test_path2")
+BUNDLED_SAMPLE_DICOM_PATH = Path(__file__).resolve().parents[3] / "generated-demo"
 
 
 def _resolve_existing_path(path: Path) -> str | None:
@@ -68,19 +66,6 @@ def _resolve_existing_path(path: Path) -> str | None:
     if expanded_path.exists():
         return str(expanded_path.resolve())
     return None
-
-
-def _local_sample_dicom_candidates() -> tuple[Path, ...]:
-    if sys.platform == "darwin":
-        return (MAC_LOCAL_SAMPLE_DICOM_PATH,)
-    return ()
-
-
-def _is_bundled_sample_path(path: str) -> bool:
-    try:
-        return Path(path).expanduser().resolve() == BUNDLED_SAMPLE_DICOM_PATH.resolve()
-    except OSError:
-        return False
 
 
 def _dicom_artifact_headers(
@@ -140,13 +125,6 @@ def _dicom_tag_artifact_headers(
 
 def _resolve_sample_dicom_path() -> str:
     configured_sample_path = (settings.web_sample_dicom_path or "").strip()
-    prefer_local_sample = configured_sample_path == "" or _is_bundled_sample_path(configured_sample_path)
-    if prefer_local_sample:
-        for candidate_path in _local_sample_dicom_candidates():
-            resolved_candidate_path = _resolve_existing_path(candidate_path)
-            if resolved_candidate_path:
-                return resolved_candidate_path
-
     if configured_sample_path:
         configured_path = _resolve_existing_path(Path(configured_sample_path))
         if configured_path:
@@ -217,11 +195,7 @@ def load_sample_folder(
     """Load the demo dataset used by the web preview mode."""
     sample_path = _resolve_sample_dicom_path()
     response = series_registry.load_folder(LoadFolderRequest(folderPath=sample_path), workspace_id=workspace_id)
-    return LoadSampleResponse(
-        seriesId=response.series_id,
-        seriesList=response.series_list,
-        samplePath=sample_path,
-    )
+    return LoadSampleResponse(**response.model_dump(), samplePath=sample_path)
 
 
 @router.post(

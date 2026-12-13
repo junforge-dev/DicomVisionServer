@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 from fastapi import HTTPException
 
-from app.schemas.slice import SliceFrameHeader, SliceGeometry, SliceLayer, SliceRequest
+from app.schemas.slice import SliceFrameHeader, SliceGeometry, SliceLayer, SliceRequest, frame_geometry
 from app.services.dicom_geometry import stack_patient_axes
 from app.services.mpr import reslice_plane
-from app.services.mr_display import without_padding as _without_padding, scalar_unit
+from app.services.mr_display import active_voi_function, scalar_unit, without_padding as _without_padding
 from app.services.mpr.planes import plane_image_point_to_world
 from app.services.series_registry import series_registry
+from app.services.series_references import current_presentation_states
 from app.services.viewer_fusion import (
     FUSION_PANE_CT_AXIAL, FUSION_PANE_PET_AXIAL, FUSION_PANE_OVERLAY_AXIAL,
     FUSION_PANE_PET_CORONAL_MIP, build_fusion_axial_display_plane,
@@ -26,7 +27,7 @@ from app.services.viewer_fusion import (
 )
 
 if TYPE_CHECKING:
-    from app.models.viewer import ViewRecord
+    from app.models.viewer import PresentationMeasurementRecord, ViewRecord
     from app.services.viewer_service import ViewerService
 
 
@@ -133,20 +134,8 @@ def _base_metadata(service, view, series, dataset, current, total, *, geometry=N
         "sourceFrameNumber": 1 if geometry is None else None,
         "referenceSopInstanceUid": (str(getattr(dataset, "SOPInstanceUID", "")) or None) if geometry is not None else None,
         "modality": str(getattr(series, "modality", "")),
-        "windowFunction": "LINEAR_EXACT",
+        "windowFunction": active_voi_function(dataset, view.window_width, view.window_center),
     }
-
-
-def _numeric_volume(service, series):
-    volume = np.asarray(service._get_series_volume(series), dtype=np.float32)
-    entries = [service._get_indexed_instance_and_cache(series, index)[1] for index in range(len(series.instances))]
-    if not any(hasattr(item.dataset, "PixelPaddingValue") for item in entries):
-        return volume
-    return service._build_standardized_volume([
-        (_without_padding(item.source_pixels, item.dataset),
-         service._get_dataset_orientation(item.dataset), service._get_dataset_position(item.dataset))
-        for item in entries
-    ])
 
 
 def _pet_metadata(service, series, volume, view, *, native=False):
@@ -197,7 +186,7 @@ def _canonicalize_overlay(overlay, inverse):
 
 
 def _sample_mpr(service, view, series):
-    volume = _numeric_volume(service, series)
+    volume = service._get_series_volume(series)
     viewport = service._resolve_mpr_viewport(view)
     context = service._build_mpr_pose_context(view, volume.shape, series=series)
     plane = context.poses[viewport]
@@ -267,8 +256,8 @@ def _sample_mpr(service, view, series):
 def _sample_fusion(service, view):
     group, ct_series, pet_series = service._resolve_fusion_group_series(view)
     role = service._resolve_fusion_pane_role(view)
-    ct_volume = _numeric_volume(service, ct_series)
-    pet_volume = _numeric_volume(service, pet_series)
+    ct_volume = service._get_series_volume(ct_series)
+    pet_volume = service._get_series_volume(pet_series)
     ct_geometry = service._get_series_volume_geometry(ct_series, ct_volume.shape)
     pet_geometry = service._get_series_volume_geometry(pet_series, pet_volume.shape)
     _, ct_cached = service._get_reference_instance_and_cache(ct_series)
@@ -348,6 +337,20 @@ def _sample_fusion(service, view):
     return geometry, layers, metadata
 
 
+def _presentation_path(measurement: PresentationMeasurementRecord) -> list[tuple[float, float]]:
+    points = [(point.x, point.y) for point in measurement.points]
+    if measurement.tool_type == "rect":
+        (x0, y0), (x1, y1) = points
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    if measurement.tool_type == "ellipse":
+        lo, hi = np.asarray(points)
+        angles = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+        outline = (lo + hi) / 2 + (hi - lo) / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
+        points = [tuple(vertex) for vertex in outline]
+        points.append(points[0])
+    return points
+
+
 def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest | None = None) -> NumericSlice:
     from app.services.segmentation.sampling import mask_sampling
     if service._is_3d_view_type(view.view_type):
@@ -377,22 +380,36 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
         dataset = cached.dataset
         pixels = cached.source_pixels
         if pixels.ndim == 2:
-            pixels = _without_padding(pixels, dataset)
+            pixels = cached.numeric_pixels()
         geometry = stack_geometry(dataset, pixels.shape)
         layers = [("image", pixels, dataset)]
         metadata = _base_metadata(service, view, series, dataset, view.current_index, len(series.instances))
-        # These are sampled source-image vertices, not editable spline controls.
+        lut = getattr(cached, "voi_lut", None)
+        if lut is not None and view.prefer_voi_lut:
+            metadata["windowFunction"] = "LUT"
+            metadata["voiLut"] = {"first": lut.first, "values": list(lut.values)}
+        if getattr(cached, "source_instance_content_key", None):
+            metadata["sourceInstanceContentKey"] = cached.source_instance_content_key
+        # Deliver native-pixel GSPS paths and annotations only on the referenced image.
         if series.presentation_states_by_sop_uid and int(getattr(dataset, "NumberOfFrames", 1) or 1) == 1:
             source_sop_uid = metadata.get("sourceSopInstanceUid")
-            if source_sop_uid and source_sop_uid not in getattr(series, "ambiguous_sop_instance_uids", ()):
-                states = series.presentation_states_by_sop_uid.get(source_sop_uid, ())
-            else:
-                states = ()
-            paths = [{"measurementId": m.measurement_id, "pixelPoints": [(p.x, p.y) for p in m.points],
-                      "labelLines": list(m.label_lines)}
-                     for state in states for m in state.measurements if m.tool_type == "polyline"]
-            if paths:
-                metadata["presentationPolylines"] = paths
+            if source_sop_uid and source_sop_uid not in series.ambiguous_sop_instance_uids:
+                states = current_presentation_states(series, source_sop_uid)
+                paths = [
+                    {"measurementId": item.measurement_id, "pixelPoints": _presentation_path(item),
+                     "labelLines": list(item.label_lines)}
+                    for state in states for item in state.measurements
+                ]
+                annotations = [
+                    {"annotationId": item.annotation_id, "toolType": item.tool_type,
+                     "pixelPoints": [(p.x, p.y) for p in item.points],
+                     "text": item.text, "color": item.color, "size": item.size}
+                    for state in states for item in state.annotations
+                ]
+                if paths:
+                    metadata["presentationPolylines"] = paths
+                if annotations:
+                    metadata["presentationAnnotations"] = annotations
         if service._is_pet_series(series):
             metadata["petInfo"] = _pet_metadata(service, series, service._get_series_native_slice_volume(series), view, native=True)
     binary = bytearray()
@@ -415,13 +432,13 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
     if mask_start is not None and geometry.pixel_to_patient is not None:
         mask_ref, mask_reason = mask_sampling.finish_frame(mask_start, geometry.pixel_to_patient,
             geometry.width, geometry.height, frame_id=frame_id)
-        metadata['maskPlane'] = mask_ref.model_dump(by_alias=True) if mask_ref else None
+        metadata['maskPlane'] = (mask_ref.model_dump(by_alias=True) | {'dataVersion': version}) if mask_ref else None
     else:
         metadata['maskPlane'] = None
     metadata['maskPlaneUnavailable'] = mask_reason or ('patient-geometry-unavailable' if metadata['maskPlane'] is None else None)
     header = SliceFrameHeader(viewId=view.view_id, requestId=request.request_id if request else "",
         generation=request.generation if request else 0, frameId=frame_id, dataVersion=version,
-        geometry=geometry, layers=descriptors, metadata=metadata)
+        geometry=frame_geometry(geometry, frame_id), layers=descriptors, metadata=metadata)
     return NumericSlice(header=header, pixels=bytes(binary))
 
 

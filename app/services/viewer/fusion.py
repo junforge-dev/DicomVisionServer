@@ -817,13 +817,7 @@ class ViewerFusionMixin:
             render_plan.render_view.height,
             (perf_counter() - render_started_at) * 1000.0,
         )
-        frame_id, data_version = self._build_remote_frame_identity(
-            view,
-            ct_series,
-            slice_index=fusion_result.slice_index,
-            fusion_revision=int(group.fusion_revision),
-            secondary_series_id=pet_series.series_id,
-        )
+        frame_id, data_version = self._build_remote_frame_identity(view, ct_series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=fusion_result.slice_index, total=max(1, fusion_result.slice_total)),

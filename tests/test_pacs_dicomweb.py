@@ -1,12 +1,14 @@
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
@@ -15,6 +17,8 @@ from app.api.routes import pacs as pacs_route
 from app.main import fastapi_app
 from app.schemas.dicom import LoadFolderRequest, LoadFolderResponse, SeriesSummary
 from app.schemas.pacs import (
+    PacsDimseProfile,
+    PacsDimseSeriesDownloadRequest,
     PacsDicomwebProfile,
     PacsDicomwebTestResponse,
     PacsQidoSeriesQueryRequest,
@@ -22,6 +26,8 @@ from app.schemas.pacs import (
     PacsSeriesPreviewRequest,
     PacsWadoSeriesDownloadRequest,
 )
+from app.services.pacs_dimse_job_service import PacsDimseDownloadJobService
+from app.services.pacs_dimse_service import PacsDimseError
 from app.services.pacs_dicomweb_service import PacsDicomwebError, PacsDicomwebService
 from app.services.pacs_wado_job_service import PacsWadoDownloadJobService
 
@@ -359,6 +365,9 @@ def test_wado_download_job_registers_downloaded_series(monkeypatch, tmp_path: Pa
         assert (folder / "IM_0002.dcm").read_bytes() == b"DICOM 1.2.3.2"
         return LoadFolderResponse(
             seriesId="series-1",
+            changedSeriesIds=["series-1"],
+            removedSeriesIds=["retired"],
+            retiredMaskSeriesIds=["replaced"],
             seriesList=[
                 SeriesSummary(
                     seriesId="series-1",
@@ -391,11 +400,17 @@ def test_wado_download_job_registers_downloaded_series(monkeypatch, tmp_path: Pa
     assert status.processed_count == 2
     assert status.total_count == 2
     assert status.series_id == "series-1"
+    assert status.changed_series_ids == ["series-1"]
+    assert status.removed_series_ids == ["retired"]
+    assert status.retired_mask_series_ids == ["replaced"]
     assert status.series_list[0].series_instance_uid == "4.5.6"
 
 
-def test_wado_download_job_deletes_failed_partial_cache(tmp_path: Path) -> None:
-    class FakeDicomwebService:
+@pytest.mark.parametrize("transport", ["dicomweb", "dimse"])
+def test_failed_download_removes_partial_cache_before_reporting_failure(
+    tmp_path: Path, monkeypatch, transport: str,
+) -> None:
+    class FailingPacs:
         def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str) -> list[str]:
             return ["1.2.3.1", "1.2.3.2"]
 
@@ -411,14 +426,36 @@ def test_wado_download_job_deletes_failed_partial_cache(tmp_path: Path) -> None:
                 raise PacsDicomwebError("download failed")
             return b"DICOM 1.2.3.1"
 
-    service = PacsWadoDownloadJobService(dicomweb_service=FakeDicomwebService(), cache_root=tmp_path)  # type: ignore[arg-type]
-    initial = service.create_job(
-        PacsWadoSeriesDownloadRequest(
-            profile=_profile(),
-            studyInstanceUid="1.2.3",
-            seriesInstanceUid="4.5.6",
-        )
-    )
+        def retrieve_series(self, profile, *, output_dir, **kwargs):
+            output_dir.mkdir()
+            (output_dir / "IM_0001.dcm").write_bytes(b"DICOM 1.2.3.1")
+            raise PacsDimseError("download failed")
+
+    ids = {"studyInstanceUid": "1.2.3", "seriesInstanceUid": "4.5.6"}
+    if transport == "dicomweb":
+        service = PacsWadoDownloadJobService(dicomweb_service=FailingPacs(), cache_root=tmp_path)
+        request = PacsWadoSeriesDownloadRequest(profile=_profile(), **ids)
+    else:
+        service = PacsDimseDownloadJobService(dimse_service=FailingPacs(), cache_root=tmp_path)
+        profile = PacsDimseProfile(id="1", name="test", host="127.0.0.1", calledAeTitle="TEST")
+        request = PacsDimseSeriesDownloadRequest(profile=profile, **ids)
+
+    entered, release = threading.Event(), threading.Event()
+    delete_job_cache = service._delete_job_cache_dir
+
+    def slow_delete(job_id):
+        entered.set()
+        assert release.wait(timeout=5)
+        delete_job_cache(job_id)
+
+    monkeypatch.setattr(service, "_delete_job_cache_dir", slow_delete)
+    initial = service.create_job(request)
+    try:
+        assert entered.wait(timeout=5)
+        assert (tmp_path / initial.job_id / "IM_0001.dcm").exists()
+        assert service.get_status(initial.job_id).status == "running"
+    finally:
+        release.set()
 
     status = initial
     for _ in range(50):
@@ -430,6 +467,7 @@ def test_wado_download_job_deletes_failed_partial_cache(tmp_path: Path) -> None:
     assert status.status == "failed"
     assert status.error == "download failed"
     assert not (tmp_path / initial.job_id).exists()
+    service.shutdown()
 
 
 def test_wado_download_job_can_be_cancelled(tmp_path: Path) -> None:
@@ -477,11 +515,17 @@ def test_wado_download_job_can_be_cancelled(tmp_path: Path) -> None:
     assert not (tmp_path / initial.job_id).exists()
 
 
-def test_wado_download_job_removes_stale_cache_dirs(tmp_path: Path) -> None:
-    stale_cache_dir = tmp_path / "stale-job"
+@pytest.mark.parametrize(
+    ("service_type", "job_prefix"),
+    [(PacsWadoDownloadJobService, ""), (PacsDimseDownloadJobService, "dimse-")],
+)
+def test_pacs_cleanup_waits_for_concurrent_sweep_and_preserves_other_transport(
+    tmp_path: Path, monkeypatch, service_type, job_prefix: str,
+) -> None:
+    stale_cache_dir = tmp_path / (job_prefix + "a" * 32)
     stale_cache_dir.mkdir()
     (stale_cache_dir / "IM_0001.dcm").write_bytes(b"stale")
-    fresh_cache_dir = tmp_path / "fresh-job"
+    fresh_cache_dir = tmp_path / (job_prefix + "b" * 32)
     fresh_cache_dir.mkdir()
     (fresh_cache_dir / "IM_0001.dcm").write_bytes(b"fresh")
 
@@ -489,16 +533,43 @@ def test_wado_download_job_removes_stale_cache_dirs(tmp_path: Path) -> None:
     os.utime(stale_cache_dir / "IM_0001.dcm", (stale_timestamp, stale_timestamp))
     os.utime(stale_cache_dir, (stale_timestamp, stale_timestamp))
 
-    service = PacsWadoDownloadJobService(
-        dicomweb_service=object(),  # type: ignore[arg-type]
-        cache_root=tmp_path,
-        cache_max_age_seconds=60,
-    )
+    other_cache_dir = tmp_path / (("" if job_prefix else "dimse-") + "c" * 32)
+    other_cache_dir.mkdir()
+    os.utime(other_cache_dir, (stale_timestamp, stale_timestamp))
+    entered, release = threading.Event(), threading.Event()
+    delete_cache_dir = service_type._delete_cache_dir
 
-    service.cleanup_cache()
+    def slow_delete(service, path):
+        if path == stale_cache_dir:
+            # Removing the first file refreshes the parent directory's mtime.
+            (path / "IM_0001.dcm").unlink()
+            entered.set()
+            assert release.wait(timeout=5)
+        delete_cache_dir(service, path)
+
+    monkeypatch.setattr(service_type, "_delete_cache_dir", slow_delete)
+    service = service_type(cache_root=tmp_path, cache_max_age_seconds=60)
+    explicit_sweep_started = threading.Event()
+
+    def explicit_sweep():
+        explicit_sweep_started.set()
+        service.cleanup_cache()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert entered.wait(timeout=5)
+            sweep = pool.submit(explicit_sweep)
+            assert explicit_sweep_started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                sweep.result(timeout=0.1)
+        finally:
+            release.set()
+        sweep.result(timeout=5)
 
     assert not stale_cache_dir.exists()
     assert fresh_cache_dir.exists()
+    assert other_cache_dir.exists()
+    service.shutdown()
 
 
 def test_pacs_test_connection_endpoint_uses_service(monkeypatch) -> None:
@@ -516,3 +587,25 @@ def test_pacs_test_connection_endpoint_uses_service(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "statusCode": 200, "message": "ok"}
+
+
+def test_wado_multipart_preserves_dicom_file_and_all_pixels():
+    from pydicom import dcmread
+
+    ds = dcmread(BytesIO(_dicom_instance_bytes()))
+    ds.BitsAllocated = ds.BitsStored = 8
+    ds.HighBit = 7
+    for last in (32, 13, 10, 9, 65):
+        ds.PixelData = bytes([0, 1, 2, last])
+        stream = BytesIO()
+        ds.save_as(stream, enforce_file_format=True)
+        original = stream.getvalue()
+        body = b"--wado\r\nContent-Type: application/dicom\r\n\r\n" + original + b"\r\n--wado--\r\n"
+        response = httpx.Response(200, headers={"Content-Type": 'multipart/related; boundary="wado"'}, content=body)
+        service = PacsDicomwebService(transport=httpx.MockTransport(lambda request: response))
+        received = service.download_instance(
+            _profile(), study_instance_uid=ds.StudyInstanceUID, series_instance_uid=ds.SeriesInstanceUID,
+            sop_instance_uid=ds.SOPInstanceUID,
+        )
+        assert received == original
+        assert dcmread(BytesIO(received)).pixel_array.tolist() == [[0, 1], [2, last]]

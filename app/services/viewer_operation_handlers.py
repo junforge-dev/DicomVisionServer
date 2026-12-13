@@ -491,6 +491,7 @@ def _handle_window_operation(
         return _render_single()
 
     if payload.action_type is None and (payload.ww is not None or payload.wl is not None):
+        view.prefer_voi_lut = payload.sub_op_type == "restoreSourceWindow"
         if payload.ww is not None:
             view.window_width = float(payload.ww)
         if payload.wl is not None:

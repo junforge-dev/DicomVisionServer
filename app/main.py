@@ -9,6 +9,7 @@ from app.api.routes.local_ai import router as local_ai_router
 from app.api.routes.segmentation import router as segmentation_router
 
 from app.api.routes.dicom import router as dicom_router
+from app.api.routes.dicom_seg import router as dicom_seg_router
 from app.api.routes.health import router as health_router
 from app.api.routes.pacs import router as pacs_router
 from app.api.routes.view import router as view_router
@@ -82,7 +83,7 @@ async def application_lifespan(_app: FastAPI):
 
 fastapi_app = FastAPI(
     title=settings.app_name,
-    version="3.5.0",
+    version="3.6.0",
     docs_url="/docs" if settings.api_docs_enabled else None,
     redoc_url="/redoc" if settings.api_docs_enabled else None,
     openapi_url="/openapi.json" if settings.api_docs_enabled else None,
@@ -110,6 +111,7 @@ fastapi_app.add_middleware(
 
 fastapi_app.include_router(health_router)
 fastapi_app.include_router(dicom_router, prefix="/api/v1")
+fastapi_app.include_router(dicom_seg_router, prefix="/api/v1")
 fastapi_app.include_router(pacs_router, prefix="/api/v1")
 fastapi_app.include_router(view_router, prefix="/api/v1")
 fastapi_app.include_router(workspace_router, prefix="/api/v1")

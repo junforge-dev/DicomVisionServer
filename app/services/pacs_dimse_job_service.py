@@ -78,6 +78,7 @@ class PacsDimseDownloadJobService:
         self._cleanup_stop_event = threading.Event()
         self._cleanup_thread: threading.Thread | None = None
         self._cleanup_schedule_lock = threading.Lock()
+        self._cleanup_run_lock = threading.Lock()
         self._cleanup_future: Future[None] | None = None
         self._last_cleanup_started_at = 0.0
         self._cache_root.mkdir(parents=True, exist_ok=True)
@@ -145,10 +146,11 @@ class PacsDimseDownloadJobService:
             self._jobs.clear()
 
     def cleanup_cache(self) -> None:
-        with self._cleanup_schedule_lock:
-            self._last_cleanup_started_at = monotonic()
-        self._prune_expired_jobs()
-        self._delete_stale_cache_dirs()
+        with self._cleanup_run_lock:
+            with self._cleanup_schedule_lock:
+                self._last_cleanup_started_at = monotonic()
+            self._prune_expired_jobs()
+            self._delete_stale_cache_dirs()
 
     def shutdown(self) -> None:
         self._cleanup_stop_event.set()
@@ -188,19 +190,17 @@ class PacsDimseDownloadJobService:
                 raise HTTPException(status_code=400, detail="Downloaded PACS series did not contain readable DICOM images")
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
-            self._mark_failed(job_id, detail)
-            self._delete_job_cache_dir(job_id)
+            self._fail_job(job_id, detail)
             return
         except PacsDimseError as exc:
             if self._is_cancel_requested(job_id):
+                self._delete_job_cache_dir(job_id)
                 self._mark_cancelled(job_id)
             else:
-                self._mark_failed(job_id, str(exc))
-            self._delete_job_cache_dir(job_id)
+                self._fail_job(job_id, str(exc))
             return
         except Exception as exc:
-            self._mark_failed(job_id, str(exc) or "PACS series download failed")
-            self._delete_job_cache_dir(job_id)
+            self._fail_job(job_id, str(exc) or "PACS series download failed")
             return
 
         self._mark_succeeded(job_id, str(download_dir), load_response)
@@ -218,7 +218,8 @@ class PacsDimseDownloadJobService:
                 return
             job.processed_count, job.total_count = normalize_progress_counts(processed_count, total_count)
 
-    def _mark_failed(self, job_id: str, error: str) -> None:
+    def _fail_job(self, job_id: str, error: str) -> None:
+        self._delete_job_cache_dir(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None and job.status != "cancelled":
@@ -269,8 +270,7 @@ class PacsDimseDownloadJobService:
             folderPath=job.folder_path,
             processedCount=job.processed_count,
             progressPercent=resolve_progress_percent(job.status, job.processed_count, job.total_count),
-            seriesId=load_response.series_id if load_response is not None else None,
-            seriesList=load_response.series_list if load_response is not None else [],
+            **(load_response.model_dump() if load_response is not None else {}),
             totalCount=job.total_count,
             createdAt=format_datetime(job.created_at),
             completedAt=format_datetime(job.completed_at),
@@ -309,7 +309,7 @@ class PacsDimseDownloadJobService:
             return
 
         for path in candidates:
-            if path.name in protected_job_ids:
+            if not path.name.startswith("dimse-") or path.name in protected_job_ids:
                 continue
             try:
                 if not path.is_dir() or path.stat().st_mtime >= cutoff_timestamp:

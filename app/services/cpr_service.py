@@ -7,14 +7,15 @@ from itertools import product
 import numpy as np
 from fastapi import HTTPException
 
-from app.schemas.slice import CprExportCheck, CprHistoricalReferenceRequest, CprPatientPlane, CprReferenceRequest, CprRequest, CprSourceRequest, SliceFrameHeader, SliceGeometry, SliceLayer
+from app.schemas.slice import CprExportCheck, CprHistoricalReferenceRequest, CprPatientPlane, CprReferenceRequest, CprRequest, CprSourceRequest, SliceFrameHeader, CurvedSliceGeometry, SliceLayer, frame_geometry
 from app.services.mpr.planes import PlanePose
 from app.services.mpr.cpr import cpr_grid, reslice_cpr, sample_cpr_plane
 from app.services.mpr.geometry import build_geometry_from_patient_transform, spacing_along_world_direction
 from app.services.mr_display import scalar_unit
 from app.services.pixel_header_risk import HeaderSourceChanged, HeaderUnavailable, classify_pixel_headers
 from app.services.series_registry import series_registry
-from app.services.slice_service import NumericSlice, _geometry_from_plane, _numeric_volume, _pet_metadata, source_patient_transform
+from app.services.view_registry import view_registry
+from app.services.slice_service import NumericSlice, _geometry_from_plane, _pet_metadata, source_patient_transform
 
 
 def _cpr_source(service, request: CprSourceRequest, workspace_id: str):
@@ -32,12 +33,12 @@ def _cpr_source(service, request: CprSourceRequest, workspace_id: str):
     dataset = cached.dataset
     reference = str(getattr(dataset, "FrameOfReferenceUID", "")) or None
     geometry = build_geometry_from_patient_transform(transform)
-    volume = _numeric_volume(service, series)
+    volume = service._get_series_volume(series)
     return view, series, version, dataset, reference, geometry, volume
 
 
 def check_export_source(service, request: CprSourceRequest, workspace_id: str) -> CprExportCheck:
-    view = service.snapshot_view_by_id_for_render(request.view_id, workspace_id=workspace_id)
+    view = view_registry.get(request.view_id, workspace_id=workspace_id)
     if not service._is_mpr_view_type(view.view_type):
         raise HTTPException(422, "CPR needs an MPR source view")
     series = series_registry.get(view.series_id)
@@ -142,9 +143,12 @@ def request_cpr(service, request: CprRequest, workspace_id: str) -> NumericSlice
                                  angle_radians=request.angle_radians, projection=request.projection,
                                  thickness_mm=request.thickness_mm)
             pixels = result.pixels
-            plane = SliceGeometry(width=pixels.shape[1], height=pixels.shape[0], frameOfReferenceUid=reference)
             info.update(centers=result.centers.tolist(), laterals=result.laterals.tolist(),
                         offsetsMm=result.offsets_mm.tolist(), distancesMm=result.distances_mm.tolist())
+            plane = CurvedSliceGeometry(width=pixels.shape[1], height=pixels.shape[0], frameOfReferenceUid=reference,
+                                        pathId=request.path_id, pathRevision=request.path_revision,
+                                        centers=info["centers"], laterals=info["laterals"],
+                                        distancesMm=info["distancesMm"], offsetsMm=info["offsetsMm"])
         else:
             grid = cpr_grid(request.points, request.step_mm, request.width_mm, request.angle_radians)
             plane = _geometry_from_plane(grid.cross_section_pose(column), dataset)
@@ -174,4 +178,4 @@ def _frame(service, request, view, series, version, dataset, volume, plane, pixe
                        unit="source" if pet else scalar_unit(dataset),
                        monochrome1=str(getattr(dataset, "PhotometricInterpretation", "")) == "MONOCHROME1")
     return NumericSlice(SliceFrameHeader(viewId=view.view_id, requestId=request.request_id, generation=request.generation,
-                        frameId=digest.hexdigest(), dataVersion=version, geometry=plane, layers=[layer], metadata=meta), data)
+                        frameId=digest.hexdigest(), dataVersion=version, geometry=frame_geometry(plane, digest.hexdigest()), layers=[layer], metadata=meta), data)

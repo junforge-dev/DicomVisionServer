@@ -668,6 +668,8 @@ class FourDService:
         first = series.instances[0] if series.instances else None
         base_key = (
             series.study_instance_uid or series.folder_path,
+            series.patient_id,
+            series.patient_id_issuer,
             series.modality or "",
             first.rows if first is not None else None,
             first.columns if first is not None else None,
@@ -871,6 +873,8 @@ class FourDService:
                 plane = volume[depth // 2, :, :]
             return self._encode_plane_png(plane, volume_min, volume_max)
         except Exception as exc:
+            if isinstance(exc, HTTPException) and exc.status_code == 409:
+                raise
             logger.warning("failed to build 4D phase preview image viewport_key=%s error=%s", viewport_key, exc)
             raise HTTPException(status_code=500, detail="Failed to build 4D phase preview") from exc
 
@@ -881,7 +885,7 @@ class FourDService:
 
         for instance in selected_instances:
             cache_key = instance.sop_instance_uid or instance.path.resolve().as_posix()
-            cached = dicom_cache.get(cache_key, instance.path)
+            cached = dicom_cache.get_registered(instance, cache_key)
             pixels = np.asarray(cached.source_pixels, dtype=np.float32)
             if pixels.ndim != 2:
                 raise ValueError("4D preview expects 2D source slices")

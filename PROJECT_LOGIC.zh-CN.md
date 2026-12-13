@@ -1,6 +1,6 @@
 ﻿# DicomVision Server 项目逻辑梳理
 
-这份文档说明后端的整体架构、API、运行时状态和图像处理链路。后端承担 DICOM 扫描、像素解码、窗宽窗位、伪彩、2D 仿射重采样、MPR 重切片、3D 体渲染、测量换算、MTF 与水模 QA 等主要计算工作；前端主要负责展示后端生成的 PNG/JPEG 和绘制交互叠加层。
+Isotome 负责 DICOM 像素解码、患者坐标和重采样、PET 定量及物理 QA 等共享算法。Server 负责工作区、数据修订、视图状态、任务调度和 VTK 渲染，将数值切片、定量结果或已渲染图像交给客户端。Web／Electron 在支持的视图中默认对数值切片调窗、着色和绘制叠加层。原生 iOS 默认显示 Remote 帧，用同一帧的标识发起悬停和测量。本版接口与配套版本见[更新记录](CHANGELOG.md)。
 
 ## 1. 技术栈与入口
 
@@ -9,9 +9,9 @@
 | 应用入口 | `app/main.py` | 创建 FastAPI app、注册路由、创建 Socket.IO server，并用 `socketio.ASGIApp` 包装。 |
 | HTTP 框架 | FastAPI | REST API 负责加载、创建视图、尺寸设置、导出和分析任务。 |
 | 实时通信 | python-socketio | 高频交互、图像推送、hover、4D 播放。 |
-| DICOM | pydicom | 读取 header 和 pixel array。 |
+| DICOM | pydicom、`isotome-core` | 解析文件与标签，按传输语法选择解码器，生成标量或彩色像素。 |
 | 数值处理 | NumPy、SciPy、Pillow | 图像窗口、伪彩、仿射变换、MPR 重采样、图像编码。 |
-| 3D 渲染 | VTK | 体渲染离屏输出 PNG/JPEG。 |
+| 3D 渲染 | VTK | 使用患者坐标渲染体数据或表面，通过配置的图像或视频传输方式发送画面。 |
 
 后端启动后挂载的主要路径：
 
@@ -71,7 +71,7 @@ Socket.IO
 
 ### 3.2 `InstanceRecord`
 
-单个 DICOM 实例记录，包含文件路径、SOPInstanceUID、InstanceNumber、ImagePositionPatient、PixelSpacing 等。扫描文件夹时只读取 header，不立即解码像素。
+单个 DICOM 实例记录，包含文件路径、SOPInstanceUID、InstanceNumber、ImagePositionPatient、PixelSpacing 等。扫描时解析文件头，并记录文件状态和内容摘要。像素在打开图像或执行分析时解码。
 
 ### 3.3 `ViewRecord`
 
@@ -108,12 +108,14 @@ POST /api/v1/dicom/loadFolder
       -> pydicom.dcmread(stop_before_pixels=True)
       -> 按 SeriesInstanceUID / 相对目录 / phase 分组
       -> 创建 SeriesRecord 和 InstanceRecord
-      -> 返回 SeriesSummary[]
+      -> 返回序列摘要、变更序列、已移除序列及此次回收分割状态的序列 ID
 ```
 
-扫描阶段只读取 DICOM header，不解码完整像素。这样大目录加载更快，也避免一开始占用大量内存。
+内容摘要用于识别相同 SOPInstanceUID 的副本或冲突。客户端按 `changedSeriesIds`、`removedSeriesIds` 刷新受影响的视图，按 `retiredMaskSeriesIds` 清理相应的编辑状态。
 
 ### 4.2 创建视图并首帧渲染
+
+数值模式通过 `POST /api/v1/view/slice` 获取未加窗像素及对应的几何和版本。在 Remote 模式下，建立视图和获取推送首帧的顺序如下。
 
 ```text
 POST /api/v1/view/create
@@ -149,26 +151,20 @@ Socket view_operation
 
 ### 5.1 DICOM 像素读取与缓存
 
-位置：`app/services/dicom_cache.py`
+`app/services/dicom_cache.py` 中的 `DicomCache.get_registered(instance)` 按注册的源内容读取像素。
 
-`DicomCache.get(instance_uid, path)` 是读取单张 DICOM 像素的关键入口：
+1. 用实例标识和文件内容摘要查找缓存。读取期间内容改变或已注册文件消失时返回 HTTP 409。
+2. 核对 SOP 类别和帧数。Enhanced CT／MR／PET 与多帧图像在此入口返回 HTTP 422。
+3. 通过 Isotome 解码存储像素。彩色图像转换成 RGB，标量图像按适用的 Modality LUT 或缩放规则得到 `float32` 值。用于定量的填充掩膜从存储值生成。
+4. 保留像素、窗宽窗位、极值和填充掩膜。MR 缺少有效窗值时，使用有效像素估计显示窗。显示阶段才处理 `MONOCHROME1` 的灰阶方向。
 
-1. 用 pydicom 读取完整文件。
-2. 调用 `dataset.pixel_array` 解码像素。
-3. 转为 `float32`。
-4. 若是多帧数组，默认取第一帧。
-5. 应用 `RescaleSlope` 和 `RescaleIntercept`，CT 通常得到 HU 值。
-6. 对 `MONOCHROME1` 做反相处理。
-7. 记录 min/max、WindowWidth、WindowCenter。
-8. 放入 LRU cache。
-
-缓存策略：
+LRU 缓存使用以下默认值。
 
 | 参数 | 说明 |
 | --- | --- |
 | 最大条目 | 128 张。 |
-| 最大内存 | 约 512 MB。 |
-| 淘汰策略 | LRU，超过条目数或内存上限时移除旧数据。 |
+| 像素和掩膜缓存预算 | 512 MiB。 |
+| 淘汰策略 | 按最近使用顺序淘汰旧条目。单条影像超过字节预算时可保留这一条。 |
 
 ### 5.2 Stack 2D 渲染
 
@@ -532,7 +528,7 @@ HTTP 入口：`POST /api/v1/view/qa/water/analyze`
 
 ## 12. 重要边界和注意事项
 
-1. 文件夹扫描阶段只读 header；像素在渲染或分析时才按需读取。
+1. 文件夹扫描解析 DICOM 头并识别源内容，像素在渲染或分析时按需解码。
 2. Stack 图像是单张 DICOM slice 的窗口、伪彩和仿射结果。
 3. MPR 图像来自标准化 volume 的任意切面重采样，不是简单取原始某张 slice。
 4. 3D 图像来自 VTK 离屏体渲染，前端只显示结果图。

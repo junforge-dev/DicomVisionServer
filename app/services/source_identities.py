@@ -47,7 +47,7 @@ def _changed() -> HTTPException:
 def _check_files(files: dict[str, list[tuple[Path, FileStamp]]]) -> None:
     for group in files.values():
         for path, stamp in group:
-            if FileStamp.from_stat(path.stat()) != stamp:
+            if FileStamp.from_path(path) != stamp:
                 raise _changed()
 
 
@@ -64,7 +64,7 @@ def _read_digest(path: Path, stamp: FileStamp) -> bytes:
 
     digest = hashlib.sha256()
     with open(path, "rb", opener=opener) as stream:
-        if FileStamp.from_stat(os.fstat(stream.fileno())) != stamp:
+        if FileStamp.from_stream(path, stream) != stamp:
             raise _changed()
         remaining = stamp.size
         while remaining:
@@ -73,7 +73,7 @@ def _read_digest(path: Path, stamp: FileStamp) -> bytes:
                 raise _changed()
             digest.update(chunk)
             remaining -= len(chunk)
-        if FileStamp.from_stat(os.fstat(stream.fileno())) != stamp:
+        if FileStamp.from_stream(path, stream) != stamp:
             raise _changed()
     return digest.digest()
 

@@ -2,9 +2,13 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
+**3.6.0 prerelease** pairs with [Client 3.6.0](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0). The Windows server ZIP and checksums are on that download page. The release adds standard DICOM SEG editing endpoints and fixes cross-patient references and missing multi-image GSPS annotations.
+
+The Docker demo generates a 27-slice synthetic CT. For a source checkout, run `python scripts/create_demo.py generated-demo`. Set `WEB_SAMPLE_DICOM_PATH` only for a directory approved for demonstration.
+
 **FastAPI + Socket.IO + VTK Medical Imaging Compute & Rendering Backend**
 
-`Python >= 3.13` · `FastAPI + Socket.IO` · `VTK 9.6` · Shared Kernel [`Isotome v0.1.0`](https://github.com/junforge-dev/isotome) · Electron / Web / iOS
+`Python >= 3.13` · `FastAPI + Socket.IO` · `VTK 9.6` · Shared Kernel [`Isotome 17cc5d9`](https://github.com/junforge-dev/isotome/commit/17cc5d91987b4c8578941d5e3e3d7f24460292b4) · Electron / Web / iOS
 
 DicomVision Server is the execution and rendering backend for DicomVision. It handles DICOM discovery and decoding, PACS query/retrieval, unwindowed numeric slice and volume delivery, MPR / CPR / 4D / VTK 3D rendering, PET/CT quantification and fusion, segmentation, measurements, physical QA, and managed local AI jobs over a unified REST + Socket.IO interface.
 
@@ -45,7 +49,7 @@ flowchart LR
 | **3D Visualization** | VTK VR and Surface rendering with adaptive presets (AAA/CT/CTA/MR/CBCT), remove-bed masking, freeform clipping, camera reset, mobile viewport fitting, and WebP / WebRTC transport. |
 | **PET/CT Fusion** | Quantitative `SUVbw`, `SUVbsa`, `SUL`, `kBq/ml`, and `%ID/g` evaluation, fused slice rendering, manual rigid registration, and transform persistence. |
 | **Quantitative QA & Metrics** | Live hover/draft ROI metrics, point-source Bead MTF (preserving `mtf-fallback-background-incomplete` HTTP 422 semantics on Gaussian sidelobe fallback), wire Ramp FWHM, and CT water phantom QA (CT number, noise, uniformity, external air). |
-| **Segmentation & Local AI** | MPR threshold segmentation, spherical VOIs, NRRD / DICOM SEG streams (`/api/v1/segmentation/*`), and managed local TotalSegmentator, MONAI lung nodule, and PyRadiomics endpoints (`/api/v1/ai/*`). |
+| **Segmentation & Local AI** | MPR threshold segmentation, spherical VOIs, workspace-scoped binary DICOM SEG source matching, editing and export (`/api/v1/dicom/seg/{seriesId}/*`), NRRD worker exchange and DicomVision mask archive import/export (`/api/v1/segmentation/*`), and managed local TotalSegmentator, MONAI lung nodule, and PyRadiomics endpoints (`/api/v1/ai/*`). |
 | **DICOM Editing & Export** | VR-aware single/batch tag editing, selective DICOM metadata copies (pixels and burned-in text remain untouched), DICOM SR/GSPS import & export, and anonymous workspace lifecycle endpoints (`/api/v1/workspace/*`). |
 
 ### 4D MPR & Gated CT Invariants

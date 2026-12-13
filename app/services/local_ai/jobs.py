@@ -451,6 +451,8 @@ class LocalAiJobService:
             if entry.source is not None:
                 for array in (entry.source.hu_zyx, entry.source.ijk_to_lps):
                     arrays[id(array)] = array.nbytes
+                for packed in entry.source.stored_padding_planes.values():
+                    arrays[id(packed)] = len(packed)
             masks = list(entry.batch.masks) if entry.batch is not None else []
             if entry.transaction is not None:
                 masks.extend(mask for change in entry.transaction.changes

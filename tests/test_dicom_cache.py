@@ -10,6 +10,29 @@ from pydicom.uid import ExplicitVRLittleEndian, RLELossless
 from app.services.dicom_cache import DicomCache
 
 
+def test_registered_slice_without_sop_uid_still_checks_source_bytes(tmp_path):
+    from pydicom import dcmread
+    from app.schemas.dicom import LoadFolderRequest
+    from app.services.series_registry import SeriesRegistry
+    from tests.support.dicom_phantoms import write_ct_series
+
+    path, = write_ct_series(tmp_path, np.ones((1, 3, 4))).paths
+    image = dcmread(path)
+    del image.SOPInstanceUID
+    image.save_as(path, enforce_file_format=True)
+    registry = SeriesRegistry()
+    sid = registry.load_folder(LoadFolderRequest(folderPath=str(path))).series_id
+    instance, = registry.get(sid).instances
+    assert not instance.sop_instance_uid
+    cache = DicomCache()
+    assert cache.get_registered(instance).source_instance_content_key is None
+    image.PatientID = "REPLACEMENT"
+    image.save_as(path, enforce_file_format=True)
+    with pytest.raises(HTTPException) as exc:
+        cache.get_registered(instance)
+    assert exc.value.status_code == 409
+
+
 def test_get_first_number_accepts_scalar_and_multivalue_inputs() -> None:
     assert DicomCache._get_first_number("40.5") == 40.5
     assert DicomCache._get_first_number(MultiValue(float, ["80", "120"])) == 80.0
@@ -169,6 +192,14 @@ def test_extract_source_pixels_preserves_rgb_secondary_capture_pixels() -> None:
     np.testing.assert_array_equal(source_pixels, pixels)
 
 
+def test_rgb_twelve_bit_display_uses_full_range_and_nearest_eight_bit_values() -> None:
+    pixels = np.array([[[0, 2048, 4095], [9, 16, 255]]], dtype="<u2")
+    dataset = _build_rgb_dataset(pixels)
+    dataset.BitsAllocated, dataset.BitsStored, dataset.HighBit = 16, 12, 11
+    expected = np.array([[[0, 128, 255], [1, 1, 16]]], dtype=np.uint8)
+    np.testing.assert_array_equal(DicomCache()._extract_source_pixels(dataset), expected)
+
+
 def test_extract_source_pixels_rejects_multiframe_rgb() -> None:
     first_frame = np.full((2, 2, 3), [20, 40, 80], dtype=np.uint8)
     second_frame = np.full((2, 2, 3), [200, 180, 120], dtype=np.uint8)
@@ -179,3 +210,35 @@ def test_extract_source_pixels_rejects_multiframe_rgb() -> None:
 
     assert error.value.status_code == 422
     assert "multi-frame DICOM" in str(error.value.detail)
+
+
+def test_grayscale_modality_lut_and_uncalibrated_ct():
+    from app.services.mr_display import ct_hu_supported, scalar_unit
+    from pydicom.uid import CTImageStorage
+
+    dataset = _build_grayscale_dataset(np.array([[0, 1, 2]]))
+    dataset.Modality = "CR"
+    lut = Dataset()
+    lut.LUTDescriptor = [3, 0, 16]
+    lut.LUTData = [100, 400, 900]
+    lut.ModalityLUTType = "OD"
+    dataset.ModalityLUTSequence = [lut]
+    np.testing.assert_array_equal(DicomCache()._extract_source_pixels(dataset), [[100, 400, 900]])
+    assert scalar_unit(dataset) == "OD"
+
+    del dataset.ModalityLUTSequence
+    dataset.Modality = "CT"
+    dataset.SOPClassUID = CTImageStorage
+    dataset.RescaleType = "HU"
+    del dataset.RescaleSlope
+    dataset.RescaleIntercept = -1024
+    np.testing.assert_array_equal(DicomCache()._extract_source_pixels(dataset), [[0, 1, 2]])
+    assert scalar_unit(dataset) == "a.u."
+    assert ct_hu_supported(dataset) is False
+
+
+def test_pet_fractional_calibration_rounds_after_the_transform():
+    dataset = _build_grayscale_dataset(np.array([[11, 256]]), slope=.1, intercept=.2)
+    dataset.Modality = "PT"
+    expected = np.array([[1.3, 25.8]], dtype=np.float32)
+    np.testing.assert_array_equal(DicomCache()._extract_source_pixels(dataset), expected)

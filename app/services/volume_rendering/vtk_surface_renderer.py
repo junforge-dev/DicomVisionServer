@@ -30,6 +30,7 @@ from vtkmodules.vtkRenderingCore import (
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.services.surface_render_config import normalize_surface_render_config
+from app.services.volume_rendering.vtk_patient_geometry import set_actor_patient_matrix
 from app.services.volume_rendering.contracts import SurfaceRenderRequest, VtkRenderTimings
 from app.services.volume_rendering.volume_dtype import prepare_vtk_volume
 from app.services.volume_rendering.camera_math import (
@@ -83,6 +84,7 @@ class SurfaceRenderSession:
     base_view_up: tuple[float, float, float]
     base_view_angle: float
     base_parallel_scale: float
+    model_to_patient: tuple[float, ...] | None = None
 
 
 class VtkSurfaceRenderer:
@@ -451,6 +453,9 @@ class VtkSurfaceRenderer:
         prop.SetSpecularPower(max(1.0, 1.0 + (1.0 - roughness) * 79.0))
 
     def _configure_session(self, session: SurfaceRenderSession, request: SurfaceRenderRequest) -> None:
+        if session.model_to_patient != request.model_to_patient:
+            set_actor_patient_matrix(session.actor, request.model_to_patient)
+            session.model_to_patient = request.model_to_patient
         render_size = self._resolve_render_size(request)
         if session.canvas_size != render_size:
             session.render_window.SetSize(*render_size)

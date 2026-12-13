@@ -21,6 +21,7 @@ from app.services.layered_renderer import RenderContext, layered_renderer
 from app.services.mpr import build_identity_geometry
 from app.services.pseudocolor import pseudocolor_background_color
 from app.services.view_registry import ViewRegistry
+from app.services.viewer.shared import FusionPetDisplayVolume
 from app.services.viewer_operation_handlers import _handle_reset_operation
 from app.services.viewer_service import ViewerService
 from app.services.viewport_transformer import viewport_transformer
@@ -867,7 +868,7 @@ def test_pet_config_unit_resets_default_window(monkeypatch) -> None:
     monkeypatch.setattr(
         service,
         "_build_fusion_pet_display_volume",
-        lambda *_args, **_kwargs: SimpleNamespace(
+        lambda *_args, **_kwargs: FusionPetDisplayVolume(
             volume=volume * 2.0,
             unit="kBqml",
             unit_label="kBq/ml (uptake)",

@@ -1,11 +1,41 @@
 """Offline checks executed by the frozen desktop backend before publication."""
 
+from io import BytesIO
+
+import highdicom as hd
 import numpy as np
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.pixels import get_decoder
-from pydicom.uid import ExplicitVRLittleEndian, JPEGLSLossless
+from pydicom.sr.coding import Code
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, JPEGLSLossless, generate_uid
 
 from app.services.pixel_codecs import DECODE_PLUGINS, decode_pixels
+
+
+def _seg_roundtrip(source: Dataset) -> int:
+    source.SOPClassUID = source.file_meta.MediaStorageSOPClassUID = CTImageStorage
+    source.SOPInstanceUID = source.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+    source.StudyInstanceUID, source.SeriesInstanceUID, source.FrameOfReferenceUID = (generate_uid() for _ in range(3))
+    source.Modality, source.PatientID = "CT", "SELFTEST"
+    source.PatientName = source.PatientBirthDate = source.PatientSex = ""
+    source.StudyID = source.StudyDate = source.StudyTime = source.AccessionNumber = ""
+    source.ImageOrientationPatient, source.ImagePositionPatient = [1, 0, 0, 0, 1, 0], [0, 0, 0]
+    source.PixelSpacing, source.SliceThickness = [1, 1], 1
+    mask = np.zeros((source.Rows, source.Columns), dtype=bool)
+    mask[2:6, 3:7] = True
+    tissue = Code("T-D0050", "SRT", "Tissue")
+    seg = hd.seg.Segmentation(
+        source_images=[source], pixel_array=mask, segmentation_type="BINARY",
+        segment_descriptions=[hd.seg.SegmentDescription(1, "Region", tissue, tissue, "MANUAL")],
+        series_instance_uid=generate_uid(), sop_instance_uid=generate_uid(), series_number=2, instance_number=1,
+        manufacturer="DicomVision", manufacturer_model_name="Self-test", software_versions="1", device_serial_number="1",
+    )
+    stream = BytesIO()
+    seg.save_as(stream, enforce_file_format=True)
+    stream.seek(0)
+    decoded = hd.seg.segread(stream).get_pixels_by_source_instance([source.SOPInstanceUID])
+    np.testing.assert_array_equal(decoded[0, :, :, 0], mask)
+    return int(mask.sum())
 
 
 def run_self_test() -> dict:
@@ -40,5 +70,6 @@ def run_self_test() -> dict:
         "ok": True,
         "decoders": DECODE_PLUGINS,
         "jpegLsRoundtripSamples": int(values.size),
+        "segRoundtripVoxels": _seg_roundtrip(dataset),
         "isotomeModules": isotome_modules,
     }

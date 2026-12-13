@@ -9,6 +9,7 @@ from weakref import ref
 from app.models.viewer import NumericMprCrosshairDragRecord
 from app.services.viewer.shared import *  # noqa: F403
 from app.services.dicom_compatibility import get_series_volume_block_reason
+from isotome_core.pet_grid import plan_pet_grid
 from app.services.mpr.planes import plane_image_point_to_world
 
 
@@ -66,8 +67,10 @@ class ViewerOperationsMixin:
                 continue
             readable_indexes.append(index)
             try:
-                cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
-            except HTTPException:
+                cached = compat.dicom_cache.get_registered(instance)
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    raise
                 readable_indexes.pop()
                 continue
 
@@ -190,13 +193,13 @@ class ViewerOperationsMixin:
                 (item for item in series.instances if item.sop_instance_uid),
                 start=1,
             ):
-                cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+                cached = compat.dicom_cache.get_registered(instance)
                 pixels = np.asarray(cached.source_pixels)
                 if pixels.ndim != 2:
                     raise HTTPException(status_code=422, detail="Native PET stack requires single-frame scalar slices")
                 if slices and pixels.shape != slices[0].shape:
                     raise HTTPException(status_code=422, detail="Native PET stack requires consistent slice dimensions")
-                slices.append(pixels)
+                slices.append(cached.numeric_pixels() if cached.padding_mask is not None else pixels)
                 self._emit_render_progress(
                     progress_callback,
                     "volume",
@@ -221,10 +224,7 @@ class ViewerOperationsMixin:
                 if not instance.sop_instance_uid:
                     continue
                 try:
-                    content_key = compat.dicom_cache.build_instance_content_key(
-                        instance.sop_instance_uid,
-                        instance.path,
-                    )
+                    content_key = compat.dicom_cache.build_registered_content_key(instance)
                 except OSError:
                     # Registry entries can outlive a moved file long enough for a
                     # deterministic cache lookup; the actual decoder still reports
@@ -250,6 +250,7 @@ class ViewerOperationsMixin:
             raise HTTPException(status_code=422, detail=blocked_reason)
 
         slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = []
+        pet = self._is_pet_series(series)
         readable_total = sum(1 for instance in series.instances if instance.sop_instance_uid)
         loaded_count = 0
         last_progress_percent = -1
@@ -257,11 +258,14 @@ class ViewerOperationsMixin:
         for instance in series.instances:
             if not instance.sop_instance_uid:
                 continue
-            cached = compat.dicom_cache.get(instance.sop_instance_uid, instance.path)
+            cached = compat.dicom_cache.get_registered(instance)
             dataset = cached.dataset
             orientation = self._get_dataset_orientation(dataset)
             position = self._get_dataset_position(dataset)
-            slice_entries.append((cached.source_pixels, orientation, position))
+            pixels = cached.source_pixels
+            if hasattr(dataset, "PixelPaddingValue"):
+                pixels = cached.numeric_pixels()
+            slice_entries.append((pixels, orientation, position))
             loaded_count += 1
 
             if readable_total:
@@ -290,6 +294,12 @@ class ViewerOperationsMixin:
             loaded_count=loaded_count,
             total_count=readable_total,
         )
+        if pet:
+            try:
+                plan = plan_pet_grid(slice_entries[0][1], [entry[2] for entry in slice_entries])
+            except ValueError as exc:
+                raise HTTPException(422, "PET source geometry changed or cannot be resampled.") from exc
+            return build_standardized_volume(slice_entries, logger=self._logger, pet_grid=plan)
         return self._build_standardized_volume(slice_entries)
 
     def _get_series_volume_build_lock(self, series_id: str) -> Any:
@@ -330,11 +340,11 @@ class ViewerOperationsMixin:
                 evicted_pet_volume = self._pet_display_volume_cache.pop(cache_key)
                 self._pet_display_volume_cache_bytes = max(
                     0,
-                    self._pet_display_volume_cache_bytes - int(evicted_pet_volume.nbytes),
+                    self._pet_display_volume_cache_bytes - int(evicted_pet_volume.volume.nbytes),
                 )
+        self._series_volume_geometry_cache.pop(content_key, None)
+        self._series_patient_transform_cache.pop(content_key, None)
         for series_id in series_ids:
-            self._series_volume_geometry_cache.pop(series_id, None)
-            self._series_patient_transform_cache.pop(series_id, None)
             self._series_representative_slice_cache.pop(series_id, None)
         self._volume_render_preprocess_cache.clear()
         logger.debug(
@@ -884,6 +894,7 @@ class ViewerOperationsMixin:
             is_mr = str(modality or "").upper() == "MR"
             if is_mr:
                 sensitivity = max(0.0000025, min(2.0, base_ww / 400.0))
+            view.prefer_voi_lut = False
             view.window_width = max(0.001 if is_mr else float(WINDOW_WIDTH_MIN), base_ww + delta_x * sensitivity)
             view.window_center = base_wl - delta_y * sensitivity
             view.is_initialized = True
@@ -1149,7 +1160,7 @@ class ViewerOperationsMixin:
                 pet_ww, pet_wl = self._derive_default_pet_window_for_display_volume(pet_display)
                 view.window_width = pet_ww
                 view.window_center = pet_wl
-                _auto_low, auto_high = derive_pet_auto_range(pet_display.volume, pet_display.unit)
+                _auto_low, auto_high = pet_display.auto_range
                 if group is not None:
                     group.pet_control_window_max = derive_pet_control_range_max(
                         auto_high,
@@ -1864,7 +1875,7 @@ class ViewerOperationsMixin:
                 pet_ww, pet_wl = self._derive_default_pet_window_for_display_volume(pet_display)
                 group.fusion_pet_window.window_width = pet_ww
                 group.fusion_pet_window.window_center = pet_wl
-                _auto_low, auto_high = derive_pet_auto_range(pet_display.volume, pet_display.unit)
+                _auto_low, auto_high = pet_display.auto_range
                 group.fusion_pet_control_window_max = derive_pet_control_range_max(
                     auto_high,
                     pet_display.unit,

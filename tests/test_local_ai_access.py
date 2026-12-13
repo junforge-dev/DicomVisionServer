@@ -4,6 +4,8 @@ import os
 import threading
 
 import pytest
+
+from tests.support.worker_slot import isolated_worker_slot
 from fastapi.testclient import TestClient
 
 from app.main import fastapi_app
@@ -94,7 +96,7 @@ def test_duplicates_and_public_path_arguments_denied(gate):
     assert gate[1] == []
 
 
-def test_radiomics_probe_refuses_runtime_arguments_and_requires_configured_tool(gate, monkeypatch):
+def test_radiomics_probe_refuses_runtime_arguments_and_requires_configured_tool(gate, monkeypatch, isolated_worker_slot):
     client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1', 1))
     url = '/api/v1/ai/radiomics/probe'
     assert client.post(url, headers=HEADERS, json={'python': '/tmp/override'}).status_code == 400
@@ -104,7 +106,7 @@ def test_radiomics_probe_refuses_runtime_arguments_and_requires_configured_tool(
     assert not gate[1]
 
 
-def test_nodules_probe_is_separate_from_totalseg_and_has_no_public_runtime_arguments(gate,monkeypatch):
+def test_nodules_probe_is_separate_from_totalseg_and_has_no_public_runtime_arguments(gate, monkeypatch, isolated_worker_slot):
     client = TestClient(fastapi_app, base_url='http://127.0.0.1:8000', client=('127.0.0.1',1))
     url='/api/v1/ai/nodules/probe'
     assert client.post(url,headers=HEADERS,json={'bundle':'/not-used'}).status_code == 400

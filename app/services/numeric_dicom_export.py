@@ -64,7 +64,10 @@ def export_numeric_dicom(view, frame, snapshot, reference, export_format, *, ser
     if abs(transform.rotation - quarter_turns * 90) > 1e-6:
         raise HTTPException(422, "GSPS supports rotations in multiples of 90 degrees; use Secondary Capture")
     view.view_type = "Stack"
-    dataset = dcmread(io.BytesIO(build_gsps_dicom_bytes(view, overlays, reference)))
+    use_lut = layer.window_function == "LUT"
+    if use_lut and (not metadata.get("voiLut") or layer.scale != 1 or layer.offset != 0):
+        raise HTTPException(422, "The source VOI LUT is unavailable for this display")
+    dataset = dcmread(io.BytesIO(build_gsps_dicom_bytes(view, overlays, reference, use_source_voi=use_lut)))
     # DICOM applies horizontal flip after rotation, unlike the client affine.
     rotation = (quarter_turns * 90 + (180 if transform.flip_y else 0)) % 360
     flip = transform.flip_x != transform.flip_y
@@ -73,15 +76,16 @@ def export_numeric_dicom(view, frame, snapshot, reference, export_format, *, ser
     dataset.ImageRotation = rotation
     dataset.ImageHorizontalFlip = "Y" if flip else "N"
     dataset.PresentationLUTShape = "INVERSE" if layer.invert else "IDENTITY"
-    voi = Dataset()
-    voi.WindowWidth = layer.width / layer.scale
-    voi.WindowCenter = (layer.center - layer.offset) / layer.scale
-    voi.VOILUTFunction = "LINEAR_EXACT"
-    voi.ReferencedImageSequence = dataset.ReferencedSeriesSequence[0].ReferencedImageSequence
-    dataset.SoftcopyVOILUTSequence = Sequence([voi])
-    for attr in ("RescaleSlope", "RescaleIntercept", "RescaleType", "ModalityLUTSequence"):
-        if hasattr(reference, attr):
-            setattr(dataset, attr, getattr(reference, attr))
+    if not use_lut:
+        voi = Dataset()
+        voi.WindowWidth = layer.width / layer.scale
+        voi.WindowCenter = (layer.center - layer.offset) / layer.scale
+        voi.VOILUTFunction = layer.window_function
+        voi.ReferencedImageSequence = dataset.ReferencedSeriesSequence[0].ReferencedImageSequence
+        dataset.SoftcopyVOILUTSequence = Sequence([voi])
+        for attr in ("RescaleSlope", "RescaleIntercept", "RescaleType", "ModalityLUTSequence"):
+            if hasattr(reference, attr):
+                setattr(dataset, attr, getattr(reference, attr))
     if snapshot.screen_to_pixel is None:
         raise HTTPException(422, "GSPS requires the display-to-slice transform")
     a, b, c, d, e, f = snapshot.screen_to_pixel

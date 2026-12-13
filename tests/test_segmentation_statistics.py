@@ -70,15 +70,57 @@ def _capture_decimal_padding(tmp_path, stored, slope, intercept, range_end):
     return capture_source(_load(tmp_path), phase_id=None)
 
 
+def test_padding_that_rounds_to_valid_hu_in_statistics_inference_and_radiomics(tmp_path):
+    from app.models.segmentation import SegmentationValidationError
+    from app.services.local_ai.ct_pixels import inference_hu
+    from app.services.segmentation.radiomics import prepare
+
+    stored = np.full((3, 4, 12), 12, dtype=np.int16)
+    stored[1, 2, 9] = 11
+    source = _capture_decimal_padding(tmp_path, stored, 1e-7, -1000, None)
+    np.testing.assert_array_equal(source.hu_zyx, np.full(stored.shape, -1000, np.float32))
+    # Cross a packed-byte boundary inside a crop that starts away from the origin.
+    selected = np.ones((2, 3, 4), bool)
+    def crop():
+        return _mask(source, offset_zyx=(1, 1, 7), voxels_zyx=selected)
+
+    stats = api().compute_stats(source, crop())
+    assert (stats.voxel_count, stats.valid_sample_count, stats.mean) == (24, 23, -1000)
+    np.testing.assert_array_equal(inference_hu(source), np.where(stored == 11, -1024, -1000))
+    with pytest.raises(SegmentationValidationError, match='radiomics-invalid-hu'):
+        prepare(tmp_path, source, crop())
+    selected[0, 1, 2] = False
+    assert prepare(tmp_path, source, crop())['voxel_count'] == 23
+    assert np.all(source.hu_zyx == -1000)
+
+
+def test_padding_placement_is_part_of_the_source_fingerprint_when_hu_alias(tmp_path):
+    from app.services.segmentation.source import capture_source
+    from tests.test_segmentation_source import _load
+
+    stored = np.full((2, 2, 3), 12, np.int16)
+    stored[:, 0, 0] = 11
+    original = _capture_decimal_padding(tmp_path, stored, 1e-7, -1000, None)
+    for path in tmp_path.glob("*.dcm"):
+        dataset = pydicom.dcmread(path)
+        pixels = dataset.pixel_array.copy()
+        pixels[0, 0], pixels[0, 1] = 12, 11
+        dataset.PixelData = pixels.tobytes()
+        dataset.save_as(path, enforce_file_format=True)
+    shifted = capture_source(_load(tmp_path, workspace="shifted-padding"), phase_id=None)
+    np.testing.assert_array_equal(shifted.hu_zyx, original.hu_zyx)
+    assert shifted.padding_hu_ranges == original.padding_hu_ranges
+    assert shifted.fingerprint != original.fingerprint
+
+
 @pytest.mark.parametrize('slope,intercept', [(.1, .2), (-.1, .2), (1e-7, 2e-7), (-1e-7, 2e-7)])
 @pytest.mark.parametrize('range_end', [None, 13], ids=['single', 'range'])
 def test_decimal_padding_capture_excludes_endpoints_not_nearby_valid_hu(tmp_path, slope, intercept, range_end):
     stored = np.tile(np.array([[10, 11, 12], [13, 14, 11]], dtype=np.int16), (2, 1, 1))
     source = _capture_decimal_padding(tmp_path, stored, slope, intercept, range_end)
     before = source.hu_zyx.tobytes()
-    # Decoder contract independently exercised by capture: float32 multiply,
-    # then float32 add. Validity expectations come from stored integer values.
-    expected_hu = stored.astype(np.float32) * slope + intercept
+    # Calibrate in double precision before rounding to the stored float32 volume.
+    expected_hu = (stored.astype(np.float64) * slope + intercept).astype(np.float32)
     np.testing.assert_array_equal(source.hu_zyx, expected_hu)
     padding = stored == 11 if range_end is None else (stored >= 11) & (stored <= 13)
     stats = api().compute_stats(source, _mask(source, voxels_zyx=np.ones(stored.shape, bool)))

@@ -2,7 +2,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.dicom import SeriesSummary
+from app.schemas.dicom import LoadFolderResponse
 
 
 DicomwebAuthType = Literal["none", "basic", "bearer"]
@@ -202,7 +202,7 @@ class PacsWadoSeriesDownloadRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsWadoSeriesDownloadJobStatusResponse(BaseModel):
+class PacsWadoSeriesDownloadJobStatusResponse(LoadFolderResponse):
     job_id: str = Field(alias="jobId")
     status: PacsWadoDownloadJobState
     status_url: str = Field(alias="statusUrl")
@@ -210,8 +210,6 @@ class PacsWadoSeriesDownloadJobStatusResponse(BaseModel):
     folder_path: str | None = Field(default=None, alias="folderPath")
     processed_count: int = Field(default=0, alias="processedCount")
     progress_percent: int = Field(default=0, alias="progressPercent")
-    series_id: str | None = Field(default=None, alias="seriesId")
-    series_list: list[SeriesSummary] = Field(default_factory=list, alias="seriesList")
     total_count: int = Field(default=0, alias="totalCount")
     created_at: str = Field(alias="createdAt")
     completed_at: str | None = Field(default=None, alias="completedAt")

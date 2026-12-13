@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import struct
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ import numpy as np
 from fastapi import HTTPException
 
 from app.schemas.slice import VolumeHeader, VolumeRequest
-from app.services.mr_display import scalar_unit, without_padding as _without_padding
+from app.services.mr_display import scalar_unit
 from app.services.series_registry import series_registry
 
 if TYPE_CHECKING:
@@ -77,31 +76,15 @@ def request_volume(
         raise HTTPException(status_code=404, detail="Series has no instances")
     raw_volume = np.asarray(service._get_series_volume(series), dtype=np.float32)
     entries = [service._get_indexed_instance_and_cache(series, idx)[1] for idx in range(len(series.instances))]
-    if any(hasattr(item.dataset, "PixelPaddingValue") for item in entries):
-        raw_volume = np.asarray(
-            service._build_standardized_volume(
-                [
-                    (
-                        _without_padding(item.source_pixels, item.dataset),
-                        service._get_dataset_orientation(item.dataset),
-                        service._get_dataset_position(item.dataset),
-                    )
-                    for item in entries
-                ]
-            ),
-            dtype=np.float32,
-        )
     full_shape = (int(raw_volume.shape[0]), int(raw_volume.shape[1]), int(raw_volume.shape[2]))
     geometry = service._get_series_volume_geometry(series, full_shape)
-    dtype_name, _ = _encode_payload(raw_volume[:1, :1, :1], payload.preferred_dtype)
-    itemsize = 2 if dtype_name == "int16" else 4
-    sz, sy, sx = choose_lod_stride(full_shape, itemsize, payload.max_bytes)
+    frames = {str(getattr(item.dataset, "FrameOfReferenceUID", "") or "") for item in entries}
+    if len(frames) != 1 or not geometry.patient_referenced:
+        raise HTTPException(status_code=422, detail="The volume requires one consistent patient-space geometry.")
+    # Client renderers keep decoded voxels as float32 regardless of the wire dtype.
+    sz, sy, sx = choose_lod_stride(full_shape, np.dtype("float32").itemsize, payload.max_bytes)
     sampled = raw_volume[::sz, ::sy, ::sx]
     out_dtype, encoded_array = _encode_payload(sampled, payload.preferred_dtype)
-    if encoded_array.nbytes > payload.max_bytes:
-        sz, sy, sx = choose_lod_stride(full_shape, 4, payload.max_bytes)
-        sampled = raw_volume[::sz, ::sy, ::sx]
-        out_dtype, encoded_array = ("float32", np.ascontiguousarray(np.asarray(sampled, dtype="<f4")))
 
     kji_to_patient = np.array(geometry.ijk_to_world, dtype=np.float64, copy=True)
     kji_to_patient[:3, 0] *= float(sz)
@@ -111,18 +94,10 @@ def request_volume(
 
     ref_dataset = entries[0].dataset
     photometric = str(getattr(ref_dataset, "PhotometricInterpretation", "") or "").upper()
-    instance_seed = "|".join(
-        str(getattr(inst, "instance_key", None) or getattr(inst, "sop_instance_uid", ""))
-        for inst in series.instances
-    )
-    data_version = hashlib.sha256(
-        f"{series.series_id}|{series.series_instance_uid}|{full_shape}|{sz},{sy},{sx}|{instance_seed}".encode("utf-8")
-    ).hexdigest()[:24]
-
     raw_bytes = encoded_array.tobytes(order="C")
     header = VolumeHeader(
         seriesId=series.series_id,
-        dataVersion=data_version,
+        dataVersion=service._build_series_volume_cache_key(series),
         dtype=out_dtype,
         shapeKji=(int(encoded_array.shape[0]), int(encoded_array.shape[1]), int(encoded_array.shape[2])),
         fullShapeKji=full_shape,

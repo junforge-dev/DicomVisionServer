@@ -1,19 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-
-
-@dataclass(frozen=True)
-class StandardizedAxisMapping:
-    row_direction: np.ndarray
-    column_direction: np.ndarray
-    slice_direction: np.ndarray
-    patient_axes: tuple[int, int, int]
-    canonical_signs: tuple[int, int, int]
-    transpose_order: tuple[int, int, int]
+from isotome_core.dicom_grid import get_standardized_axis_mapping
+from isotome_core.pet_grid import PetGridPlan, resample_pet_planes
 
 
 def get_dataset_orientation(dataset: Any) -> np.ndarray | None:
@@ -61,66 +52,24 @@ def normalize_vector(vector: np.ndarray) -> np.ndarray | None:
     return vector / norm
 
 
-def get_standardized_axis_mapping(
-    orientation: np.ndarray,
-    *,
-    logger: Any | None = None,
-) -> StandardizedAxisMapping | None:
-    row_direction = normalize_vector(orientation[:3])
-    column_direction = normalize_vector(orientation[3:6])
-    if row_direction is None or column_direction is None:
-        return None
-
-    slice_direction = normalize_vector(np.cross(row_direction, column_direction))
-    if slice_direction is None:
-        return None
-
-    raw_axis_vectors = (slice_direction, column_direction, row_direction)
-    patient_axes: list[int] = []
-    axis_signs: list[int] = []
-
-    for vector in raw_axis_vectors:
-        patient_axis = int(np.argmax(np.abs(vector)))
-        if patient_axis in patient_axes:
-            if logger is not None:
-                logger.warning("falling back to non-standardized volume because orientation axes are not orthogonal enough")
-            return None
-        patient_axes.append(patient_axis)
-        axis_signs.append(1 if vector[patient_axis] >= 0 else -1)
-
-    return StandardizedAxisMapping(
-        row_direction=row_direction,
-        column_direction=column_direction,
-        slice_direction=slice_direction,
-        patient_axes=(patient_axes[0], patient_axes[1], patient_axes[2]),
-        canonical_signs=(
-            axis_signs[patient_axes.index(2)],
-            axis_signs[patient_axes.index(1)],
-            axis_signs[patient_axes.index(0)],
-        ),
-        transpose_order=(
-            patient_axes.index(2),
-            patient_axes.index(1),
-            patient_axes.index(0),
-        ),
-    )
-
-
 def build_standardized_volume(
     slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]],
     *,
     logger: Any,
+    pet_grid: PetGridPlan | None = None,
 ) -> np.ndarray:
     orientation = next((item[1] for item in slice_entries if item[1] is not None), None)
     if orientation is None:
         return np.stack([item[0] for item in slice_entries], axis=0).astype(np.float32)
 
-    axis_mapping = get_standardized_axis_mapping(orientation, logger=logger)
+    axis_mapping = get_standardized_axis_mapping(orientation)
     if axis_mapping is None:
         return np.stack([item[0] for item in slice_entries], axis=0).astype(np.float32)
 
     positions = [item[2] for item in slice_entries]
-    if any(position is None for position in positions):
+    if pet_grid is not None:
+        ordered_entries = [slice_entries[i] for i in pet_grid.order]
+    elif any(position is None for position in positions):
         ordered_entries = slice_entries
     else:
         ordered_entries = sorted(
@@ -129,6 +78,8 @@ def build_standardized_volume(
         )
 
     raw_volume = np.stack([item[0] for item in ordered_entries], axis=0).astype(np.float32)
+    if pet_grid is not None:
+        raw_volume = resample_pet_planes(raw_volume, pet_grid)
     volume = np.transpose(raw_volume, axes=axis_mapping.transpose_order)
     for axis, sign in enumerate(axis_mapping.canonical_signs):
         if sign < 0:

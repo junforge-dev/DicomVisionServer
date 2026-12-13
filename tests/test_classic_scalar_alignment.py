@@ -26,6 +26,7 @@ from tests.test_pet_quantification import _quantitative_bqml_dataset
 def test_ct_scalar_domain(source, kind, expected):
     ds = Dataset()
     ds.Modality, ds.SOPClassUID = "CT", CTImageStorage
+    ds.RescaleSlope, ds.RescaleIntercept = 1, -1024
     ds.ImageType = [kind, "PRIMARY", "AXIAL"]
     if source:
         ds.RescaleType = source
