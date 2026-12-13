@@ -4,7 +4,7 @@
 
 **3.6.0 预发布版**与 [Client 3.6.0](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0) 配套。Windows 服务端压缩包与校验和在同一下载页。新增标准 DICOM SEG 编辑接口，修复跨患者引用和多图 GSPS 标注遗漏。
 
-Docker 演示使用自动生成的 27 层合成 CT。源码运行时可执行 `python scripts/create_demo.py generated-demo` 生成示例。需要自定义时，设置 `WEB_SAMPLE_DICOM_PATH` 指向获准展示的目录。
+Docker 和 Render 默认使用自动生成的 27 层合成 CT。演示接口会忽略指向仓库历史样例目录的旧配置。源码运行时可执行 `python scripts/create_demo.py generated-demo` 生成示例。需要自定义时，设置 `WEB_SAMPLE_DICOM_PATH` 指向获准展示的目录。
 
 **面向多端 DICOM 医学影像工作站的 FastAPI + Socket.IO + VTK 后端计算与渲染引擎**
 

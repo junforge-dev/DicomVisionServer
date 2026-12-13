@@ -1,4 +1,7 @@
+from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Literal
 from urllib.parse import quote
 
@@ -59,6 +62,8 @@ class DicomUploadRoute(APIRoute):
 router = APIRouter(prefix="/dicom", tags=["dicom"], route_class=DicomUploadRoute)
 settings = get_settings()
 BUNDLED_SAMPLE_DICOM_PATH = Path(__file__).resolve().parents[3] / "generated-demo"
+LEGACY_SAMPLE_DICOM_PATH = Path(__file__).resolve().parents[3] / "sample-data"
+_demo_lock = Lock()
 
 
 def _resolve_existing_path(path: Path) -> str | None:
@@ -123,22 +128,41 @@ def _dicom_tag_artifact_headers(
     )
 
 
+def _includes_legacy_samples(path: str) -> bool:
+    # A recursive scan of a parent directory would also serve the old images.
+    candidate = Path(path).expanduser().resolve()
+    legacy = LEGACY_SAMPLE_DICOM_PATH.resolve()
+    return candidate.is_relative_to(legacy) or legacy.is_relative_to(candidate)
+
+
+@cache
+def _temporary_demo() -> TemporaryDirectory:
+    # Retain one private directory per process for later slice requests.
+    from scripts.create_demo import create_demo
+
+    folder = TemporaryDirectory(prefix="dicomvision-demo-")
+    create_demo(Path(folder.name) / "generated-demo")
+    return folder
+
+
 def _resolve_sample_dicom_path() -> str:
-    configured_sample_path = (settings.web_sample_dicom_path or "").strip()
-    if configured_sample_path:
-        configured_path = _resolve_existing_path(Path(configured_sample_path))
-        if configured_path:
-            return configured_path
+    configured = (settings.web_sample_dicom_path or "").strip()
+    configured_path = _resolve_existing_path(Path(configured)) if configured else None
+    if configured_path and not _includes_legacy_samples(configured_path):
+        return configured_path
 
     bundled_path = _resolve_existing_path(BUNDLED_SAMPLE_DICOM_PATH)
-    if bundled_path:
+    if bundled_path and not _includes_legacy_samples(bundled_path):
         return bundled_path
 
-    if configured_sample_path:
-        raise HTTPException(
-            status_code=400,
-            detail=f"WEB_SAMPLE_DICOM_PATH does not point to an existing file or folder: {configured_sample_path}",
-        )
+    # Older source deployments can still have a legacy environment override
+    # without the new build step. Never use that directory even as a fallback.
+    if configured_path or bundled_path or (configured and _includes_legacy_samples(configured)):
+        with _demo_lock:
+            return str((Path(_temporary_demo().name) / "generated-demo").resolve())
+
+    if configured:
+        raise HTTPException(status_code=400, detail="WEB_SAMPLE_DICOM_PATH does not point to an existing file or folder")
     raise HTTPException(status_code=400, detail="WEB_SAMPLE_DICOM_PATH is not configured")
 
 

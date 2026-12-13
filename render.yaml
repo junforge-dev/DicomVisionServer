@@ -5,7 +5,7 @@ services:
     plan: starter
     rootDir: .
     buildCommand: |
-      pip install uv && uv sync
+      pip install uv && uv sync --frozen && uv run --frozen python scripts/create_demo.py generated-demo
     startCommand: |
       uv run uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}
     healthCheckPath: /health

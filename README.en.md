@@ -4,7 +4,7 @@
 
 **3.6.0 prerelease** pairs with [Client 3.6.0](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0). The Windows server ZIP and checksums are on that download page. The release adds standard DICOM SEG editing endpoints and fixes cross-patient references and missing multi-image GSPS annotations.
 
-The Docker demo generates a 27-slice synthetic CT. For a source checkout, run `python scripts/create_demo.py generated-demo`. Set `WEB_SAMPLE_DICOM_PATH` only for a directory approved for demonstration.
+Docker and Render use a generated 27-slice synthetic CT by default. The demo endpoint ignores legacy settings pointing to the repository’s old sample directory. For a source checkout, run `python scripts/create_demo.py generated-demo`. Set `WEB_SAMPLE_DICOM_PATH` only for a directory approved for demonstration.
 
 **FastAPI + Socket.IO + VTK Medical Imaging Compute & Rendering Backend**
 
