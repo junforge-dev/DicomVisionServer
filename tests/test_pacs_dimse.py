@@ -228,7 +228,11 @@ def test_dimse_download_job_registers_retrieved_series(monkeypatch, tmp_path: Pa
             assert should_cancel() is False
             return 2
 
-    def fake_load_folder(payload: LoadFolderRequest) -> LoadFolderResponse:
+    def fake_load_folder(payload: LoadFolderRequest, *, workspace_id, registration, validate_header,
+                         validate_batch, source_lease) -> LoadFolderResponse:
+        assert callable(validate_header)
+        assert source_lease is not None
+        assert registration is None
         folder = Path(payload.folder_path)
         assert (folder / "IM_0001.dcm").read_bytes() == b"DICOM 1"
         assert (folder / "IM_0002.dcm").read_bytes() == b"DICOM 2"
@@ -276,7 +280,10 @@ def test_dimse_download_job_registers_retrieved_series(monkeypatch, tmp_path: Pa
 
 
 def test_dimse_download_job_endpoint_uses_service(monkeypatch) -> None:
-    def fake_create_job(payload: PacsDimseSeriesDownloadRequest) -> PacsDimseSeriesDownloadJobStatusResponse:
+    def fake_create_job(
+        payload: PacsDimseSeriesDownloadRequest, *, workspace_id, registration,
+    ) -> PacsDimseSeriesDownloadJobStatusResponse:
+        assert registration is None
         assert payload.profile.host == "127.0.0.1"
         assert payload.study_instance_uid == "1.2.3"
         assert payload.series_instance_uid == "4.5.6"

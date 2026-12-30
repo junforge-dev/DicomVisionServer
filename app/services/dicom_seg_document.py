@@ -19,8 +19,10 @@ from isotome_core.volume_manager import VolumeBuildError
 from PIL import Image
 from pydicom.multival import MultiValue
 
+from app.core.patient_identity import is_linkable_uid
 from app.core.source_file import FileStamp
 from app.schemas.dicom_seg import SegExport
+from app.services.series_references import matches_document_source
 from app.services.series_registry import series_registry
 
 MAX_SOURCE_VOXELS = 128 * 1024**2
@@ -107,10 +109,15 @@ def _resolve(doc, index, workspace):
     ref_series = references[0]
     frame_refs = _refs(ds)
     uids = {
-        str(ref.ReferencedSOPInstanceUID)
+        str(ref.get("ReferencedSOPInstanceUID", ""))
         for ref in ref_series.get("ReferencedInstanceSequence", ())
     }
     uids.update(uid for uid, _ in frame_refs)
+    if not uids or not all(is_linkable_uid(uid) for uid in (
+        doc.study_instance_uid, doc.series_instance_uid, instance.sop_instance_uid,
+        str(ds.get("FrameOfReferenceUID", "")), str(ref_series.get("SeriesInstanceUID", "")), *uids,
+    )):
+        raise HTTPException(409, "SEG requires valid study, series, frame of reference and instance identifiers.")
     candidates = [
         s
         for s in series_registry.list_all(workspace)
@@ -119,6 +126,7 @@ def _resolve(doc, index, workspace):
         and s.series_instance_uid == str(ref_series.SeriesInstanceUID)
         and s.study_instance_uid == str(ds.get("StudyInstanceUID", ""))
         and s.patient_id == (str(ds.get("PatientID", "")).strip() or None)
+        and matches_document_source(doc, s)
         and uids.issubset(i.sop_instance_uid for i in s.instances)
     ]
     # A referenced series may be registered under several directory partitions.
@@ -131,7 +139,8 @@ def _resolve(doc, index, workspace):
     source = candidates[0]
     classes = {i.sop_instance_uid: i.sop_class_uid for i in source.instances}
     if any(
-        ref.get("ReferencedSOPClassUID") != classes.get(str(ref.ReferencedSOPInstanceUID))
+        not is_linkable_uid(str(ref.get("ReferencedSOPClassUID", "")))
+        or ref.get("ReferencedSOPClassUID") != classes.get(str(ref.ReferencedSOPInstanceUID))
         for ref in ref_series.get("ReferencedInstanceSequence", ())
     ):
         raise HTTPException(409, "SEG references a different source SOP class.")

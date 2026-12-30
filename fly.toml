@@ -8,12 +8,12 @@ primary_region = "nrt"
   APP_ENV = "production"
   APP_HOST = "0.0.0.0"
   APP_PORT = "8000"
-  CORS_ORIGINS = "[\"*\"]"
+  CORS_ORIGINS = '["same-origin"]'
   LOG_LEVEL = "INFO"
   WEB_SAMPLE_DICOM_PATH = "/app/generated-demo"
 
 [processes]
-  app = "uvicorn app.main:app --host 0.0.0.0 --port 8000"
+  app = "uvicorn app.main:app --host 0.0.0.0 --port 8000 --ws-ping-timeout 65"
 
 [http_service]
   internal_port = 8000

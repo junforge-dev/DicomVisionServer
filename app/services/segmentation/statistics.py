@@ -130,6 +130,11 @@ class StatisticsService:
     def _bytes(jobs):
         return sum(job.reserved_bytes for job in jobs)
 
+    def workspace_busy(self, workspace_id):
+        with self._condition:
+            return any(job.source.key.workspace_id == workspace_id
+                       for job in (*self._pending.values(), *self._active.values()))
+
     def resource_info(self):
         with self._condition:
             return dict(active=len(self._active), pending=len(self._pending),

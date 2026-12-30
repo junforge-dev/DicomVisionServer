@@ -4,6 +4,7 @@ from io import BytesIO
 
 import highdicom as hd
 import numpy as np
+from isotome_core.codec_check import verify_htj2k
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.pixels import get_decoder
 from pydicom.sr.coding import Code
@@ -70,6 +71,7 @@ def run_self_test() -> dict:
         "ok": True,
         "decoders": DECODE_PLUGINS,
         "jpegLsRoundtripSamples": int(values.size),
+        "htj2kMaxAbsErrors": verify_htj2k(decode_pixels),
         "segRoundtripVoxels": _seg_roundtrip(dataset),
         "isotomeModules": isotome_modules,
     }

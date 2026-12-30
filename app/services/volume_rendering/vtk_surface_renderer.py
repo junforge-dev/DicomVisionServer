@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+from vtkmodules.util.numpy_support import numpy_to_vtk
 from vtkmodules.vtkCommonCore import vtkObject
 from vtkmodules.vtkCommonDataModel import vtkImageData, vtkPolyData
 from vtkmodules.vtkFiltersCore import (
@@ -28,10 +28,12 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from app.core.config import get_settings
+from app.services.display_content import pixel_content_token
 from app.core.logging import get_logger
 from app.services.surface_render_config import normalize_surface_render_config
 from app.services.volume_rendering.vtk_patient_geometry import set_actor_patient_matrix
-from app.services.volume_rendering.contracts import SurfaceRenderRequest, VtkRenderTimings
+from app.services.volume_rendering.contracts import CLIP_PROJECTION, SurfaceRenderRequest, VtkRenderTimings
+from app.services.volume_rendering.frame_capture import render_rgb, voxel_projection
 from app.services.volume_rendering.volume_dtype import prepare_vtk_volume
 from app.services.volume_rendering.camera_math import (
     VTK_TRACKBALL_AZIMUTH_DEGREES_PER_VIEW_WIDTH,
@@ -50,7 +52,7 @@ from app.services.volume_rendering.camera_fit import (
     fit_stable_parallel_scale_for_bounds,
     normalize_bounds,
 )
-from app.services.volume_rendering.vtk_threading import should_bypass_vtk_worker_thread
+from app.services.volume_rendering.vtk_threading import call_local_vtk, should_bypass_vtk_worker_thread
 
 
 vtkObject.GlobalWarningDisplayOff()
@@ -108,7 +110,7 @@ class VtkSurfaceRenderer:
             self._last_timings[request.view_id] = timings
             return image
         if self._executor is None:
-            return self._render_in_executor(request)
+            return call_local_vtk(self._render_in_executor, request)
         return self._executor.submit(self._render_in_executor, request).result()
 
     def get_last_timings(self, view_id: str) -> VtkRenderTimings:
@@ -147,7 +149,8 @@ class VtkSurfaceRenderer:
                 delta_y_pixels,
             )
         if self._executor is None:
-            return self._apply_trackball_camera_delta_in_executor(
+            return call_local_vtk(
+                self._apply_trackball_camera_delta_in_executor,
                 request,
                 delta_x_pixels,
                 delta_y_pixels,
@@ -169,7 +172,7 @@ class VtkSurfaceRenderer:
             get_gpu_render_process_client().drop_session(view_id)
             return
         if self._executor is None:
-            self._drop_session_in_executor(view_id)
+            call_local_vtk(self._drop_session_in_executor, view_id)
             return
         self._executor.submit(self._drop_session_in_executor, view_id).result()
 
@@ -190,12 +193,11 @@ class VtkSurfaceRenderer:
             configure_started_at = perf_counter()
             self._configure_session(session, request)
             configure_ms = (perf_counter() - configure_started_at) * 1000.0
-            render_started_at = perf_counter()
-            session.render_window.Render()
-            render_ms = (perf_counter() - render_started_at) * 1000.0
-            capture_started_at = perf_counter()
-            image = self._capture_image(session)
-            capture_ms = (perf_counter() - capture_started_at) * 1000.0
+            image, render_ms, capture_ms = render_rgb(session.render_window, session.window_to_image)
+            if not request.fast_preview:
+                image.info[CLIP_PROJECTION] = voxel_projection(
+                    session.renderer, session.actor, request.spacing_xyz
+                )
             self._last_timings[request.view_id] = VtkRenderTimings(
                 vtk_render_ms=render_ms,
                 gpu_readback_ms=capture_ms,
@@ -220,8 +222,8 @@ class VtkSurfaceRenderer:
             self._warm_preview_keys.discard(warm_key)
         try:
             future.result()
-        except Exception:
-            logger.debug("failed to warm surface preview session", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to warm surface preview session error_type=%s", type(exc).__name__)
 
     def _apply_trackball_camera_delta_in_executor(
         self,
@@ -255,10 +257,8 @@ class VtkSurfaceRenderer:
             self._warm_preview_keys = {key for key in self._warm_preview_keys if key[0] != view_id}
 
     def _get_or_create_session(self, request: SurfaceRenderRequest, volume: np.ndarray) -> SurfaceRenderSession:
-        volume_token = self._build_volume_token(volume, request.spacing_xyz)
-        if request.volume_token:
-            volume_token = (request.volume_token, volume_token[1], volume_token[2], volume_token[3])
-        config = normalize_surface_render_config(request.surface_config)
+        volume_token = self._build_volume_token(volume, request.spacing_xyz, request.volume_token)
+        config = normalize_surface_render_config(request.surface_config, source_units=True)
         config_token = self._build_config_token(config)
         geometry_token = self._build_geometry_token(config)
         session_key = self._build_session_key(request.view_id, request.fast_preview)
@@ -343,6 +343,7 @@ class VtkSurfaceRenderer:
         window_to_image = vtkWindowToImageFilter()
         window_to_image.SetInput(render_window)
         window_to_image.SetInputBufferTypeToRGB()
+        window_to_image.ShouldRerenderOn()
         window_to_image.ReadFrontBufferOff()
 
         return SurfaceRenderSession(
@@ -470,11 +471,9 @@ class VtkSurfaceRenderer:
     @classmethod
     def _build_warm_preview_key(cls, request: SurfaceRenderRequest) -> tuple[object, ...]:
         volume = np.asarray(request.volume)
-        config = normalize_surface_render_config(request.surface_config)
+        config = normalize_surface_render_config(request.surface_config, source_units=True)
         preview_request = replace(request, fast_preview=True)
-        volume_token = cls._build_volume_token(volume, request.spacing_xyz)
-        if request.volume_token:
-            volume_token = (request.volume_token, volume_token[1], volume_token[2], volume_token[3])
+        volume_token = cls._build_volume_token(volume, request.spacing_xyz, request.volume_token)
         return (
             request.view_id,
             volume_token,
@@ -486,9 +485,10 @@ class VtkSurfaceRenderer:
     def _build_volume_token(
         volume: np.ndarray,
         spacing_xyz: tuple[float, float, float],
+        volume_token: str | None = None,
     ) -> tuple[object, tuple[int, ...], tuple[float, float, float], str]:
         return (
-            id(volume),
+            str(volume_token) if volume_token else pixel_content_token(volume),
             tuple(int(size) for size in volume.shape),
             tuple(float(value) for value in spacing_xyz),
             str(volume.dtype),
@@ -498,7 +498,7 @@ class VtkSurfaceRenderer:
     def _build_config_token(config: dict[str, object]) -> tuple[object, ...]:
         return (
             str(config.get("preset", "bone")),
-            round(float(config.get("isoValue", 300.0)), 3),
+            float(config.get("isoValue", 300.0)),
             round(float(config.get("smoothing", 0.0)), 3),
             round(float(config.get("decimation", 0.0)), 3),
             str(config.get("color", "#f0eadc")),
@@ -511,7 +511,7 @@ class VtkSurfaceRenderer:
     @staticmethod
     def _build_geometry_token(config: dict[str, object]) -> tuple[object, ...]:
         return (
-            round(float(config.get("isoValue", 300.0)), 3),
+            float(config.get("isoValue", 300.0)),
             round(float(config.get("smoothing", 0.0)), 3),
             round(float(config.get("decimation", 0.0)), 3),
         )
@@ -534,8 +534,8 @@ class VtkSurfaceRenderer:
                 "progressPercent": progress_percent,
                 "message": message,
             })
-        except Exception:
-            logger.debug("surface progress callback failed view_id=%s", request.view_id, exc_info=True)
+        except Exception as exc:
+            logger.debug("surface progress callback failed error_type=%s", type(exc).__name__)
 
     @staticmethod
     def _prepare_surface_volume(
@@ -722,18 +722,6 @@ class VtkSurfaceRenderer:
         position = np.array(camera.GetPosition(), dtype=np.float64) + delta
         camera.SetFocalPoint(*focal_point.tolist())
         camera.SetPosition(*position.tolist())
-
-    @staticmethod
-    def _capture_image(session: SurfaceRenderSession) -> Image.Image:
-        session.window_to_image.Modified()
-        session.window_to_image.Update()
-
-        image_data = session.window_to_image.GetOutput()
-        width, height, _ = image_data.GetDimensions()
-        vtk_scalars = image_data.GetPointData().GetScalars()
-        array = vtk_to_numpy(vtk_scalars).reshape(height, width, 3)
-        array = np.flipud(array)
-        return Image.fromarray(array)
 
 
 vtk_surface_renderer = VtkSurfaceRenderer(use_process=get_settings().vtk_render_process_enabled)

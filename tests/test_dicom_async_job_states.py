@@ -3,12 +3,25 @@ import threading
 import time
 
 from fastapi import HTTPException
+import numpy as np
 import pytest
 
-from app.schemas.dicom import DicomDeidentifyRequest, DicomTagModifyRequest
+from app.schemas.dicom import DicomDeidentifyRequest, DicomTagModifyRequest, LoadFolderRequest
 from app.services.dicom_deidentify_job_service import DicomDeidentifyJobService
 from app.services.dicom_tag_job_service import DicomTagModifyJobService
 from app.services.dicom_tag_service import DicomTagModifyArtifact
+from app.services.series_registry import series_registry
+from tests.support.dicom_phantoms import write_ct_series
+
+
+@pytest.fixture
+def series_id(tmp_path):
+    folder = tmp_path / "images"
+    write_ct_series(folder, np.arange(27).reshape(3, 3, 3))
+    try:
+        yield series_registry.load_folder(LoadFolderRequest(folderPath=str(folder)), "job-a").series_id
+    finally:
+        series_registry.clear("job-a")
 
 
 def _wait_for_final_status(service, job_id: str, workspace_id: str):
@@ -24,6 +37,7 @@ def _wait_for_final_status(service, job_id: str, workspace_id: str):
 def test_deidentify_job_failure_is_workspace_isolated_and_never_exposes_artifact(
     tmp_path: Path,
     monkeypatch,
+    series_id,
 ) -> None:
     started = threading.Event()
     release = threading.Event()
@@ -45,7 +59,7 @@ def test_deidentify_job_failure_is_workspace_isolated_and_never_exposes_artifact
     try:
         created = service.create_job(
             DicomDeidentifyRequest(
-                seriesId="series-does-not-need-to-exist",
+                seriesId=series_id,
                 fieldKeys=["patientIdentity"],
                 replacementPrefix="safe",
             ),
@@ -89,6 +103,7 @@ def test_deidentify_job_failure_is_workspace_isolated_and_never_exposes_artifact
 def test_tag_edit_job_reports_gone_when_completed_artifact_was_removed(
     tmp_path: Path,
     monkeypatch,
+    series_id,
 ) -> None:
     def create_artifact(payload, progress_callback=None, workspace_id=None):
         assert workspace_id == "job-a"
@@ -96,6 +111,7 @@ def test_tag_edit_job_reports_gone_when_completed_artifact_was_removed(
             progress_callback(1, 1)
         return DicomTagModifyArtifact(
             content=b"synthetic dicom bytes",
+            data_version=payload.expected_data_version,
             file_name="edited.dcm",
             media_type="application/dicom",
             modified_count=1,
@@ -115,7 +131,7 @@ def test_tag_edit_job_reports_gone_when_completed_artifact_was_removed(
     try:
         created = service.create_job(
             DicomTagModifyRequest(
-                seriesId="series-does-not-need-to-exist",
+                seriesId=series_id,
                 index=0,
                 tagPath=["00100020"],
                 value="EDITED",

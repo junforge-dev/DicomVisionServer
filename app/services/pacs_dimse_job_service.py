@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-import shutil
 import tempfile
 import threading
 from time import monotonic
@@ -17,10 +17,15 @@ from fastapi import HTTPException
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
+from app.services.workspace_activity import workspace_activity_service
+from app.models.viewer import SeriesRecord
 from app.schemas.dicom import LoadFolderRequest, LoadFolderResponse
 from app.schemas.pacs import PacsDimseSeriesDownloadJobStatusResponse, PacsDimseSeriesDownloadRequest
-from app.services.dicom_job_utils import format_datetime, normalize_progress_counts, resolve_progress_percent, utc_now
+from app.services.dicom_job_utils import detach_jobs, format_datetime, normalize_progress_counts, resolve_progress_percent, utc_now
 from app.services.pacs_dimse_service import PacsDimseError, PacsDimseService, pacs_dimse_service
+from app.services.pacs_cache import pacs_source, remove_pacs_cache
+from app.services.pacs_selection import PacsSelection, PacsSelectionError
+from app.services.registration_recovery import RegistrationRequest
 from app.services.series_registry import series_registry
 
 
@@ -41,6 +46,9 @@ class PacsDimseDownloadJob:
     folder_path: str | None = None
     load_response: LoadFolderResponse | None = None
     cancel_requested: bool = False
+    publishing: bool = False
+    study_instance_uid: str | None = None
+    series_instance_uid: str | None = None
 
 
 class PacsDimseDownloadJobService:
@@ -90,6 +98,8 @@ class PacsDimseDownloadJobService:
         self,
         payload: PacsDimseSeriesDownloadRequest,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
+        *,
+        registration: RegistrationRequest | None = None,
     ) -> PacsDimseSeriesDownloadJobStatusResponse:
         self._schedule_cache_cleanup()
         job_id = f"dimse-{uuid4().hex}"
@@ -101,10 +111,12 @@ class PacsDimseDownloadJobService:
             created_at=utc_now(),
         )
         with self._lock:
+            workspace_activity_service.require_current_request(normalized_workspace_id)
             self._jobs[job_id] = job
             self._prune_locked()
 
-        self._executor.submit(self._run_job, job_id, payload)
+        future = self._executor.submit(self._run_job, job_id, payload, registration)
+        workspace_activity_service.protect(normalized_workspace_id, future)
         return self.get_status(job_id, workspace_id=normalized_workspace_id)
 
     def get_status(
@@ -128,7 +140,7 @@ class PacsDimseDownloadJobService:
             job = self._get_job_locked(job_id, workspace_id=workspace_id)
             if job is None:
                 raise HTTPException(status_code=404, detail="PACS download job was not found")
-            if job.status not in self._FINAL_STATUSES:
+            if job.status not in self._FINAL_STATUSES and not job.publishing:
                 job.cancel_requested = True
                 job.status = "cancelled"
                 job.error = "PACS download was cancelled."
@@ -141,9 +153,9 @@ class PacsDimseDownloadJobService:
             self._delete_job_cache_dir(job_id)
         return response
 
-    def clear(self) -> None:
+    def clear(self, workspace_id: str | None = None) -> None:
         with self._lock:
-            self._jobs.clear()
+            detach_jobs(self._jobs, workspace_id)
 
     def cleanup_cache(self) -> None:
         with self._cleanup_run_lock:
@@ -158,7 +170,9 @@ class PacsDimseDownloadJobService:
             self._cleanup_thread.join(timeout=2)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
-    def _run_job(self, job_id: str, payload: PacsDimseSeriesDownloadRequest) -> None:
+    def _run_job(
+        self, job_id: str, payload: PacsDimseSeriesDownloadRequest, registration: RegistrationRequest | None,
+    ) -> None:
         self._mark_running(job_id)
         download_dir = self._job_cache_dir(job_id)
         try:
@@ -166,6 +180,7 @@ class PacsDimseDownloadJobService:
                 self._delete_job_cache_dir(job_id)
                 return
 
+            selection = PacsSelection(payload)
             received_count = self._dimse_service.retrieve_series(
                 payload.profile,
                 study_instance_uid=payload.study_instance_uid,
@@ -181,29 +196,40 @@ class PacsDimseDownloadJobService:
                 return
             job_workspace_id = self._get_job_workspace_id(job_id)
             load_payload = LoadFolderRequest(folderPath=str(download_dir))
-            load_response = (
-                series_registry.load_folder(load_payload)
-                if job_workspace_id == DEFAULT_WORKSPACE_ID
-                else series_registry.load_folder(load_payload, workspace_id=job_workspace_id)
-            )
+
+            def validate_batch(records: Iterable[SeriesRecord]) -> None:
+                selection.check_batch(
+                    records, payload.study_instance_uid, payload.series_instance_uid, received_count,
+                )
+                # Once publication starts, a late cancel must not remove files
+                # that are about to become the workspace's registered source.
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is None or job.status != "running":
+                        raise PacsSelectionError
+                    job.publishing = True
+
+            with pacs_source(download_dir) as lease:
+                load_response = series_registry.load_folder(
+                    load_payload, workspace_id=job_workspace_id, source_lease=lease,
+                    registration=registration, validate_header=selection.check_header, validate_batch=validate_batch,
+                )
             if not load_response.series_list:
                 raise HTTPException(status_code=400, detail="Downloaded PACS series did not contain readable DICOM images")
-        except HTTPException as exc:
-            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
-            self._fail_job(job_id, detail)
-            return
-        except PacsDimseError as exc:
+        except (PacsDimseError, PacsSelectionError) as exc:
             if self._is_cancel_requested(job_id):
                 self._delete_job_cache_dir(job_id)
                 self._mark_cancelled(job_id)
             else:
+                logger.warning("DIMSE operation=C-GET category=%s", type(exc).__name__)
                 self._fail_job(job_id, str(exc))
             return
         except Exception as exc:
-            self._fail_job(job_id, str(exc) or "PACS series download failed")
+            logger.warning("DIMSE operation=C-GET category=%s", type(exc).__name__)
+            self._fail_job(job_id, "PACS series download failed.")
             return
 
-        self._mark_succeeded(job_id, str(download_dir), load_response)
+        self._mark_succeeded(job_id, str(download_dir), load_response, payload)
 
     def _mark_running(self, job_id: str) -> None:
         with self._lock:
@@ -228,13 +254,17 @@ class PacsDimseDownloadJobService:
                 job.completed_at = utc_now()
             self._prune_locked()
 
-    def _mark_succeeded(self, job_id: str, folder_path: str, load_response: LoadFolderResponse) -> None:
+    def _mark_succeeded(
+        self, job_id: str, folder_path: str, load_response: LoadFolderResponse, payload: PacsDimseSeriesDownloadRequest,
+    ) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None and job.status != "cancelled":
                 job.status = "succeeded"
                 job.folder_path = folder_path
                 job.load_response = load_response
+                job.study_instance_uid = payload.study_instance_uid
+                job.series_instance_uid = payload.series_instance_uid
                 job.processed_count = max(job.processed_count, job.total_count)
                 job.completed_at = utc_now()
             self._prune_locked()
@@ -268,6 +298,8 @@ class PacsDimseDownloadJobService:
             statusUrl=self._status_url(job.job_id, job.workspace_id),
             error=job.error,
             folderPath=job.folder_path,
+            studyInstanceUid=job.study_instance_uid,
+            seriesInstanceUid=job.series_instance_uid,
             processedCount=job.processed_count,
             progressPercent=resolve_progress_percent(job.status, job.processed_count, job.total_count),
             **(load_response.model_dump() if load_response is not None else {}),
@@ -304,8 +336,8 @@ class PacsDimseDownloadJobService:
         protected_job_ids = self._protected_job_ids()
         try:
             candidates = list(self._cache_root.iterdir())
-        except OSError as exc:
-            logger.debug("failed to list PACS cache root %s: %s", self._cache_root, exc)
+        except OSError:
+            logger.debug("failed to list PACS cache root")
             return
 
         for path in candidates:
@@ -322,26 +354,11 @@ class PacsDimseDownloadJobService:
         self._delete_cache_dir(self._job_cache_dir(job_id))
 
     def _delete_cache_dir(self, path: Path) -> None:
-        resolved_path = self._resolve_cache_child(path)
-        if resolved_path is None or not resolved_path.exists():
-            return
-        try:
-            shutil.rmtree(resolved_path)
-        except OSError as exc:
-            logger.debug("failed to delete PACS cache directory %s: %s", resolved_path, exc)
+        remove_pacs_cache(self._cache_root, path, dimse=True)
 
     def _protected_job_ids(self) -> set[str]:
         with self._lock:
             return set(self._jobs)
-
-    def _resolve_cache_child(self, path: Path) -> Path | None:
-        try:
-            resolved_root = self._cache_root.resolve()
-            resolved_path = path.resolve()
-            resolved_path.relative_to(resolved_root)
-        except (OSError, ValueError):
-            return None
-        return resolved_path
 
     def _job_cache_dir(self, job_id: str) -> Path:
         return self._cache_root / job_id
@@ -381,7 +398,9 @@ class PacsDimseDownloadJobService:
     def _get_job_workspace_id(self, job_id: str) -> str:
         with self._lock:
             job = self._jobs.get(job_id)
-            return job.workspace_id if job is not None else DEFAULT_WORKSPACE_ID
+            if job is None:
+                raise PacsSelectionError
+            return job.workspace_id
 
     @staticmethod
     def _workspace_query(workspace_id: str) -> str:

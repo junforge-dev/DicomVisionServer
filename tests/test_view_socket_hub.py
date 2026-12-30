@@ -39,6 +39,7 @@ def test_numeric_and_legacy_binary_frames_cannot_interleave_on_one_connection() 
 
         hub, server = ViewSocketHub(), SlowBinaryServer()
         hub.attach_server(server)
+        hub.bind_sid_workspace("sid", None)
         frame = SimpleNamespace(header=SimpleNamespace(model_dump=lambda **_: {}), pixels=b"numeric")
         await asyncio.gather(hub.emit_numeric_slice("sid", frame), hub.emit_image_update(server, "sid", ({}, b"webp")))
         return sequence
@@ -372,6 +373,8 @@ def test_3d_mixed_transports_render_once_and_emit_each_transport(monkeypatch) ->
         hub = ViewSocketHub()
         server = _SocketServerStub()
         hub.attach_server(server)  # type: ignore[arg-type]
+        hub.bind_sid_workspace("sid-webp", None)
+        hub.bind_sid_workspace("sid-webrtc", None)
         monkeypatch.setattr(socket_runtime.viewer_service, "render_view_by_id", fake_render_view_by_id)
         monkeypatch.setattr(
             socket_runtime.webrtc_3d_transport_manager,
@@ -942,6 +945,7 @@ def test_mpr_preview_older_than_current_revision_is_emitted_during_drag(monkeypa
         hub = ViewSocketHub()
         server = _SocketServerStub()
         hub.attach_server(server)  # type: ignore[arg-type]
+        hub.bind_sid_workspace("sid-1", None)
 
         class _Meta:
             mpr_revision: int | None = 3
@@ -1040,6 +1044,7 @@ def test_mpr_final_preempts_locked_preview_and_suppresses_preview_emit(monkeypat
         hub = ViewSocketHub()
         server = _SocketServerStub()
         hub.attach_server(server)  # type: ignore[arg-type]
+        hub.bind_sid_workspace("sid-1", None)
         monkeypatch.setattr(hub, "_resolve_render_queue_key", lambda view_id: "mpr-group:g")
 
         preview_started = asyncio.Event()

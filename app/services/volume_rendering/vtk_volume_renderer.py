@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+from vtkmodules.util.numpy_support import numpy_to_vtk
 from vtkmodules.vtkCommonCore import vtkObject
 from vtkmodules.vtkCommonDataModel import vtkImageData, vtkPiecewiseFunction
 from vtkmodules.vtkRenderingCore import (
@@ -25,10 +25,13 @@ from vtkmodules.vtkRenderingVolumeOpenGL2 import vtkSmartVolumeMapper
 
 from app.core.logging import get_logger
 from app.core.config import get_settings
+from app.services.display_content import pixel_content_token
 from app.services.volume_rendering.vtk_patient_geometry import set_actor_patient_matrix
-from app.services.volume_rendering.contracts import VolumeRenderRequest, VtkRenderTimings
+from app.services.volume_rendering.contracts import CLIP_PROJECTION, VolumeRenderRequest, VtkRenderTimings
+from app.services.volume_rendering.frame_capture import render_rgb, voxel_projection
 from app.services.volume_rendering.volume_dtype import prepare_vtk_volume
 from app.services.volume_rendering.camera_math import (
+    DEFAULT_ROTATION_QUATERNION,
     VTK_TRACKBALL_AZIMUTH_DEGREES_PER_VIEW_WIDTH,
     VTK_TRACKBALL_ELEVATION_DEGREES_PER_VIEW_HEIGHT,
     VTK_TRACKBALL_MOTION_FACTOR,
@@ -45,7 +48,7 @@ from app.services.volume_rendering.camera_fit import (
     fit_stable_parallel_scale_for_bounds,
     normalize_bounds,
 )
-from app.services.volume_rendering.vtk_threading import should_bypass_vtk_worker_thread
+from app.services.volume_rendering.vtk_threading import call_local_vtk, should_bypass_vtk_worker_thread
 
 
 vtkObject.GlobalWarningDisplayOff()
@@ -66,6 +69,9 @@ FINAL_RENDER_SCALE = 1.25
 FINAL_RENDER_MAX_DIMENSION = 1600
 FINAL_RENDER_MIN_SAMPLE_DISTANCE = 0.18
 VOLUME_SESSION_LIMIT = 8
+# Keep conventional large ranges unchanged. Below this reference, scale
+# gradient knot positions in proportion to the source's robust contrast.
+GRADIENT_REFERENCE_SPAN = 1600.0
 
 
 @dataclass
@@ -112,7 +118,7 @@ class VtkVolumeRenderer:
             self._last_timings[request.view_id] = timings
             return image
         if self._executor is None:
-            return self._render_in_executor(request)
+            return call_local_vtk(self._render_in_executor, request)
         return self._executor.submit(self._render_in_executor, request).result()
 
     def get_last_timings(self, view_id: str) -> VtkRenderTimings:
@@ -134,7 +140,8 @@ class VtkVolumeRenderer:
                 delta_y_pixels,
             )
         if self._executor is None:
-            return self._apply_trackball_camera_delta_in_executor(
+            return call_local_vtk(
+                self._apply_trackball_camera_delta_in_executor,
                 request,
                 delta_x_pixels,
                 delta_y_pixels,
@@ -156,7 +163,7 @@ class VtkVolumeRenderer:
             get_gpu_render_process_client().drop_session(view_id)
             return
         if self._executor is None:
-            self._drop_session_in_executor(view_id)
+            call_local_vtk(self._drop_session_in_executor, view_id)
             return
         self._executor.submit(self._drop_session_in_executor, view_id).result()
 
@@ -180,12 +187,11 @@ class VtkVolumeRenderer:
             configure_started_at = perf_counter()
             self._configure_session(session, request)
             configure_ms = (perf_counter() - configure_started_at) * 1000.0
-            render_started_at = perf_counter()
-            session.render_window.Render()
-            render_ms = (perf_counter() - render_started_at) * 1000.0
-            capture_started_at = perf_counter()
-            image = self._capture_image(session)
-            capture_ms = (perf_counter() - capture_started_at) * 1000.0
+            image, render_ms, capture_ms = render_rgb(session.render_window, session.window_to_image)
+            if not request.fast_preview:
+                image.info[CLIP_PROJECTION] = voxel_projection(
+                    session.renderer, session.volume_actor, request.spacing_xyz
+                )
             self._last_timings[request.view_id] = VtkRenderTimings(
                 vtk_render_ms=render_ms,
                 gpu_readback_ms=capture_ms,
@@ -199,9 +205,8 @@ class VtkVolumeRenderer:
                 render_shape = tuple(int(value) for value in session.image_data.GetDimensions())
                 mapper_mode = self._get_mapper_last_used_render_mode(session.mapper)
                 logger.debug(
-                    "3d vtk preview timing view_id=%s token=%s session=%s source_shape=%s preview_image_dims=%s render_size=%sx%s mapper_mode=%s volume_ms=%.1f session_ms=%.1f configure_ms=%.1f vtk_render_ms=%.1f capture_ms=%.1f total_ms=%.1f",
+                    "3d vtk preview timing view_id=%s session=%s source_shape=%s preview_image_dims=%s render_size=%sx%s mapper_mode=%s volume_ms=%.1f session_ms=%.1f configure_ms=%.1f vtk_render_ms=%.1f capture_ms=%.1f total_ms=%.1f",
                     request.view_id,
-                    request.volume_token or "ndarray",
                     self._build_session_key(request.view_id, request.fast_preview)[1],
                     source_shape,
                     render_shape,
@@ -332,6 +337,7 @@ class VtkVolumeRenderer:
         window_to_image = vtkWindowToImageFilter()
         window_to_image.SetInput(render_window)
         window_to_image.SetInputBufferTypeToRGB()
+        window_to_image.ShouldRerenderOn()
         window_to_image.ReadFrontBufferOff()
 
         return VolumeRenderSession(
@@ -372,6 +378,7 @@ class VtkVolumeRenderer:
             request.volume_preset,
             request.volume_config,
             request.is_pet,
+            request.relative_intensity_range,
         )
         if session.transfer_function_token != transfer_function_token:
             self._update_transfer_functions(
@@ -381,6 +388,7 @@ class VtkVolumeRenderer:
                 request.volume_preset,
                 request.volume_config,
                 request.is_pet,
+                request.relative_intensity_range,
             )
             session.transfer_function_token = transfer_function_token
 
@@ -396,7 +404,7 @@ class VtkVolumeRenderer:
 
     @staticmethod
     def get_default_rotation_quaternion() -> tuple[float, float, float, float]:
-        return (0.0, 0.0, 0.0, 1.0)
+        return DEFAULT_ROTATION_QUATERNION
 
     @staticmethod
     def _set_base_camera_orientation(camera) -> None:
@@ -414,7 +422,7 @@ class VtkVolumeRenderer:
         spacing_xyz: tuple[float, float, float],
         volume_token: str | None = None,
     ) -> tuple[object, tuple[int, ...], tuple[float, float, float], str]:
-        identity: object = str(volume_token) if volume_token else id(volume)
+        identity: object = str(volume_token) if volume_token else pixel_content_token(volume)
         return (
             identity,
             tuple(int(size) for size in volume.shape),
@@ -444,6 +452,7 @@ class VtkVolumeRenderer:
         volume_preset: str,
         volume_config: dict[str, Any] | None,
         is_pet: bool = False,
+        relative_intensity_range: tuple[float, float] | None = None,
     ) -> tuple[object, ...]:
         return (
             cls._token_float(window_width),
@@ -451,6 +460,7 @@ class VtkVolumeRenderer:
             str(volume_preset or "bone").strip().lower(),
             cls._freeze_token_value(volume_config or {}),
             bool(is_pet),
+            relative_intensity_range,
         )
 
     @staticmethod
@@ -549,6 +559,7 @@ class VtkVolumeRenderer:
         volume_preset: str,
         volume_config: dict[str, Any] | None,
         is_pet: bool = False,
+        relative_intensity_range: tuple[float, float] | None = None,
     ) -> None:
         config = volume_config or {}
         preset = str(config.get("preset") or volume_preset or "bone").strip().lower()
@@ -590,8 +601,17 @@ class VtkVolumeRenderer:
 
         # PET's quantitative scale (often below one SUV) is not a HU scale.
         # Use its explicit intensity layer without CT tissue or gradient gates.
-        session.volume_property.SetDisableGradientOpacity(int(is_pet))
-        if is_pet:
+        # Scanner-dependent MR and CBCT values can be much smaller than a HU gradient.
+        # The input interval is measured before clipping and excludes padding.
+        relative = relative_intensity_range is not None
+        low, high = relative_intensity_range or (0.0, 0.0)
+        span = high - low
+        relative_mip = relative and blend_mode == "mip"
+        # A MIP uses maximum intensity along the ray, not the composite
+        # gradient gate (the legacy MIP gradient table is identically zero).
+        session.volume_property.SetDisableGradientOpacity(int(is_pet or blend_mode == "mip"))
+        gradient_scale = min(1.0, span / GRADIENT_REFERENCE_SPAN) if relative and span > 0.0 else 1.0
+        if is_pet or relative_mip or gradient_scale < 1.0:
             combined_color_points, combined_opacity_points = [], []
         else:
             combined_color_points, combined_opacity_points = self._build_foundation_transfer_points(
@@ -606,6 +626,12 @@ class VtkVolumeRenderer:
             combined_color_points.extend(layer_color_points)
             combined_opacity_points.extend(layer_opacity_points)
 
+        if relative_mip or gradient_scale < 1.0:
+            combined_opacity_points = [
+                (x, y) for x, y in combined_opacity_points if x > low and span > 0.0
+            ]
+            combined_opacity_points.append((low, 0.0))
+
         if not combined_color_points:
             combined_color_points.append((0.0, 0.0, 0.0, 0.0))
         if not combined_opacity_points:
@@ -617,7 +643,7 @@ class VtkVolumeRenderer:
             session.opacity_func.AddPoint(position, opacity)
 
         for position, opacity in self._build_gradient_opacity_points(preset, blend_mode, bool(layers)):
-            session.gradient_func.AddPoint(position, opacity)
+            session.gradient_func.AddPoint(position * gradient_scale, opacity)
 
     def _build_foundation_transfer_points(
         self,
@@ -1002,18 +1028,6 @@ class VtkVolumeRenderer:
         position = np.array(camera.GetPosition(), dtype=np.float64) + delta
         camera.SetFocalPoint(*focal_point.tolist())
         camera.SetPosition(*position.tolist())
-
-    @staticmethod
-    def _capture_image(session: VolumeRenderSession) -> Image.Image:
-        session.window_to_image.Modified()
-        session.window_to_image.Update()
-
-        image_data = session.window_to_image.GetOutput()
-        width, height, _ = image_data.GetDimensions()
-        vtk_scalars = image_data.GetPointData().GetScalars()
-        array = vtk_to_numpy(vtk_scalars).reshape(height, width, 3)
-        array = np.flipud(array)
-        return Image.fromarray(array)
 
 
 vtk_volume_renderer = VtkVolumeRenderer(use_process=get_settings().vtk_render_process_enabled)

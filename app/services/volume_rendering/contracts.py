@@ -6,6 +6,10 @@ from typing import Any, Callable
 import numpy as np
 
 
+# Private PIL metadata, transferred with the corresponding pixels over the worker pipe.
+CLIP_PROJECTION = "dicomvision_clip_projection"
+
+
 @dataclass(frozen=True)
 class VtkRenderTimings:
     vtk_render_ms: float = 0.0
@@ -47,6 +51,7 @@ class VolumeRenderRequest:
     volume_token: str | None = None
     is_pet: bool = False
     model_to_patient: tuple[float, ...] | None = None
+    relative_intensity_range: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from pydicom.dataset import Dataset
 from pydicom.sequence import Sequence
 
 from app.schemas.view import ViewExportMeasurementOverlayPayload, ViewExportAnnotationOverlayPayload, ViewExportOverlaysPayload
-from app.services.dicom_sr_export_service import build_measurement_sr_dicom_bytes
+from app.services.dicom_sr_export_service import build_measurement_sr_dicom_bytes, with_volume_evidence
 from app.services.dicom_gsps_export_service import build_gsps_dicom_bytes
 
 
@@ -43,7 +43,8 @@ def export_numeric_dicom(view, frame, snapshot, reference, export_format, *, ser
             patientPoints=patient, frameOfReferenceUid=geometry.frame_of_reference_uid, quantities=item.quantities))
     overlays = ViewExportOverlaysPayload(measurements=measurements)
     if export_format == "dicom-sr":
-        return build_measurement_sr_dicom_bytes(view, overlays, reference)
+        content = build_measurement_sr_dicom_bytes(view, overlays, reference)
+        return with_volume_evidence(content, series) if not source_sop and series is not None else content
     if not source_sop or len(frame.header.layers) != 1 or frame.header.layers[0].channels != 1:
         raise HTTPException(422, "GSPS requires an original grayscale frame; use Secondary Capture for MPR, fusion or RGB")
     for annotation in snapshot.annotations:

@@ -106,6 +106,100 @@ def test_stack_resize_preserves_a_user_transform(monkeypatch, transform_field: s
     assert getattr(view, transform_field) == transform_value
 
 
+@pytest.mark.parametrize(
+    ("scale", "offset", "rotation", "flip_x", "flip_y"),
+    (
+        (1.0, (0.0, 0.0), 90, False, False),
+        (1.0, (0.0, 0.0), 0, True, True),
+        (1.0, (32.0, 20.0), 0, False, False),
+        (1.33, (0.0, 0.0), 0, False, False),
+        (1.33, (32.0, -20.0), 270, True, False),
+        (0.75, (-12.25, 5.0), 90, False, True),
+    ),
+)
+def test_standalone_stack_resize_can_keep_relative_zoom(
+    monkeypatch, scale, offset, rotation, flip_x, flip_y,
+) -> None:
+    service, _, view = _build_stack_context(monkeypatch)
+    service._initialize_viewport(view)
+    view.is_initialized = True
+    view.zoom *= scale
+    view.offset_x, view.offset_y = offset
+    view.rotation_degrees = rotation
+    view.hor_flip, view.ver_flip = flip_x, flip_y
+    view.window_width, view.window_center = 1500.0, -600.0
+    # 200x100 pixels with row spacing 2 and column spacing 1 cover 200x200 mm.
+    for width, height in [(390, 844), (844, 390), (844, 255), (200, 100)]:
+        service.set_view_size(
+            ViewSetSizeRequest(
+                viewId=view.view_id,
+                opType="setSize",
+                size={"width": width, "height": height},
+                preserveRelativeZoom=True,
+            )
+        )
+        assert view.zoom == pytest.approx(min(width, height) / 200 * scale)
+        assert (view.offset_x, view.offset_y) == offset
+        assert (view.rotation_degrees, view.hor_flip, view.ver_flip) == (rotation, flip_x, flip_y)
+        assert (view.window_width, view.window_center, view.current_index) == (1500.0, -600.0, 0)
+
+
+@pytest.mark.parametrize("kind", ["legacy", "four_d", "pet_stack"])
+def test_relative_zoom_opt_in_is_limited_to_standalone_stacks(monkeypatch, kind: str) -> None:
+    service, series, view = _build_stack_context(monkeypatch)
+    service._initialize_viewport(view)
+    view.is_initialized = True
+    view.zoom = 1.25
+    if kind == "four_d":
+        view.uses_four_d_source = True
+    if kind == "pet_stack":
+        series.modality = "PT"
+    service.set_view_size(
+        ViewSetSizeRequest(
+            viewId=view.view_id,
+            opType="setSize",
+            size={"width": 400, "height": 200},
+            preserveRelativeZoom=kind != "legacy",
+        )
+    )
+    assert view.zoom == pytest.approx(1.25)
+
+
+def test_relative_stack_resize_uses_unrotated_physical_extent(monkeypatch) -> None:
+    service, _, view = _build_stack_context(monkeypatch, width=300)
+    service._initialize_viewport(view)
+    view.is_initialized = True
+    view.rotation_degrees = 90
+    assert view.zoom == pytest.approx(0.5)
+    for size, expected in [((300, 844), 1.0), ((844, 300), 1.5)]:
+        service.set_view_size(
+            ViewSetSizeRequest(
+                viewId=view.view_id,
+                opType="setSize",
+                size={"width": size[0], "height": size[1]},
+                preserveRelativeZoom=True,
+            )
+        )
+        assert view.zoom == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("zoom", "size", "expected"), [(4.0, 3200, 64.0), (0.05, 10, 0.01)])
+def test_relative_stack_resize_respects_zoom_limits(monkeypatch, zoom, size, expected) -> None:
+    service, _, view = _build_stack_context(monkeypatch)
+    service._initialize_viewport(view)
+    view.is_initialized = True
+    view.zoom = zoom
+    service.set_view_size(
+        ViewSetSizeRequest(
+            viewId=view.view_id,
+            opType="setSize",
+            size={"width": size, "height": size},
+            preserveRelativeZoom=True,
+        )
+    )
+    assert view.zoom == pytest.approx(expected)
+
+
 def test_stack_zoom_reset_uses_the_same_physical_contain_fit_as_initialization(monkeypatch) -> None:
     service, series, view = _build_stack_context(monkeypatch)
     view.width = 400

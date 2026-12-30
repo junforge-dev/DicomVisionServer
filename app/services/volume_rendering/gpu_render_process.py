@@ -6,7 +6,7 @@ from dataclasses import fields
 import multiprocessing as mp
 from multiprocessing.connection import Connection
 from multiprocessing.shared_memory import SharedMemory
-from threading import RLock
+from threading import Event, RLock
 from time import perf_counter
 import traceback
 from typing import Any
@@ -15,8 +15,9 @@ import numpy as np
 from PIL import Image
 
 from app.core.config import get_settings
+from app.services.display_content import pixel_content_token
 from app.core.logging import get_logger
-from app.services.volume_rendering.contracts import SurfaceRenderRequest, VolumeRenderRequest, VtkRenderTimings
+from app.services.volume_rendering.contracts import CLIP_PROJECTION, SurfaceRenderRequest, VolumeRenderRequest, VtkRenderTimings
 from app.services.volume_rendering.volume_dtype import prepare_vtk_volume
 
 
@@ -32,7 +33,7 @@ class _SharedVolumeStore:
     def register(self, volume: np.ndarray, volume_token: str | None) -> dict[str, object]:
         source = np.asarray(volume)
         source_key = (
-            str(volume_token) if volume_token else f"object:{id(source)}",
+            str(volume_token) if volume_token else pixel_content_token(source),
             tuple(int(value) for value in source.shape),
             str(source.dtype),
         )
@@ -81,6 +82,7 @@ class GpuRenderProcessClient:
         self._connection: Connection | None = None
         self._process: mp.Process | None = None
         self._lock = RLock()
+        self._closed = Event()
         self._volumes = _SharedVolumeStore(max_shared_memory_bytes)
         self._diagnostics: dict[str, object] | None = None
 
@@ -90,6 +92,8 @@ class GpuRenderProcessClient:
 
     def start(self) -> dict[str, object]:
         with self._lock:
+            if self._closed.is_set():
+                raise RuntimeError("GPU render client is closed")
             if self._process is not None and self._process.is_alive() and self._connection is not None:
                 return self._diagnostics or {}
             if self._connection is not None:
@@ -105,16 +109,45 @@ class GpuRenderProcessClient:
                 name="dicomvision-vtk-gpu",
                 daemon=True,
             )
-            process.start()
-            child.close()
-            ready = parent.recv()
-            if ready.get("kind") != "ready":
-                process.terminate()
-                process.join(timeout=2.0)
-                raise RuntimeError(str(ready.get("error") or "GPU render worker failed to start"))
+            self._diagnostics = None
+            deferred = get_settings().defer_desktop_vtk
+            try:
+                process.start()
+                child.close()
+                # An interrupted first draw must not leave shutdown waiting
+                # forever for a half-started worker or publish it as ready.
+                if deferred:
+                    deadline = perf_counter() + 120.0
+                    while not parent.poll(0.2):
+                        if self._closed.is_set():
+                            raise RuntimeError("GPU render client is closed")
+                        if perf_counter() >= deadline:
+                            raise TimeoutError("GPU render worker startup timed out")
+                ready = parent.recv()
+                if self._closed.is_set():
+                    raise RuntimeError("GPU render client is closed")
+                if ready.get("kind") != "ready":
+                    raise RuntimeError("GPU render worker failed to start")
+                diagnostics = dict(ready.get("diagnostics") or {})
+            except BaseException as exc:
+                child.close()
+                parent.close()
+                if process.pid is not None:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=2.0)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=2.0)
+                logger.error("GPU render worker startup failed error_type=%s", type(exc).__name__)
+                raise
             self._connection = parent
             self._process = process
-            self._diagnostics = dict(ready.get("diagnostics") or {})
+            self._diagnostics = diagnostics
+            if deferred:
+                from app.services.volume_rendering.startup import report_vtk_diagnostics
+
+                report_vtk_diagnostics(diagnostics, process_mode=True)
             return self._diagnostics
 
     def render_volume(self, request: VolumeRenderRequest) -> tuple[Image.Image, VtkRenderTimings]:
@@ -152,7 +185,10 @@ class GpuRenderProcessClient:
         }))  # type: ignore[return-value]
 
     def drop_session(self, view_id: str) -> None:
-        self._request({"command": "drop_session", "view_id": view_id})
+        with self._lock:
+            if self._closed.is_set() or self._process is None or not self._process.is_alive():
+                return
+            self._request({"command": "drop_session", "view_id": view_id})
 
     def _render(
         self,
@@ -160,18 +196,24 @@ class GpuRenderProcessClient:
         request: VolumeRenderRequest | SurfaceRenderRequest,
     ) -> tuple[Image.Image, VtkRenderTimings]:
         started_at = perf_counter()
-        volume_descriptor = self._volumes.register(request.volume, request.volume_token)
-        response = self._request({
-            "command": command,
-            "request": self._serialize_request(request),
-            "volume": volume_descriptor,
-        }, progress_callback=getattr(request, "progress_callback", None))
+        # Do not let another first frame evict this volume while launching.
+        with self._lock:
+            if self._closed.is_set():
+                raise RuntimeError("GPU render client is closed")
+            volume_descriptor = self._volumes.register(request.volume, request.volume_token)
+            response = self._request({
+                "command": command,
+                "request": self._serialize_request(request),
+                "volume": volume_descriptor,
+            }, progress_callback=getattr(request, "progress_callback", None))
         ipc_ms = (perf_counter() - started_at) * 1000.0
         image = Image.frombytes(
             str(response["image_mode"]),
             tuple(int(value) for value in response["image_size"]),
             response["image_bytes"],
         )
+        if response.get(CLIP_PROJECTION) is not None:
+            image.info[CLIP_PROJECTION] = response[CLIP_PROJECTION]
         raw_timings = dict(response.get("timings") or {})
         raw_timings["source_dtype"] = str(volume_descriptor.get("source_dtype") or "")
         raw_timings["vtk_dtype"] = np.dtype(str(volume_descriptor["dtype"])).name
@@ -209,11 +251,13 @@ class GpuRenderProcessClient:
         }
 
     def close(self) -> None:
+        self._closed.set()
         with self._lock:
             if self._connection is not None and self._process is not None and self._process.is_alive():
                 try:
                     self._connection.send({"command": "shutdown"})
-                    self._connection.recv()
+                    if self._connection.poll(2.0):
+                        self._connection.recv()
                 except (BrokenPipeError, EOFError, OSError):
                     pass
             if self._connection is not None:
@@ -326,6 +370,7 @@ def _serialize_image_result(image: Image.Image, timings: dict[str, object]) -> d
         "image_mode": image.mode,
         "image_size": image.size,
         "image_bytes": image.tobytes(),
+        CLIP_PROJECTION: image.info.get(CLIP_PROJECTION),
         "timings": timings,
     }
 
@@ -348,6 +393,14 @@ def start_gpu_render_process_if_enabled() -> dict[str, object] | None:
     if not get_settings().vtk_render_process_enabled:
         return None
     return get_gpu_render_process_client().start()
+
+
+def drop_gpu_session_if_running(view_id: str) -> None:
+    with _gpu_client_lock:
+        client = _gpu_client
+    if client is not None:
+        # One worker request drops both the VR and surface sessions.
+        client.drop_session(view_id)
 
 
 def shutdown_gpu_render_process() -> None:

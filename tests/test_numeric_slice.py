@@ -11,12 +11,12 @@ from pydicom.dataset import Dataset
 
 from app.schemas.dicom import LoadFolderRequest
 from app.schemas.slice import SliceRequest
-from app.schemas.view import ViewCreateRequest, ViewOperationRequest
+from app.schemas.view import ViewCreateRequest, ViewOperationRequest, ViewSetSizeRequest
 from app.services.series_registry import series_registry
 from app.services.slice_service import request_slice, sample_view, stack_geometry, _without_padding
 from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
-from tests.support.dicom_phantoms import write_ct_series, write_pet_bqml_series
+from tests.support.dicom_phantoms import CT_PATIENT_ID, write_ct_series, write_pet_bqml_series
 from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
 
 
@@ -35,6 +35,45 @@ def create_view(series_id, view_type):
     view = view_registry.get(created.view_id)
     view.width, view.height = 320, 240
     return view
+
+
+@pytest.mark.parametrize("initialize", ["size", "snapshot"])
+def test_stack_preserves_the_last_palette_accepted_before_first_size_until_reset(volume_series, initialize):
+    import io
+    from PIL import Image
+
+    series_id, volume = volume_series
+    view = create_view(series_id, "Stack")
+    view.width = view.height = None
+    for preset in ("hotiron", "rainbow"):
+        outcome = viewer_service.handle_view_operation(ViewOperationRequest(
+            viewId=view.view_id, opType="pseudocolor", pseudocolorPreset=preset))
+        assert outcome.primary_result is None and not outcome.deferred_view_ids and not outcome.broadcast_view_ids
+        assert view.pseudocolor_preset == preset and not view.is_initialized
+
+    if initialize == "size":
+        viewer_service.set_view_size(ViewSetSizeRequest(
+            viewId=view.view_id, opType="setSize", size={"width": 320, "height": 240}))
+    else:
+        view.width, view.height = 320, 240
+    request = SliceRequest(viewId=view.view_id, sliceIndex=2)
+    frame = request_slice(viewer_service, request, view.workspace_id)
+    assert frame.header.metadata["color"]["pseudocolorPreset"] == "rainbow"
+    np.testing.assert_array_equal(np.frombuffer(frame.pixels, dtype="<f4").reshape(6, 8), volume[2])
+
+    def encoded():
+        result = viewer_service.render_view_by_id(view.view_id, image_format="png")
+        return np.asarray(Image.open(io.BytesIO(result.image_bytes)).convert("RGB"))
+
+    rgb = encoded()
+    assert np.any(rgb[..., 0] != rgb[..., 1])
+    viewer_service.handle_view_operation(ViewOperationRequest(viewId=view.view_id, opType="reset"))
+    reset = request_slice(viewer_service, request, view.workspace_id)
+    assert reset.header.metadata["color"]["pseudocolorPreset"] == "bw"
+    assert frame.pixels == reset.pixels
+    gray = encoded()
+    np.testing.assert_array_equal(gray[..., 0], gray[..., 1])
+    np.testing.assert_array_equal(gray[..., 1], gray[..., 2])
 
 
 def test_stack_is_unwindowed_and_absolute_requests_are_idempotent(volume_series, monkeypatch):
@@ -516,7 +555,7 @@ def test_numeric_pet_segmentation_drag_keeps_sampling_revision_and_publishes_con
 def test_fusion_returns_numeric_layers_without_compositing(tmp_path, view_type, patient_geometry, monkeypatch):
     _clear_viewer_state()
     write_ct_series(tmp_path / "ct", np.full((5, 6, 8), 300), spacing_zyx_mm=(2, 2, 2))
-    write_pet_bqml_series(tmp_path / "pet", np.full((5, 6, 8), 5000))
+    write_pet_bqml_series(tmp_path / "pet", np.full((5, 6, 8), 5000), patient_id=CT_PATIENT_ID)
     loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
     ids = {series.modality: series.series_id for series in loaded.series_list}
     try:
@@ -582,3 +621,48 @@ def test_source_sigmoid_matches_remote_gray_and_clears_outside_image(tmp_path):
     assert layer.render_pixels(context, background).item() == 0
     view.window_width = 8
     assert request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header.metadata["windowFunction"] == "LINEAR_EXACT"
+
+
+@pytest.mark.parametrize("view_type", ["FusionPETAxial", "FusionCTAxial", "FusionOverlayAxial"])
+def test_fusion_distinguishes_ct_grid_position_from_nearest_reference(tmp_path, view_type):
+    from pydicom import dcmread
+
+    _clear_viewer_state()
+    ct = write_ct_series(tmp_path / "ct", np.full((16, 8, 8), 300), spacing_zyx_mm=(2, 2, 2),
+                         origin_patient_mm=(0, 0, -1))
+    pet = write_pet_bqml_series(tmp_path / "pt", np.full((8, 8, 8), 5000), patient_id=CT_PATIENT_ID,
+                                spacing_zyx_mm=(4, 2, 2))
+    loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    ids = {series.modality: series.series_id for series in loaded.series_list}
+    try:
+        created = view_registry.create(ViewCreateRequest(
+            seriesId=ids["CT"], secondarySeriesId=ids["PT"], viewType=view_type, viewGroupKey="fusion-index",
+        ))
+        view = view_registry.get(created.view_id)
+        viewer_service.set_view_size(ViewSetSizeRequest(
+            viewId=view.view_id, opType="setSize", size={"width": 320, "height": 240},
+        ))
+        # 15 and 17 mm both sample around the same PET slice at 16 mm.
+        for index, nearest in ((8, 4), (9, 4), (0, 0), (15, 7)):
+            delta = index - view.view_group.fusion_axial_index
+            if delta:
+                viewer_service.handle_view_operation(ViewOperationRequest(
+                    viewId=view.view_id, opType="scroll", delta=delta,
+                ), defer_render=True)
+            assert view.view_group.fusion_axial_index == index
+            bitmap = viewer_service.render_view_by_id(view.view_id, image_format="png").meta
+            numeric = request_slice(viewer_service, SliceRequest(viewId=view.view_id), view.workspace_id).header.metadata
+            standalone_pet = view_type == "FusionPETAxial"
+            reference = dcmread(pet.paths[nearest] if standalone_pet else ct.paths[index])
+            assert numeric["sourceSopInstanceUid"] is None
+            assert numeric["referenceSopInstanceUid"] == str(reference.SOPInstanceUID)
+            assert numeric["slice_info"] == {"current": index, "total": 16}
+            expected = f"Im: PET ~{nearest + 1}/8" if standalone_pet else f"Im: {index + 1}/16"
+            assert bitmap.slice_info.current == (nearest if standalone_pet else index)
+            assert bitmap.slice_info.total == (8 if standalone_pet else 16)
+            for corner in (bitmap.corner_info.model_dump(by_alias=True), numeric["cornerInfo"]):
+                assert corner["tags"]["imageIndex"] == [expected]
+                assert expected in corner["topLeft"]
+                assert corner["tags"]["sopInstanceUid"] == [f"Reference SOP UID: {reference.SOPInstanceUID}"]
+    finally:
+        _clear_viewer_state()

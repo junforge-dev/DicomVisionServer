@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from PIL import Image
 import pytest
@@ -25,6 +26,42 @@ def webrtc_enabled(monkeypatch):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("transport", [None, "webp", "unsupported"])
+def test_webp_client_config_does_not_read_ice_servers(monkeypatch, tmp_path, transport) -> None:
+    monkeypatch.chdir(tmp_path)
+    if transport is None:
+        monkeypatch.delenv("DICOMVISION_3D_TRANSPORT", raising=False)
+    else:
+        monkeypatch.setenv("DICOMVISION_3D_TRANSPORT", transport)
+    monkeypatch.setattr(
+        "app.services.webrtc_3d_transport._load_ice_server_payloads",
+        lambda: pytest.fail("WebP must not read ICE settings"),
+    )
+    get_settings.cache_clear()
+    try:
+        config = get_webrtc_3d_client_config()
+    finally:
+        get_settings.cache_clear()
+
+    assert config["ok"] is True
+    assert config["transport"] == "webp"
+    assert config["iceServers"] == []
+
+
+def test_webrtc_ice_servers_ignore_dotenv_only_setting(monkeypatch, tmp_path, webrtc_enabled) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DICOMVISION_WEBRTC_ICE_SERVERS", raising=False)
+    (tmp_path / ".env").write_text(
+        'DICOMVISION_WEBRTC_ICE_SERVERS=[{"urls":"stun:127.0.0.1:3478"}]\n',
+        encoding="utf-8",
+    )
+
+    config = get_webrtc_3d_client_config()
+
+    assert config["transport"] == "webrtc"
+    assert config["iceServers"] == []
 
 
 def test_client_config_uses_startup_transport_and_ice_servers(monkeypatch, webrtc_enabled) -> None:
@@ -287,3 +324,95 @@ def test_webp_startup_mode_never_activates_webrtc_session(monkeypatch) -> None:
     assert manager.get_active_sids("view-1", ("sid-1",)) == ()
     track.stop()
     get_settings.cache_clear()
+
+
+def _signaling_peer():
+    return SimpleNamespace(
+        on=lambda event: lambda fn: fn,
+        addTransceiver=lambda *args, **kwargs: SimpleNamespace(sender=None),
+        setRemoteDescription=AsyncMock(),
+        createAnswer=AsyncMock(),
+        setLocalDescription=AsyncMock(),
+        localDescription=SimpleNamespace(type="answer", sdp="local"),
+        close=AsyncMock(),
+    )
+
+
+@pytest.mark.parametrize("interruption", ["replace", "close", "disconnect", "remove_view", "cancel"])
+def test_older_offer_cannot_reclaim_a_replaced_or_closed_session(monkeypatch, webrtc_enabled, interruption) -> None:
+    async def run() -> None:
+        manager = WebRtc3DTransportManager()
+        key = ("socket", "volume")
+        closing = asyncio.Event()
+        resume = asyncio.Event()
+        peers = []
+
+        def create_peer(*, configuration):
+            peer = _signaling_peer()
+            peers.append(peer)
+            return peer
+
+        monkeypatch.setattr("app.services.webrtc_3d_transport.RTCPeerConnection", create_peer)
+
+        async def offer():
+            return await manager.create_answer(*key, "synthetic", "offer")
+
+        async def pause_close():
+            closing.set()
+            await resume.wait()
+
+        assert (await offer())["ok"]
+        peers[0].close.side_effect = pause_close
+        delayed = asyncio.create_task(offer())
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=2)
+            if interruption == "replace":
+                assert (await offer())["ok"]
+                latest = manager._sessions[key]
+            elif interruption == "close":
+                await manager.close(*key)
+            elif interruption == "disconnect":
+                await manager.close_sid(key[0])
+            elif interruption == "remove_view":
+                await manager.close_view(key[1])
+            else:
+                delayed.cancel()
+        finally:
+            resume.set()
+        if interruption == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await delayed
+        else:
+            assert not (await delayed)["ok"]
+        if interruption == "replace":
+            assert manager._sessions[key] is latest
+            latest.peer.close.assert_not_awaited()
+            await manager.close(*key)
+        assert not manager._sessions
+        for peer in peers:
+            peer.close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["setRemoteDescription", "createAnswer", "setLocalDescription"])
+def test_no_answer_for_a_peer_closed_during_negotiation(monkeypatch, webrtc_enabled, stage) -> None:
+    async def run() -> None:
+        manager = WebRtc3DTransportManager()
+        key = ("socket", "volume")
+        peer = _signaling_peer()
+
+        async def close_during_signaling(*_args):
+            await manager.close(*key)
+
+        getattr(peer, stage).side_effect = close_during_signaling
+        monkeypatch.setattr("app.services.webrtc_3d_transport.RTCPeerConnection", lambda **kwargs: peer)
+        assert not (await manager.create_answer(*key, "synthetic", "offer"))["ok"]
+        if stage != "setLocalDescription":
+            peer.setLocalDescription.assert_not_awaited()
+        if stage == "setRemoteDescription":
+            peer.createAnswer.assert_not_awaited()
+        assert not manager._sessions
+        peer.close.assert_awaited_once()
+
+    asyncio.run(run())

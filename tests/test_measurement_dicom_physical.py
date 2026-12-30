@@ -77,7 +77,8 @@ def physical_ct_view(tmp_path: Path):
 
 def _screen_point(x: float, y: float) -> dict[str, float]:
     # 64x64 pixels at (0.5, 2) mm occupy 32x128 canvas pixels, centered in 64x128.
-    return {"x": (16 + x * 0.5) / 64, "y": y * 2 / 128}
+    # Wire coordinates divide the bitmap's zero-based center indices by its size.
+    return {"x": (16 + (x + .5) * .5 - .5) / 64, "y": ((y + .5) * 2 - .5) / 128}
 
 
 def test_stack_measurement_uses_dicom_physical_spacing_and_rescaled_ct_values(

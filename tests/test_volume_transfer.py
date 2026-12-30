@@ -108,3 +108,24 @@ def test_volume_transfer_full_res_and_lod_budget(monkeypatch) -> None:
     full_lps = (kji_to_patient @ np.array([float(sz), float(2 * sy), float(3 * sx), 1.0]))[:3]
     np.testing.assert_allclose(lod_lps, full_lps, atol=1e-9)
     assert lod_array.shape == tuple(lod_header["shapeKji"])
+
+    # Do not expand a whole 16-bit CT to float32 just to send one strided preview.
+    integral = np.arange(large_vol.size, dtype=np.int16).reshape(large_vol.shape)
+    monkeypatch.setattr(service, "_get_series_volume", lambda s: integral)
+    asarray = np.asarray
+
+    def check_conversion(data, *args, **kwargs):
+        result = asarray(data, *args, **kwargs)
+        if data is integral:
+            assert result.dtype == integral.dtype
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "asarray", check_conversion)
+        for preferred in ("int16", "float32"):
+            request = VolumeRequest(seriesId="s-vol", maxBytes=8192, preferredDtype=preferred)
+            result = request_volume(service, request, workspace_id="default")
+            info, grid = _decode_wire_volume(result.http_bytes())
+            assert info["dtype"] == preferred
+            assert info["lodStrideKji"] == lod_header["lodStrideKji"]
+            np.testing.assert_array_equal(grid, integral[::sz, ::sy, ::sx])

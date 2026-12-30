@@ -15,31 +15,11 @@ from pydicom.sequence import Sequence
 from pydicom.tag import Tag
 from pydicom.valuerep import DSfloat, DSdecimal, IS, PersonName
 
-from app.core.source_file import FileStamp
 from app.schemas.dicom import DicomTagItem, DicomTagModifyRequest, DicomTagsRequest, DicomTagsResponse
-from app.services.series_registry import series_registry
+from app.services.dicom_source_guard import check_source, resolve_source
 
 
 DicomTagModifyProgressCallback = Callable[[int, int], None]
-
-
-def _check_tag_sources(series, instances):
-    try:
-        current = all(i.registered_stamp is None or FileStamp.from_path(i.path) == i.registered_stamp
-                      for i in instances)
-    except OSError:
-        current = False
-    if not current:
-        raise HTTPException(409, "Registered DICOM source changed or is unavailable; reload the series.")
-    with series_registry.publication_guard():
-        try:
-            registered = series_registry.get(series.series_id, workspace_id=series.workspace_id)
-        except HTTPException as exc:
-            if exc.status_code != 404:
-                raise
-            registered = None
-        if registered is not series:
-            raise HTTPException(409, "The DICOM series registration changed; reload the series.")
 
 
 @dataclass(frozen=True)
@@ -53,6 +33,7 @@ class DicomTagModifyArtifact:
     tag: str
     keyword: str
     vr: str
+    data_version: str | None = None
 
 
 class DicomTagService:
@@ -85,24 +66,20 @@ class DicomTagService:
         payload: DicomTagsRequest,
         workspace_id: str | None = None,
     ) -> DicomTagsResponse:
-        series = series_registry.get(payload.series_id, workspace_id=workspace_id)
-        if not series.instances:
-            raise HTTPException(status_code=404, detail="No instances found for seriesId")
-
-        index = max(0, min(payload.index, len(series.instances) - 1))
+        series, version, index = resolve_source(payload, workspace_id)
         instance = series.instances[index]
 
-        _check_tag_sources(series, [instance])
         try:
             dataset = pydicom.dcmread(str(instance.path), defer_size=1024, force=True)
             items = self._dataset_to_items(dataset)
         except Exception as exc:
-            _check_tag_sources(series, [instance])
-            raise HTTPException(status_code=400, detail=f"Failed to read DICOM tags: {exc}") from exc
+            check_source(series, version)
+            raise HTTPException(status_code=400, detail="Failed to read DICOM tags") from exc
 
-        _check_tag_sources(series, [instance])
+        check_source(series, version)
         return DicomTagsResponse(
             seriesId=series.series_id,
+            dataVersion=version,
             index=index,
             total=len(series.instances),
             instanceNumber=instance.instance_number,
@@ -177,11 +154,7 @@ class DicomTagService:
         progress_callback: DicomTagModifyProgressCallback | None = None,
         workspace_id: str | None = None,
     ) -> DicomTagModifyArtifact:
-        series = series_registry.get(payload.series_id, workspace_id=workspace_id)
-        if not series.instances:
-            raise HTTPException(status_code=404, detail="No instances found for seriesId")
-
-        target_index = max(0, min(payload.index, len(series.instances) - 1))
+        series, version, target_index = resolve_source(payload, workspace_id)
         target_instances = series.instances if payload.scope == "series" else [series.instances[target_index]]
         total_count = len(target_instances)
         modified_files: list[tuple[str, bytes]] = []
@@ -193,13 +166,12 @@ class DicomTagService:
         if progress_callback is not None:
             progress_callback(0, total_count)
 
-        _check_tag_sources(series, target_instances)
         for write_index, instance in enumerate(target_instances, start=1):
             try:
                 dataset = pydicom.dcmread(str(instance.path), force=True)
             except Exception as exc:
-                _check_tag_sources(series, [instance])
-                raise HTTPException(status_code=400, detail=f"Failed to read DICOM file: {exc}") from exc
+                check_source(series, version)
+                raise HTTPException(status_code=400, detail="Failed to read DICOM file") from exc
 
             element = self._resolve_element_by_path(dataset, payload.tag_path)
             self._assert_editable_element(element)
@@ -219,10 +191,11 @@ class DicomTagService:
             if progress_callback is not None:
                 progress_callback(write_index, total_count)
 
-        _check_tag_sources(series, target_instances)
         if len(modified_files) == 1 and payload.scope == "current":
             file_name, content = modified_files[0]
+            check_source(series, version)
             return DicomTagModifyArtifact(
+                data_version=version,
                 content=content,
                 file_name=file_name,
                 media_type="application/dicom",
@@ -235,8 +208,11 @@ class DicomTagService:
             )
 
         archive_name = f"{series_folder}-tag-edits.zip"
+        content = self._create_zip_artifact(modified_files, series_folder=series_folder)
+        check_source(series, version)
         return DicomTagModifyArtifact(
-            content=self._create_zip_artifact(modified_files, series_folder=series_folder),
+            data_version=version,
+            content=content,
             file_name=archive_name,
             media_type="application/zip",
             modified_count=len(modified_files),
@@ -422,7 +398,7 @@ class DicomTagService:
         try:
             dataset.save_as(buffer, write_like_original=False)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to serialize modified DICOM file: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Failed to serialize modified DICOM file") from exc
         return buffer.getvalue()
 
     @staticmethod

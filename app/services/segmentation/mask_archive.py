@@ -21,7 +21,7 @@ MAX_ARCHIVE_BYTES = 66 * 1024**2
 MAX_RAW_BYTES = 512 * 1024**2
 _MAX_HEADER = 1024**2
 _MAX_MASKS = 128
-_MAGIC = b"DVMSK001"
+_MAGIC = {1: b"DVMSK001", 2: b"DVMSK002"}
 _PREFIX = struct.Struct(">8sI32s")
 _HASH = re.compile(r"[a-f0-9]{64}")
 _FIELDS = {"organ", "label", "color", "visible", "empty", "offset", "shape"}
@@ -36,8 +36,10 @@ def _check(ok, code="mask-archive-invalid"):
         }[code])
 
 
-def _binding(source, phase_key):
+def _binding(source, phase_key, version):
     _check(isinstance(source.fingerprint, str) and _HASH.fullmatch(source.fingerprint))
+    fingerprint = source.fingerprint if version == 1 else source.archive_fingerprint
+    _check(isinstance(fingerprint, str) and _HASH.fullmatch(fingerprint), "mask-archive-source-mismatch")
     if phase_key is None:
         # Multi-series group membership additionally requires a registry check by the caller.
         _check(source.key.phase_id is None and "::phase::" not in source.key.series_id,
@@ -47,7 +49,7 @@ def _binding(source, phase_key):
     shape = source.hu_zyx.shape
     _check(len(shape) == 3 and min(shape) > 0 and source.ijk_to_lps.shape == (4, 4)
            and np.isfinite(source.ijk_to_lps).all())
-    return {"fingerprint": source.fingerprint, "phaseKey": phase_key,
+    return {"fingerprint": fingerprint, "phaseKey": phase_key,
             "shape": list(shape), "affine": source.ijk_to_lps.tolist()}
 
 
@@ -87,7 +89,8 @@ def _crop_size(entry, grid):
 
 def encode_mask_archive(source: SourceSnapshot, masks: tuple[MaskRecord, ...], phase_key: str | None,
                         selected_mask_id: str | None = None) -> bytes:
-    binding = _binding(source, phase_key)
+    version = 2 if source.archive_fingerprint is not None else 1
+    binding = _binding(source, phase_key, version)
     _check(len(masks) <= _MAX_MASKS, "mask-archive-too-large")
     entries, ids = [], {}
     raw = packed = 0
@@ -104,7 +107,7 @@ def encode_mask_archive(source: SourceSnapshot, masks: tuple[MaskRecord, ...], p
         _check(raw <= MAX_RAW_BYTES, "mask-archive-too-large")
         entries.append(entry)
     _check(selected_mask_id is None or isinstance(selected_mask_id, str) and selected_mask_id in ids)
-    header = json.dumps(dict(version=1, binding=binding, masks=entries, selected=ids.get(selected_mask_id)),
+    header = json.dumps(dict(version=version, binding=binding, masks=entries, selected=ids.get(selected_mask_id)),
                         ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     _check(len(header) <= _MAX_HEADER and _PREFIX.size + len(header) + packed <= MAX_ARCHIVE_BYTES,
            "mask-archive-too-large")
@@ -114,7 +117,7 @@ def encode_mask_archive(source: SourceSnapshot, masks: tuple[MaskRecord, ...], p
         chunk = np.packbits(mask.voxels_zyx, axis=None, bitorder="big")
         digest.update(chunk)
         chunks.append(chunk)
-    return b"".join([_PREFIX.pack(_MAGIC, len(header), digest.digest()), *chunks])
+    return b"".join([_PREFIX.pack(_MAGIC[version], len(header), digest.digest()), *chunks])
 
 
 def _unique_fields(pairs):
@@ -155,11 +158,10 @@ def _canonical(bits, entry, n):
 
 def decode_mask_archive(data: bytes, source: SourceSnapshot, phase_key: str | None
                         ) -> tuple[tuple[MaskRecord, ...], str | None]:
-    expected = _binding(source, phase_key)
     _check(type(data) is bytes and len(data) >= _PREFIX.size)
     _check(len(data) <= MAX_ARCHIVE_BYTES, "mask-archive-too-large")
     magic, length, digest = _PREFIX.unpack_from(data)
-    _check(magic == _MAGIC and 0 < length <= _MAX_HEADER)
+    _check(magic in _MAGIC.values() and 0 < length <= _MAX_HEADER)
     body = memoryview(data)[_PREFIX.size:]
     _check(length <= len(body) and hashlib.sha256(body).digest() == digest)
     try:
@@ -167,7 +169,10 @@ def decode_mask_archive(data: bytes, source: SourceSnapshot, phase_key: str | No
     except (ValueError, RecursionError) as exc:
         raise SegmentationValidationError("mask-archive-invalid", "Invalid mask archive header.") from exc
     _check(type(header) is dict and header.keys() == {"version", "binding", "selected", "masks"})
-    _check(type(header["version"]) is int and header["version"] == 1)
+    version = header["version"]
+    _check(type(version) is int and _MAGIC.get(version) == magic)
+    # A version 2 mismatch never retries the older, owner-independent key.
+    expected = _binding(source, phase_key, version)
     _validate_binding(header["binding"], expected)
     entries, selected = header["masks"], header["selected"]
     _check(type(entries) is list and len(entries) <= _MAX_MASKS)

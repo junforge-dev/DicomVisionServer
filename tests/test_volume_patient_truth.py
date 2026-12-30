@@ -176,3 +176,26 @@ def test_native_stack_without_patient_origin_binds_unreferenced_geometry_to_fram
         assert geom["sourceFrameId"] == header["frameId"]
         frame_ids.append(geom["sourceFrameId"])
     assert frame_ids[0] != frame_ids[1]
+
+
+@pytest.mark.parametrize('preferred', ['float32', 'int16'])
+@pytest.mark.parametrize('offset', [0.0000005, -0.000004])
+def test_fractional_ct_survives_volume_cache_wire_and_mpr(tmp_path, preferred, offset):
+    # A LINEAR width of 1 with center 1.5 changes from black to white above 1.
+    value = np.float32(1 + offset)
+    write_ct_series(tmp_path, np.full((3, 16, 16), 1 + offset), rescale_intercept=offset)
+    client = TestClient(fastapi_app)
+    series_id = load(client, tmp_path)
+    header, pixels = volume(client, series_id, preferredDtype=preferred)
+    assert header['dtype'] == 'float32'
+    np.testing.assert_array_equal(pixels, value)
+
+    view = view_registry.get(view_registry.create(ViewCreateRequest(
+        seriesId=series_id, viewType='AX', viewGroupKey='fractional-ct'
+    )).view_id)
+    view.width = view.height = 256
+    plane = np.frombuffer(sample_view(viewer_service, view).pixels, dtype='<f4')
+    valid = plane[np.isfinite(plane)]
+    assert valid.size
+    np.testing.assert_array_equal(valid, value)
+    assert np.all((valid > 1) == (offset > 0))

@@ -72,6 +72,7 @@ class RenderContext:
     # value per channel so their padding follows the active colour LUT.
     background_cval: float | tuple[int, ...] = 0.0
     voi_lut: VoiLut | None = None
+    is_pet: bool = False
 
 
 class RenderLayer(Protocol):

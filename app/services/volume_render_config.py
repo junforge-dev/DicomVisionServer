@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from math import ceil
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType, ref
 
 import numpy as np
 
 from app.core.logging import get_logger
 from app.schemas.view import VolumeRenderConfig
+
+if TYPE_CHECKING:
+    from app.models.viewer import SeriesRecord
 
 logger = get_logger(__name__)
 
@@ -231,7 +236,9 @@ def create_adaptive_volume_render_config(
     if stats.is_ct_hu:
         _apply_ct_adaptive_layers(config, preset, stats)
     else:
-        _apply_percentile_adaptive_layers(config, preset, stats)
+        _apply_percentile_adaptive_layers(
+            config, preset, stats, relative=uses_relative_intensities(modality)
+        )
     logger.info(
         "adaptive volume config preset=%s stats=%s layers=%s",
         preset,
@@ -330,9 +337,9 @@ def build_volume_intensity_stats(volume: np.ndarray, *, modality: str | None = N
     source_min = float(np.min(values))
     source_max = float(np.max(values))
     modality_text = str(modality or "").strip().upper()
-    modality_is_ct = modality_text in {"CT", "CTA", "CBCT"}
-    hu_like_range = source_min <= -850.0 and source_max >= 80.0
-    prefer_ct_hu = modality_is_ct or (not modality_text and hu_like_range)
+    # A wide histogram or a cone-beam acquisition does not establish HU.
+    # This flag selects display anchors only. Calibration is checked per slice.
+    prefer_ct_hu = modality_text == "CT"
 
     foreground = _ct_foreground_values(values) if prefer_ct_hu else np.asarray([], dtype=np.float32)
     is_ct_hu = prefer_ct_hu and foreground.size >= max(64, int(values.size * 0.0005))
@@ -501,16 +508,60 @@ def _normalize_volume_interpolation(value: str) -> str:
     return "linear"
 
 
+def _volume_sample(volume: np.ndarray) -> np.ndarray:
+    array = np.asarray(volume)
+    # Keep the C-order sample positions without materializing an entire float
+    # volume on every preview. flat also handles flipped and transposed inputs.
+    step = max(1, int(ceil(array.size / MAX_VOLUME_STATS_SAMPLES)))
+    return array.reshape(-1)[::step] if array.flags.c_contiguous else array.flat[::step]
+
+
 def _sample_finite_volume_values(volume: np.ndarray) -> np.ndarray:
-    array = np.asarray(volume, dtype=np.float32)
-    if array.size == 0:
-        return np.asarray([], dtype=np.float32)
-    flat = array.ravel()
-    if flat.size > MAX_VOLUME_STATS_SAMPLES:
-        step = max(1, int(ceil(flat.size / MAX_VOLUME_STATS_SAMPLES)))
-        flat = flat[::step]
-    finite = flat[np.isfinite(flat)]
-    return np.asarray(finite, dtype=np.float32)
+    values = np.asarray(_volume_sample(volume), dtype=np.float32)
+    return values[np.isfinite(values)]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class RegisteredVolumeStats:
+    key: tuple[object, ...]
+    volume: ReferenceType[np.ndarray]
+    stats: VolumeIntensityStats
+
+
+def registered_volume_stats(
+    series: SeriesRecord, volume: np.ndarray, volume_token: str | None,
+) -> VolumeIntensityStats:
+    """Reuse only the histogram result, never the image, geometry or active settings."""
+    version = getattr(series, "registered_version", None)
+    modality = series.modality
+    if (
+        not version
+        or version != series.volume_cache_key
+        or not volume_token
+        or (volume_token != version and not volume_token.startswith(version + ":pet:"))
+        or volume.dtype.kind not in "iuf"
+    ):
+        return build_volume_intensity_stats(volume, modality=modality)
+
+    # The registered file version covers the entire source, including its grid.
+    # Its in-memory display array can still change. Hash and consume the same
+    # private copy of the selected samples, before dropping non-finite values.
+    sample = _volume_sample(volume)
+    if not sample.flags.owndata:
+        sample = sample.copy()
+    key = (
+        series.workspace_id, series.series_id, modality, volume_token,
+        volume.shape, volume.strides, volume.dtype.str, sha256(sample).digest(),
+    )
+    cached = series.volume_statistics
+    if cached is not None and cached.volume() is volume and cached.key == key:
+        return cached.stats
+
+    stats = build_volume_intensity_stats(sample, modality=modality)
+    # Publish a single immutable entry on this registration. An overlapping
+    # request for another PET unit may evict it but cannot change our result.
+    series.volume_statistics = RegisteredVolumeStats(key, ref(volume), stats)
+    return stats
 
 
 def _ct_foreground_values(values: np.ndarray) -> np.ndarray:
@@ -833,15 +884,46 @@ def _apply_ct_mip_layers(config: dict[str, object], stats: VolumeIntensityStats)
     _update_lighting(config, shading=False, ambient=1.0, diffuse=0.0, specular=0.0, roughness=1.0)
 
 
-def _apply_percentile_adaptive_layers(config: dict[str, object], preset: str, stats: VolumeIntensityStats) -> None:
+def uses_relative_intensities(modality: str | None) -> bool:
+    return str(modality or "").strip().upper() in {"MR", "MRI", "CBCT"}
+
+
+def relative_render_range(volume: np.ndarray, stats: VolumeIntensityStats) -> tuple[float, float]:
+    """Measure contrast before cropping, independent of scanner slope and intercept."""
+    low, high = stats.p10, stats.p995
+    if high <= low or stats.sample_count == 0:
+        return low, low
+    # Do not boost a noise floor if typical neighbouring differences exceed
+    # a quarter of the robust span on BOTH in-plane axes. A sharp edge or
+    # narrow bars along one direction alone still pass this check.
+    flat = volume.flat
+    # Spread pairs over the image even when the sample stride divides its width.
+    indexes = np.linspace(0, volume.size - 1, min(65536, volume.size), dtype=np.intp)
+    for stride, extent in ((1, volume.shape[-1]), (volume.shape[-1], volume.shape[-2])):
+        left = indexes[(indexes // stride) % extent < extent - 1]
+        delta = np.abs(flat[left].astype(float) - flat[left + stride])
+        delta = delta[np.isfinite(delta)]
+        if delta.size < 64 or np.median(delta) * 4 < high - low:
+            return low, high
+    return low, low
+
+
+def _apply_percentile_adaptive_layers(
+    config: dict[str, object], preset: str, stats: VolumeIntensityStats, *, relative: bool = False
+) -> None:
     if preset == "aaa":
         _apply_percentile_aaa_layers(config, stats)
         return
-    foreground_span = max(stats.p995 - stats.p50, 1.0)
-    soft_center = _rounded((stats.p50 + stats.p90) / 2.0)
-    soft_width = _rounded(_clamp(max((stats.p90 - stats.p50) * 2.4, foreground_span * 0.35, 1.0), 1.0, max(1.0, foreground_span * 1.5)))
-    high_center = _rounded(max(stats.p95, stats.p99))
-    high_width = _rounded(_clamp(max((stats.p995 - stats.p75) * 1.6, foreground_span * 0.25, 1.0), 1.0, max(1.0, foreground_span * 1.8)))
+    # The lower bound for the narrower layer is a quarter of the span.
+    # Do not force a unit width or round away subunit source contrast.
+    narrow = relative and 0 < (stats.p995 - stats.p50) * 0.25 < 1.0
+    minimum = 0.0 if narrow else 1.0
+    foreground_span = max(stats.p995 - stats.p50, minimum)
+    precision = float if narrow else _rounded
+    soft_center = precision((stats.p50 + stats.p90) / 2.0)
+    soft_width = precision(_clamp((stats.p90 - stats.p50) * 2.4, max(foreground_span * .35, minimum), foreground_span * 1.5))
+    high_center = precision(max(stats.p95, stats.p99))
+    high_width = precision(_clamp((stats.p995 - stats.p75) * 1.6, max(foreground_span * .25, minimum), foreground_span * 1.8))
 
     for key, layer in _layers_by_key(config).items():
         if not bool(layer.get("enabled")):

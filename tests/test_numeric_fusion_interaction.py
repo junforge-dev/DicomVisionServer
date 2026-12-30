@@ -11,7 +11,7 @@ from app.services.slice_service import request_slice
 from app.services.view_registry import view_registry
 from app.services.viewer_fusion import build_ct_axial_plane
 from app.services.viewer_service import viewer_service
-from tests.support.dicom_phantoms import write_ct_series, write_pet_bqml_series
+from tests.support.dicom_phantoms import CT_PATIENT_ID, write_ct_series, write_pet_bqml_series
 from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
 
 
@@ -19,7 +19,7 @@ from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
 def fusion(tmp_path, monkeypatch):
     _clear_viewer_state()
     write_ct_series(tmp_path / "ct", np.full((5, 6, 8), 300), spacing_zyx_mm=(2, 3, 1))
-    write_pet_bqml_series(tmp_path / "pet", np.full((5, 6, 8), 5000))
+    write_pet_bqml_series(tmp_path / "pet", np.full((5, 6, 8), 5000), patient_id=CT_PATIENT_ID)
     loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
     ids = {series.modality: series.series_id for series in loaded.series_list}
     created = view_registry.create(ViewCreateRequest(seriesId=ids["CT"], secondarySeriesId=ids["PT"],
@@ -82,7 +82,9 @@ def test_patient_rotation_uses_physical_pivot_and_points_not_screen_angle(fusion
     viewer_service.handle_view_operation(operation(view, revision, "start", anchor, anchor, pivot, "rotate"), defer_render=True)
     viewer_service.handle_view_operation(operation(view, revision, "move", moved, anchor, pivot, "rotate"), defer_render=True)
     viewer_service.handle_view_operation(operation(view, revision, "end", moved, anchor, pivot, "rotate"), defer_render=True)
-    assert group.fusion_registration.rotation_degrees == pytest.approx(90)
+    # For this CT the sampling axis points along +S. The PET image turns
+    # clockwise by 90 when its output-to-input sampling angle is -90.
+    assert group.fusion_registration.rotation_degrees == pytest.approx(-90)
     assert group.fusion_registration.translate_col_mm == pytest.approx(-4)
     assert group.fusion_registration.translate_row_mm == pytest.approx(6)
 
@@ -98,12 +100,12 @@ def test_patient_rotation_unwraps_and_rejects_changed_geometry(fusion):
     viewer_service.handle_view_operation(operation(view, revision, "start", anchor, anchor, pivot, "rotate"), defer_render=True)
     for angle in (179, -179, -160):
         viewer_service.handle_view_operation(operation(view, revision, "move", point(angle), anchor, pivot, "rotate"), defer_render=True)
-    assert view.view_group.fusion_registration.rotation_degrees == pytest.approx(30)
+    assert view.view_group.fusion_registration.rotation_degrees == pytest.approx(-30)
     view.view_group.fusion_revision += 1
     with pytest.raises(HTTPException) as exc:
         viewer_service.handle_view_operation(operation(view, revision, "end", point(-150), anchor, pivot, "rotate"), defer_render=True)
     assert exc.value.status_code == 409
-    assert view.view_group.fusion_registration.rotation_degrees == pytest.approx(30)
+    assert view.view_group.fusion_registration.rotation_degrees == pytest.approx(-30)
 
 
 def test_patient_registration_rejects_nonfinite_or_stale_start(fusion):
@@ -126,7 +128,7 @@ def test_registered_gradient_at_fixed_ct_patient_roi(tmp_path, translation_mm):
         _, y, x = np.indices((5, 16, 16))
         ct = write_ct_series(tmp_path / "ct", 30 + x + y, spacing_zyx_mm=(2, 2, 2),
                              study_uid=study, frame_of_reference_uid=reference)
-        pt = write_pet_bqml_series(tmp_path / "pt", 5000 + 200*x + 40*y)
+        pt = write_pet_bqml_series(tmp_path / "pt", 5000 + 200*x + 40*y, patient_id=CT_PATIENT_ID)
         for path in pt.paths:
             ds = dcmread(path)
             ds.StudyInstanceUID, ds.FrameOfReferenceUID = study, reference

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from threading import Lock
 
 import socketio
 
@@ -49,8 +50,12 @@ class FourDPlaybackSession:
     tab_key: str
     phase_count: int
     fps: int
+    workspace_id: str | None
+    source_id: str | None
+    loop: asyncio.AbstractEventLoop
     current_phase_index: int = 0
     is_playing: bool = False
+    invalidated: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -58,6 +63,10 @@ class FourDPlaybackHub:
     def __init__(self) -> None:
         self._server: socketio.AsyncServer | None = None
         self._sessions: dict[tuple[str, str], FourDPlaybackSession] = {}
+        # Publication can run in a worker thread. Only the owning event loop
+        # cancels timers and writes socket events.
+        self._index_lock = Lock()
+        self._notifications: set[asyncio.Task[None]] = set()
 
     def attach_server(self, server: socketio.AsyncServer) -> None:
         self._server = server
@@ -66,37 +75,43 @@ class FourDPlaybackHub:
     def _get_session_key(sid: str, tab_key: str) -> tuple[str, str]:
         return sid, tab_key
 
-    def _get_or_create_session(
-        self,
-        sid: str,
-        tab_key: str,
-        *,
-        phase_count: int,
-        fps: int | None = None,
-        phase_index: int | None = None,
-    ) -> FourDPlaybackSession:
-        session_key = self._get_session_key(sid, tab_key)
-        normalized_phase_count = _normalize_phase_count(phase_count)
-        session = self._sessions.get(session_key)
-        if session is None:
-            session = FourDPlaybackSession(
-                sid=sid,
-                tab_key=tab_key,
-                phase_count=normalized_phase_count,
-                fps=_normalize_fps(fps),
-                current_phase_index=_normalize_phase_index(phase_index or 0, normalized_phase_count),
-            )
-            self._sessions[session_key] = session
-            return session
+    def invalidate_sources(self, workspace_id: str, series_ids: set[str]) -> None:
+        with self._index_lock:
+            for session in self._sessions.values():
+                if (session.workspace_id != workspace_id or session.source_id not in series_ids
+                        or session.invalidated):
+                    continue
+                session.invalidated = True
+                try:
+                    session.loop.call_soon_threadsafe(self._schedule_stop, session)
+                except RuntimeError:
+                    # A closed event loop cannot own an active browser connection.
+                    continue
 
-        session.phase_count = normalized_phase_count
-        if fps is not None:
-            session.fps = _normalize_fps(fps)
-        if phase_index is not None:
-            session.current_phase_index = _normalize_phase_index(phase_index, normalized_phase_count)
-        else:
-            session.current_phase_index = _normalize_phase_index(session.current_phase_index, normalized_phase_count)
-        return session
+    def _schedule_stop(self, session: FourDPlaybackSession) -> None:
+        task = asyncio.create_task(self._stop_invalidated(session))
+        self._notifications.add(task)
+        task.add_done_callback(self._notifications.discard)
+
+    async def _stop_invalidated(self, session: FourDPlaybackSession, *, conflict: bool = True) -> None:
+        key = self._get_session_key(session.sid, session.tab_key)
+        with self._index_lock:
+            # A reconnect, explicit restart or second notification may already
+            # have replaced this exact session.
+            if self._sessions.get(key) is not session:
+                return
+            self._sessions.pop(key)
+        self._cancel_session_task(session)
+        session.is_playing = False
+        if self._server is not None:
+            payload = FourDPlaybackStateEvent(
+                tabKey=session.tab_key, isPlaying=False, code="phase-source-conflict" if conflict else None,
+            )
+            try:
+                await self._server.emit("four_d_playback_state", payload.model_dump(by_alias=True, exclude_none=True),
+                                        to=session.sid)
+            except Exception as exc:
+                logger.warning("4D playback stop notification failed error_type=%s", type(exc).__name__)
 
     @staticmethod
     def _cancel_session_task(session: FourDPlaybackSession) -> None:
@@ -115,9 +130,8 @@ class FourDPlaybackHub:
             phaseIndex=session.current_phase_index,
         )
         logger.info(
-            "socket four_d_phase_index sid=%s tab_key=%s phase_index=%s",
+            "socket four_d_phase_index sid=%s phase_index=%s",
             session.sid,
-            session.tab_key,
             session.current_phase_index,
         )
         await self._server.emit("four_d_phase_index", payload.model_dump(by_alias=True), to=session.sid)
@@ -140,16 +154,17 @@ class FourDPlaybackHub:
             phaseIndex=phase_index,
         )
         logger.info(
-            "socket four_d_playback_state sid=%s tab_key=%s is_playing=%s fps=%s phase_index=%s",
+            "socket four_d_playback_state sid=%s is_playing=%s fps=%s phase_index=%s",
             sid,
-            tab_key,
             is_playing,
             fps,
             phase_index,
         )
-        await self._server.emit("four_d_playback_state", payload.model_dump(by_alias=True), to=sid)
+        await self._server.emit("four_d_playback_state", payload.model_dump(by_alias=True, exclude={"code"}), to=sid)
 
     async def _emit_session_playback_state(self, session: FourDPlaybackSession) -> None:
+        if session.invalidated:
+            return
         await self._emit_playback_state_event(
             session.sid,
             session.tab_key,
@@ -158,45 +173,70 @@ class FourDPlaybackHub:
             phase_index=session.current_phase_index,
         )
 
-    async def _run_playback_loop(self, session_key: tuple[str, str]) -> None:
+    async def _run_playback_loop(self, session: FourDPlaybackSession) -> None:
+        session_key = self._get_session_key(session.sid, session.tab_key)
+
+        def current() -> bool:
+            return (self._sessions.get(session_key) is session and not session.invalidated
+                    and session.is_playing and session.phase_count > 1)
+
         try:
-            while True:
-                session = self._sessions.get(session_key)
-                if session is None or not session.is_playing or session.phase_count <= 1:
-                    return
-
+            while current():
                 await asyncio.sleep(1.0 / max(session.fps, 1))
-
-                session = self._sessions.get(session_key)
-                if session is None or not session.is_playing or session.phase_count <= 1:
+                if not current():
                     return
 
                 session.current_phase_index = (session.current_phase_index + 1) % max(session.phase_count, 1)
                 await self._emit_phase_event(session)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("4D playback loop failed sid=%s tab_key=%s", session_key[0], session_key[1])
-            session = self._sessions.get(session_key)
-            if session is None:
+        except Exception as exc:
+            logger.error("4D playback loop failed error_type=%s", type(exc).__name__)
+            if not current():
                 return
             session.is_playing = False
             session.task = None
             await self._emit_session_playback_state(session)
 
-    async def start(self, sid: str, payload: FourDPlaybackStartRequest) -> None:
-        session = self._get_or_create_session(
-            sid,
-            payload.tab_key,
-            phase_count=payload.phase_count,
-            fps=payload.fps,
-            phase_index=payload.phase_index,
+    async def start(
+        self, sid: str, payload: FourDPlaybackStartRequest, *, workspace_id: str | None = None,
+    ) -> None:
+        key = self._get_session_key(sid, payload.tab_key)
+        root, separator, kind = payload.tab_key.rpartition("::")
+        embedded_id = root if separator and kind == "4D" and root else None
+        explicit = "source_series_id" in payload.model_fields_set
+        source_id = payload.source_series_id if explicit else embedded_id
+        session = FourDPlaybackSession(
+            sid=sid, tab_key=payload.tab_key, workspace_id=workspace_id, source_id=source_id,
+            loop=asyncio.get_running_loop(), phase_count=_normalize_phase_count(payload.phase_count),
+            fps=_normalize_fps(payload.fps),
+            current_phase_index=_normalize_phase_index(payload.phase_index, payload.phase_count),
+            is_playing=payload.phase_count > 1,
         )
+        with self._index_lock:
+            previous = self._sessions.get(key)
+            self._sessions[key] = session
+        if previous is not None:
+            self._cancel_session_task(previous)
+        if explicit and (not workspace_id or not source_id or (embedded_id and embedded_id != source_id)):
+            await self._stop_invalidated(session, conflict=False)
+            return
+        if workspace_id and source_id:
+            # Subscribe before checking so a publication during validation
+            # cannot be missed. Do not touch the registry on timer ticks.
+            from app.services.series_registry import series_registry
 
-        self._cancel_session_task(session)
-        session.is_playing = session.phase_count > 1
+            blocked = await asyncio.to_thread(series_registry.phase_source_conflicted, workspace_id, source_id)
+            if self._sessions.get(key) is not session:
+                return
+            if blocked or session.invalidated:
+                await self._stop_invalidated(session)
+                return
+            if explicit and blocked is None:
+                await self._stop_invalidated(session, conflict=False)
+                return
         if session.is_playing:
-            session.task = asyncio.create_task(self._run_playback_loop(self._get_session_key(sid, payload.tab_key)))
+            session.task = asyncio.create_task(self._run_playback_loop(session))
 
         await self._emit_session_playback_state(session)
 
@@ -216,14 +256,17 @@ class FourDPlaybackHub:
             return
 
         session.fps = _normalize_fps(payload.fps)
+        if session.is_playing and session.task is None:
+            return
         await self._emit_session_playback_state(session)
 
     async def unbind_sid(self, sid: str) -> None:
-        for session_key, session in list(self._sessions.items()):
-            if session.sid != sid:
-                continue
-            self._cancel_session_task(session)
-            self._sessions.pop(session_key, None)
+        with self._index_lock:
+            for session_key, session in list(self._sessions.items()):
+                if session.sid != sid:
+                    continue
+                self._cancel_session_task(session)
+                self._sessions.pop(session_key, None)
 
 
 four_d_playback_hub = FourDPlaybackHub()

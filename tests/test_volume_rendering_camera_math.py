@@ -466,7 +466,10 @@ def test_volume_preview_and_final_share_session_key(monkeypatch) -> None:
     renderer._get_or_create_session(replace(request, fast_preview=True), request.volume)
     renderer._get_or_create_session(request, request.volume)
 
-    assert created == [id(request.volume)]
+    assert len(created) == 1
+    request.volume[1, 2, 3] = 40
+    renderer._get_or_create_session(request, request.volume)
+    assert len(created) == 2 and created[1] != created[0]
     assert list(renderer._sessions.keys()) == [("view-a", "shared")]
 
 

@@ -105,6 +105,13 @@ def test_frozen_still_proportional_size(view, monkeypatch, kind, fmt, shape, edg
     still = replace(render(view, "white", fmt, cornerInfo={"topLeft": ["Frozen A"]}), image_bytes=source)
     meta = publish(view, still, monkeypatch, video=kind == "3D")
     args = dict(exportFrameToken=meta["exportFrameToken"], overlays={"cornerInfo": {"topLeft": ["Frozen A"]}})
+    if min(shape) < 10:
+        # A label cannot fit the native raster. Upscaling is applied after composition.
+        for options in ({}, {"pngLongEdge": edge}):
+            rejected = post(view, **args, **options)
+            assert rejected.status_code == 422
+            assert rejected.json()["detail"] == "Corner information does not fit this image."
+        del args["overlays"]
     native = post(view, **args)
     assert_after_composition(native, post(view, **args, pngLongEdge=edge), expected)
     assert post(view, **args, pngLongEdge=None).content == native.content

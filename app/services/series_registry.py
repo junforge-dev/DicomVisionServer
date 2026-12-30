@@ -1,7 +1,7 @@
 import io
 import os
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
@@ -26,20 +26,27 @@ from pydicom.uid import (
 )
 
 from app.core.logging import get_logger
+from app.core.patient_identity import patient_id_scope
 from app.core.source_file import FileStamp
 from app.core.upload_lease import UploadLease
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.models.viewer import InstanceRecord, SeriesRecord
-from app.schemas.dicom import DicomCompatibilityIssue, LoadFolderRequest, LoadFolderResponse, SeriesSummary
+from app.schemas.dicom import DicomCompatibilityIssue, LoadFolderRequest, LoadFolderResponse, RegistrationRecovery, SeriesSummary
 from app.services.dicom_cache import dicom_cache
 from app.services.pixel_codecs import ENHANCED_SCALAR_CLASSES
+from app.services.registration_recovery import RegistrationHistory, RegistrationRequest
+from app.services.workspace_activity import workspace_activity_service
 from app.services.series_references import (
+    registered_data_version,
     capture_instance_digests, deduplicate_instance_files, display_state, has_conflicting_sources,
+    matching_conflicted_upload, patient_group_id, refresh_registered_identity, reselects_uploaded_subset,
     resolve_presentation_states,
 )
-from app.services.mr_display import ct_hu_supported, is_mr, mr_image_error, mr_volume_signature
+from app.services.mr_display import apply_scalar_window, ct_hu_supported, is_mr, mr_image_error, mr_volume_signature, scalar_calibration, scalar_unit
 from app.services.pet_quantification import build_pet_quantification_context, whole_body_reference_key
-from app.services.dicom_compatibility import build_dicom_compatibility_issues, build_series_view_capabilities
+from app.services.dicom_compatibility import (
+    build_dicom_compatibility_issues, build_series_view_capabilities, interleaved_unclassified_slice,
+)
 from app.services.dicom_gsps_import_service import is_gsps_dataset, parse_gsps_dataset
 from app.services.four_d_service import four_d_service
 from app.services.gated_ct import source_from_header
@@ -113,6 +120,8 @@ SCAN_HEADER_TAGS = (
     "StudyInstanceUID",
     "PatientID",
     "IssuerOfPatientID",
+    "TypeOfPatientID",
+    "IssuerOfPatientIDQualifiersSequence",
     "PatientName",
     "StudyDate",
     "StudyDescription",
@@ -123,6 +132,7 @@ SCAN_HEADER_TAGS = (
     "Rows",
     "Columns",
     "PhotometricInterpretation",
+    "LossyImageCompression",
     "SamplesPerPixel",
     "PixelSpacing",
     "ImagerPixelSpacing",
@@ -135,6 +145,7 @@ SCAN_HEADER_TAGS = (
     "NumberOfFrames",
     "ImageType",
     "FrameOfReferenceUID",
+    "SliceThickness",
     "RepetitionTime",
     "EchoTime",
     "EchoNumbers",
@@ -144,6 +155,7 @@ SCAN_HEADER_TAGS = (
     "ComplexImageComponent",
     "MRDiffusionSequence",
     "RescaleType",
+    "Units",
     "ModalityLUTSequence",
     "MultienergyCTAcquisition", "DerivationDescription", "DerivationCodeSequence", "SourceImageSequence",
     "SeriesType", "DecayCorrection", "DecayCorrectionDateTime", "AcquisitionDateTime",
@@ -166,6 +178,7 @@ class SeriesRegistry:
         self._series_by_id: dict[str, SeriesRecord] = {}
         self._registration_versions: dict[str, object] = {}
         self._display_states: dict[str, dict[str, tuple]] = {}
+        self._registration_history: dict[str, RegistrationHistory] = {}
         self._series_id_by_key: dict[str, str] = {}
         self._series_id_by_instance_path: dict[str, str] = {}
         self._montage_tile_cache: OrderedDict[tuple[object, ...], bytes] = OrderedDict()
@@ -206,6 +219,9 @@ class SeriesRegistry:
         identity = tuple(cls._safe_header_text(getattr(dataset, keyword, None)) for keyword in (
             "StudyInstanceUID", "PatientID", "IssuerOfPatientID", "Modality",
         ))
+        scope = patient_id_scope(dataset)
+        if scope != ():
+            identity += (scope if scope is not None else ("isolated", fallback_path.resolve().as_posix()),)
         if series_instance_uid:
             folder_partition_key = cls._build_series_folder_partition_key(folder, fallback_path)
             phase_partition_key = cls._build_series_phase_partition_key(folder, fallback_path, dataset)
@@ -410,10 +426,24 @@ class SeriesRegistry:
             return False
         return bool("PixelData" in dataset or (getattr(dataset, "Rows", None) and getattr(dataset, "Columns", None)))
 
-    def _resolve_existing_series_id(self, workspace_id: str, series_key: str, path: Path) -> str | None:
-        return self._series_id_by_instance_path.get(
-            self._build_workspace_scoped_key(workspace_id, self._build_instance_path_key(path))
-        ) or self._series_id_by_key.get(self._build_workspace_scoped_key(workspace_id, series_key))
+    @staticmethod
+    def _same_registration_patient(previous: SeriesRecord, incoming: SeriesRecord) -> bool:
+        if previous.patient_id_scope is None and incoming.patient_id_scope is None:
+            # A partial issuer can only identify the very same isolated file.
+            return (len(previous.instances) == len(incoming.instances) == 1
+                    and previous.instances[0].content_digest is not None
+                    and previous.instances[0].content_digest == incoming.instances[0].content_digest)
+        return previous.matches_patient(incoming)
+
+    def _resolve_existing_series_id(self, series_key: str, incoming: SeriesRecord) -> str | None:
+        path = incoming.instances[0].path
+        path_key = self._build_workspace_scoped_key(incoming.workspace_id, self._build_instance_path_key(path))
+        logical_key = self._build_workspace_scoped_key(incoming.workspace_id, series_key)
+        for candidate in (self._series_id_by_instance_path.get(path_key), self._series_id_by_key.get(logical_key)):
+            previous = self._series_by_id.get(candidate) if candidate else None
+            if previous and self._same_registration_patient(previous, incoming):
+                return previous.series_id
+        return None
 
     def _get_or_create_grouped_series(
         self,
@@ -438,6 +468,7 @@ class SeriesRegistry:
             study_instance_uid=self._safe_header_text(getattr(dataset, "StudyInstanceUID", None)),
             patient_id=self._safe_header_text(getattr(dataset, "PatientID", None)),
             patient_id_issuer=self._safe_header_text(getattr(dataset, "IssuerOfPatientID", None)),
+            patient_id_scope=patient_id_scope(dataset),
             patient_name=self._safe_header_text(getattr(dataset, "PatientName", None)),
             study_date=self._safe_header_text(getattr(dataset, "StudyDate", None)),
             study_description=self._safe_header_text(getattr(dataset, "StudyDescription", None)),
@@ -476,6 +507,7 @@ class SeriesRegistry:
             study_instance_uid=self._safe_header_text(getattr(dataset, "StudyInstanceUID", None)),
             patient_id=self._safe_header_text(getattr(dataset, "PatientID", None)),
             patient_id_issuer=self._safe_header_text(getattr(dataset, "IssuerOfPatientID", None)),
+            patient_id_scope=patient_id_scope(dataset),
             patient_name=self._safe_header_text(getattr(dataset, "PatientName", None)),
             study_date=self._safe_header_text(getattr(dataset, "StudyDate", None)),
             study_description=self._safe_header_text(getattr(dataset, "StudyDescription", None)),
@@ -507,6 +539,13 @@ class SeriesRegistry:
             return
         instance_keys_by_series_key[series_key].add(instance_key)
         instance = self._build_instance_record(path, dataset, len(series.instances) + 1)
+        name = self._safe_header_text(getattr(dataset, "PatientName", None))
+        if name == series.patient_name:
+            name = series.patient_name  # Share the common name across all slices of a large volume.
+        if not series.patient_id:
+            instance.name_without_patient_id = name
+        else:
+            instance.name_with_patient_id = name
         instance.registered_stamp = registered_stamp
         instance.instance_key = instance_key
         series.instances.append(instance)
@@ -523,13 +562,20 @@ class SeriesRegistry:
         media_storage_uid = SeriesRegistry._safe_header_text(
             getattr(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID", None)
         )
+        sop_uid = getattr(dataset, "SOPInstanceUID", None)
+        # A multivalued element cannot identify a single source. Keep its
+        # position in the stack without attaching another image's references.
+        if not isinstance(sop_uid, str) or not sop_uid.strip():
+            sop_uid = None
         pet = str(getattr(dataset, "Modality", "")).strip().upper() in {"PT", "PET"}
         pet_reference = whole_body_reference_key(dataset) if pet else None
         return InstanceRecord(
             path=path,
             gated_ct_source=source_from_header(dataset),
             frame_of_reference_uid=str(getattr(dataset, "FrameOfReferenceUID", "") or "") or None,
-            sop_instance_uid=getattr(dataset, "SOPInstanceUID", None),
+            slice_thickness=(SeriesRegistry._safe_numeric_tuple((getattr(dataset, "SliceThickness", None),), 1)
+                             or (None,))[0],
+            sop_instance_uid=sop_uid,
             sop_class_uid=SeriesRegistry._safe_header_text(getattr(dataset, "SOPClassUID", None)),
             media_storage_sop_instance_uid=media_storage_uid,
             instance_number=instance_number,
@@ -538,6 +584,7 @@ class SeriesRegistry:
             transfer_syntax_uid=transfer_syntax_uid,
             transfer_syntax_name=transfer_syntax_name,
             transfer_syntax_is_compressed=transfer_syntax_is_compressed,
+            has_lossy_compression_history=str(getattr(dataset, "LossyImageCompression", "")).strip() == "01",
             photometric_interpretation=SeriesRegistry._safe_header_text(
                 getattr(dataset, "PhotometricInterpretation", None)
             ),
@@ -565,6 +612,8 @@ class SeriesRegistry:
             pet_quantification=build_pet_quantification_context(dataset, series_reference=pet_reference) if pet else None,
             has_pet_rwvm=pet and bool(dataset.get("RealWorldValueMappingSequence")),
             ct_hu_supported=ct_hu_supported(dataset),
+            scalar_calibration=scalar_calibration(dataset),
+            ct_display_unit=scalar_unit(dataset) if str(getattr(dataset, "Modality", "")).upper() == "CT" else None,
             mr_image_error=mr_image_error(dataset),
             mr_localizer=is_mr(dataset) and bool({"LOCALIZER", "SCOUT"}.intersection(getattr(dataset, "ImageType", ()))),
         )
@@ -587,8 +636,10 @@ class SeriesRegistry:
         path_key = self._build_instance_path_key(path)
         return f"{sop_instance_uid}::{media_storage_uid}::{path_key}"
 
-    def _collect_grouped_series(self, folder: Path, scan_paths: list[Path], workspace_id: str,
-                                known_digests: dict[FileStamp, bytes]) -> dict[str, SeriesRecord]:
+    def _collect_grouped_series(
+        self, folder: Path, scan_paths: list[Path], workspace_id: str,
+        known_digests: dict[FileStamp, bytes], validate_header: Callable[[pydicom.Dataset], None] | None = None,
+    ) -> dict[str, SeriesRecord]:
         grouped: dict[str, SeriesRecord] = {}
         instance_keys_by_series_key: dict[str, set[str]] = {}
 
@@ -601,6 +652,8 @@ class SeriesRegistry:
             dataset = self._read_dataset_header(path)
             if dataset is None:
                 continue
+            if validate_header is not None:
+                validate_header(dataset)
 
             gsps = is_gsps_dataset(dataset)
             seg = getattr(dataset, "SOPClassUID", None) == SegmentationStorage
@@ -666,6 +719,7 @@ class SeriesRegistry:
 
     def _register_series(self, series_key: str, series: SeriesRecord) -> None:
         series.instances[:] = self._sort_instances(series.instances)
+        series._window_domain_ids.clear()
         if series.source_lease is not None:
             series.source_lease.mark_published()
         self._publish_registration(series)
@@ -676,9 +730,11 @@ class SeriesRegistry:
         first = series.instances[0]
         return SeriesSummary(
             seriesId=series.series_id,
+            dataVersion=series.registered_version,
             seriesInstanceUid=series.series_instance_uid,
             studyInstanceUid=series.study_instance_uid,
             patientId=series.patient_id,
+            patientGroupId=patient_group_id(series),
             patientName=series.patient_name,
             studyDate=series.study_date,
             studyDescription=series.study_description,
@@ -843,19 +899,19 @@ class SeriesRegistry:
                 canvas = Image.new("RGB", (normalized_size, normalized_size), (0, 0, 0))
             elif source_pixels.ndim == 2:
                 lut = getattr(cached, "voi_lut", None)
-                mask_invalid = is_mr(cached.dataset) or lut is not None
                 if scalar_pixels is None:
                     pixels = np.asarray(source_pixels, dtype=np.float32)
-                    if mask_invalid:
-                        pixels = cached.numeric_pixels()
-                    scalar_image = Image.fromarray(pixels, mode="F")
+                    if cached.padding_mask is not None:
+                        # Keep any PET unit mapping while masking stored-domain padding.
+                        pixels = np.where(cached.padding_mask, np.nan, pixels)
+                    scalar_image = Image.fromarray(pixels)
                     scalar_image = self._contain_montage_image(
                         scalar_image,
                         normalized_size,
                         instance,
                         Image.Resampling.BILINEAR,
                     )
-                    scalar_canvas = Image.new("F", (normalized_size, normalized_size), float("nan") if mask_invalid else 0.0)
+                    scalar_canvas = Image.new("F", (normalized_size, normalized_size), float("nan"))
                     scalar_canvas.paste(
                         scalar_image,
                         ((normalized_size - scalar_image.width) // 2, (normalized_size - scalar_image.height) // 2),
@@ -882,37 +938,13 @@ class SeriesRegistry:
                     source_table_active = True
                     grayscale = lut.apply(scalar_pixels, cached.dataset.PhotometricInterpretation == "MONOCHROME1")
                 else:
-                    low, high = self._resolve_thumbnail_window(
-                        scalar_pixels,
-                        (
-                            pet_window_width
-                            if is_pet_series
-                            else resolved_window_width
-                            if resolved_window_width and resolved_window_width > 0
-                            else cached.window_width
-                        ),
-                        (
-                            pet_window_center
-                            if is_pet_series
-                            else resolved_window_center
-                            if resolved_window_center is not None
-                            else cached.window_center
-                        ),
+                    width = pet_window_width if is_pet_series else resolved_window_width
+                    center = pet_window_center if is_pet_series else resolved_window_center
+                    grayscale = self._window_thumbnail(
+                        scalar_pixels, cached.dataset,
+                        width if width and width > 0 else cached.window_width,
+                        center if center is not None else cached.window_center,
                     )
-                    scale = high - low
-                    if scale <= 0:
-                        raise HTTPException(status_code=422, detail="Montage slice has no displayable pixel range")
-                    clipped = np.nan_to_num(
-                        np.clip(scalar_pixels, low, high),
-                        nan=low,
-                        posinf=high,
-                        neginf=low,
-                    )
-                    grayscale = ((clipped - low) * (255.0 / scale)).astype(np.uint8)
-                    if mask_invalid:
-                        if str(cached.dataset.PhotometricInterpretation) == "MONOCHROME1":
-                            grayscale = 255 - grayscale
-                        grayscale[~np.isfinite(scalar_pixels)] = 0
                 if preset == DEFAULT_PSEUDOCOLOR_PRESET:
                     canvas = Image.fromarray(grayscale)
                 else:
@@ -976,10 +1008,10 @@ class SeriesRegistry:
             raise
         except Exception as exc:
             logger.debug(
-                "failed to build montage tile series_id=%s slice_index=%s error=%s",
+                "failed to build montage tile series_id=%s slice_index=%s error_type=%s",
                 series.series_id,
                 slice_index,
-                exc,
+                type(exc).__name__,
             )
             raise HTTPException(status_code=422, detail="Montage slice could not be decoded") from exc
 
@@ -1041,28 +1073,15 @@ class SeriesRegistry:
             pixels = np.asarray(cached.source_pixels, dtype=np.float32)
             if pixels.ndim != 2:
                 return None
+            if cached.padding_mask is not None:
+                pixels = cached.numeric_pixels()
             lut = getattr(cached, "voi_lut", None)
             if lut is not None:
-                normalized = lut.apply(cached.numeric_pixels(), cached.dataset.PhotometricInterpretation == "MONOCHROME1")
+                normalized = lut.apply(pixels, cached.dataset.PhotometricInterpretation == "MONOCHROME1")
             else:
-                if is_mr(cached.dataset):
-                    pixels = cached.numeric_pixels()
-
-                low, high = self._resolve_thumbnail_window(
-                    pixels,
-                    cached.window_width,
-                    cached.window_center,
+                normalized = self._window_thumbnail(
+                    pixels, cached.dataset, cached.window_width, cached.window_center,
                 )
-                clipped = np.clip(pixels, low, high)
-                scale = high - low
-                if scale <= 0:
-                    return None
-
-                normalized = np.nan_to_num((clipped - low) * (255.0 / scale), nan=0.0).astype(np.uint8)
-                if is_mr(cached.dataset):
-                    if str(cached.dataset.PhotometricInterpretation) == "MONOCHROME1":
-                        normalized = 255 - normalized
-                    normalized[~np.isfinite(pixels)] = 0
             image = Image.fromarray(normalized)
             image = ImageOps.contain(image, SERIES_THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
             canvas = Image.new("L", SERIES_THUMBNAIL_SIZE, 0)
@@ -1074,8 +1093,21 @@ class SeriesRegistry:
         except Exception as exc:
             if isinstance(exc, HTTPException) and exc.status_code == 409:
                 raise
-            logger.debug("failed to build series thumbnail series_id=%s error=%s", series.series_id, exc)
+            logger.debug("failed to build series thumbnail series_id=%s error_type=%s", series.series_id, type(exc).__name__)
             return None
+
+    @classmethod
+    def _window_thumbnail(
+        cls,
+        pixels: np.ndarray,
+        dataset,
+        width: float | None,
+        center: float | None,
+    ) -> np.ndarray:
+        if width is None or width <= 0 or center is None:
+            low, high = cls._resolve_thumbnail_window(pixels, width, center)
+            width, center = high - low, (high + low) / 2
+        return apply_scalar_window(pixels, dataset, width, center)
 
     @staticmethod
     def _resolve_thumbnail_window(
@@ -1103,7 +1135,9 @@ class SeriesRegistry:
     def _build_virtual_four_d_phase_series_id(series_id: str, phase_index: int) -> str:
         return f"{series_id}::phase::{phase_index}"
 
-    def _register_virtual_four_d_phase_series(self, series_records: list[SeriesRecord]) -> list[SeriesRecord]:
+    def _register_virtual_four_d_phase_series(
+        self, series_records: list[SeriesRecord], *, ensure_only: bool = False,
+    ) -> list[SeriesRecord]:
         virtual_series_records: list[SeriesRecord] = []
 
         for series in series_records:
@@ -1114,13 +1148,25 @@ class SeriesRegistry:
                 continue
 
             for phase_index, (phase, instances) in enumerate(phase_groups):
+                member_id = self._build_virtual_four_d_phase_series_id(series.series_id, phase_index)
+                ordered = self._sort_instances(instances)
+                current = self._series_by_id.get(member_id)
+                # A manifest or preview read must not invalidate a concurrent sample.
+                # Only retain the actual registered instances, never matching UIDs alone.
+                if (ensure_only and current is not None and current.is_virtual
+                        and current.source_series_id == series.series_id and current.workspace_id == series.workspace_id
+                        and len(current.instances) == len(ordered)
+                        and all(a is b for a, b in zip(current.instances, ordered))):
+                    virtual_series_records.append(current)
+                    continue
                 virtual_series = SeriesRecord(
-                    series_id=self._build_virtual_four_d_phase_series_id(series.series_id, phase_index),
+                    series_id=member_id,
                     folder_path=series.folder_path,
                     series_instance_uid=series.series_instance_uid,
                     study_instance_uid=series.study_instance_uid,
                     patient_id=series.patient_id,
                     patient_id_issuer=series.patient_id_issuer,
+                    patient_id_scope=series.patient_id_scope,
                     patient_name=series.patient_name,
                     study_date=series.study_date,
                     study_description=series.study_description,
@@ -1133,7 +1179,7 @@ class SeriesRegistry:
                     four_d_phase_sort_value=phase.sort_value,
                     four_d_phase_label_value=phase.label_value,
                     four_d_phase_source=phase.source,
-                    instances=self._sort_instances(instances),
+                    instances=ordered,
                     ambiguous_sop_instance_uids=series.ambiguous_sop_instance_uids.intersection(
                         i.sop_instance_uid for i in instances),
                     presentation_states_by_sop_uid={i.sop_instance_uid: series.presentation_states_by_sop_uid[i.sop_instance_uid]
@@ -1162,7 +1208,7 @@ class SeriesRegistry:
                 if series.is_virtual and series.source_series_id
                 else series
             )
-            self._register_virtual_four_d_phase_series([source_series])
+            self._register_virtual_four_d_phase_series([source_series], ensure_only=True)
             return series
 
     def load_folder(
@@ -1171,11 +1217,15 @@ class SeriesRegistry:
         workspace_id: str | None = None,
         *,
         source_lease: UploadLease | None = None,
+        registration: RegistrationRequest | None = None,
+        validate_header: Callable[[pydicom.Dataset], None] | None = None,
+        validate_batch: Callable[[Iterable[SeriesRecord]], None] | None = None,
     ) -> LoadFolderResponse:
         from app.services.segmentation.store import segmentation_store
 
         normalized_workspace_id = normalize_workspace_id(workspace_id)
         with segmentation_store.publication_guard(normalized_workspace_id):
+            workspace_activity_service.require_current_request(normalized_workspace_id)
             with self._lock:
                 known_digests = {
                     instance.registered_stamp: instance.content_digest
@@ -1185,15 +1235,36 @@ class SeriesRegistry:
                     if instance.registered_stamp is not None and instance.content_digest is not None
                 }
             folder, scan_paths = self._resolve_scan_target(payload.folder_path)
-            grouped = self._collect_grouped_series(folder, scan_paths, normalized_workspace_id, known_digests)
+            grouped = self._collect_grouped_series(
+                folder, scan_paths, normalized_workspace_id, known_digests, validate_header,
+            )
+            if validate_batch is not None:
+                validate_batch(grouped.values())
             folder_scan = Path(payload.folder_path).expanduser().is_dir()
-            return self._publish_folder(normalized_workspace_id, folder, folder_scan, grouped, source_lease, segmentation_store)
+            return self._publish_folder(normalized_workspace_id, folder, folder_scan, grouped, source_lease,
+                                        segmentation_store, registration)
 
-    def _retain_selected_instances(self, incoming: SeriesRecord) -> None:
+    def _retain_selected_instances(self, incoming: SeriesRecord, removed_ids: set[str]) -> None:
         """Desktop file selection submits one path at a time, not a folder snapshot."""
-        if not incoming.series_instance_uid or len(incoming.instances) != 1:
+        if len(incoming.instances) != 1:
             return
         selected = incoming.instances[0]
+        path_key = self._build_workspace_scoped_key(incoming.workspace_id, self._build_instance_path_key(selected.path))
+        previous_id = self._series_id_by_instance_path.get(path_key)
+        if previous_id:
+            prior = self._series_by_id[previous_id]
+            if not self._same_registration_patient(prior, incoming):
+                # Reselecting a standalone presentation state supplies the complete
+                # document. Retire its old ID on publication, then rebuild overlays.
+                # A single image or one of several documents is not a folder scan.
+                if not (prior.standard_object_type == incoming.standard_object_type == "DICOM_GSPS"
+                        and len(prior.instances) == 1 and prior.instances[0].path == selected.path
+                        and prior.source_lease is None and prior.instances[0].source_lease is None
+                        and prior.patient_id_scope is not None and incoming.patient_id_scope is not None):
+                    raise HTTPException(409, "DICOM patient identity changed; reload the folder.")
+                removed_ids.add(previous_id)
+        if not incoming.series_instance_uid or incoming.patient_id_scope is None:
+            return
 
         # A previous scan may have started above this directory. Compare
         # siblings in their own directory, independently of the scan root.
@@ -1208,6 +1279,7 @@ class SeriesRegistry:
             and s.standard_object_type == incoming.standard_object_type
             and s.study_instance_uid == incoming.study_instance_uid
             and s.patient_id == incoming.patient_id and s.patient_id_issuer == incoming.patient_id_issuer
+            and s.patient_id_scope == incoming.patient_id_scope
             and s.modality == incoming.modality and s.instances and s.instances[0].path.parent == selected.path.parent
             and phase_label(s) == phase_label(incoming)
         ]
@@ -1229,6 +1301,64 @@ class SeriesRegistry:
         # bytes for one SOP remain visible to the normal ambiguity checks.
         incoming.instances[:0] = retained
 
+    @staticmethod
+    def _check_isolated_sources(incoming: Iterable[SeriesRecord], previous: list[SeriesRecord]) -> None:
+        # A single malformed source can still be inspected. A partial authority
+        # cannot identify a sibling, even if both files have the same omission.
+        def partition(record: SeriesRecord):
+            return (record.study_instance_uid, record.series_instance_uid, record.standard_object_type,
+                    record.modality, record.patient_id, record.patient_id_issuer, record.instances[0].path.parent)
+
+        records = [*incoming, *previous]
+        ambiguous = {partition(s) for s in records if s.patient_id_scope is None}
+        if not ambiguous:
+            return
+        paths = {}
+        for series in records:
+            key = partition(series)
+            if key not in ambiguous:
+                continue
+            paths.setdefault(key, set()).update(i.path for i in series.instances)
+            if len(paths[key]) > 1:
+                raise HTTPException(422, "Incomplete or ambiguous DICOM patient ID qualifiers in a series.")
+
+    @staticmethod
+    def _refresh_unclassified_slices(records: list[SeriesRecord]) -> None:
+        # Keep unknown modality files separate. Only use matching neighbours as
+        # evidence of an unresolved position, never as pixels or metadata.
+        def scope(series: SeriesRecord):
+            if (not series.is_image_series or not series.instances or series.source_patient_key is None
+                    or not series.study_instance_uid or not series.series_instance_uid):
+                return None
+            first = series.instances[0].path
+            phase = four_d_service.extract_phase_from_text(series.series_description, first.stem)
+            return (series.study_instance_uid, series.series_instance_uid, series.source_patient_key,
+                    first.parent, phase.label_value if phase else "")
+
+        unclassified: dict[tuple, list[InstanceRecord]] = {}
+        for record in records:
+            if not record.modality and (key := scope(record)) is not None:
+                unclassified.setdefault(key, []).extend(record.instances)
+        for record in records:
+            if not record.modality or not record.is_image_series or not record.instances:
+                continue
+            siblings = unclassified.get(scope(record)) if unclassified else None
+            blocked = bool(siblings and interleaved_unclassified_slice(record.instances, siblings))
+            for instance in record.instances:
+                instance.has_unclassified_slice = blocked
+
+    @staticmethod
+    def _rescans_conflicted_local_source(
+        old: SeriesRecord, incoming: SeriesRecord, folder: Path, folder_scan: bool, source_lease: UploadLease | None,
+    ) -> bool:
+        # A correction in the original local directory can resolve a conflict.
+        # A different directory with the same relative names cannot do that.
+        if source_lease or old.source_lease:
+            return False
+        if folder_scan:
+            return all(i.path.is_relative_to(folder) for i in old.instances)
+        return not {i.path for i in old.instances}.isdisjoint(i.path for i in incoming.instances)
+
     def _publish_folder(
         self,
         normalized_workspace_id: str,
@@ -1237,11 +1367,23 @@ class SeriesRegistry:
         grouped: dict[str, SeriesRecord],
         source_lease: UploadLease | None,
         segmentation_store: "SegmentationStore",
+        registration: RegistrationRequest | None,
     ) -> LoadFolderResponse:
         with self._publication_lock, self._lock:
+            history = self._registration_history.get(normalized_workspace_id) or RegistrationHistory()
+            history.check_order(registration)
+            previous = [s for s in self._series_by_id.values()
+                        if s.workspace_id == normalized_workspace_id and not s.is_virtual]
+            self._check_isolated_sources(grouped.values(), [] if folder_scan else previous)
+            removed_ids: set[str] = set()
             if not folder_scan and source_lease is None:
                 for series in grouped.values():
-                    self._retain_selected_instances(series)
+                    self._retain_selected_instances(series, removed_ids)
+            for series in grouped.values():
+                if not series.patient_id and len({
+                    i.name_without_patient_id for i in series.instances if i.name_without_patient_id
+                }) > 1:
+                    raise HTTPException(422, "Conflicting patient names in a series without a patient ID.")
             try:
                 files_are_current = all(FileStamp.from_path(i.path) == i.registered_stamp
                                         for series in grouped.values() for i in series.instances)
@@ -1251,17 +1393,28 @@ class SeriesRegistry:
                 raise HTTPException(409, "DICOM source changed during import; reload the folder.")
             for series in grouped.values():
                 deduplicate_instance_files(series)
-            previous = [s for s in self._series_by_id.values()
-                        if s.workspace_id == normalized_workspace_id and not s.is_virtual]
             # A shared logical series key normally survives a re-upload. Preserve
             # both live sources when their files give the same SOP different content.
             claimed = set()
+            retained = set()
             for key, incoming in grouped.items():
-                existing_id = self._resolve_existing_series_id(normalized_workspace_id, key, incoming.instances[0].path)
+                existing_id = self._resolve_existing_series_id(key, incoming)
                 if existing_id is not None:
                     incoming.series_id = existing_id
                 old = self._series_by_id.get(incoming.series_id)
-                if incoming.series_id in claimed or (
+                if (old and old.ambiguous_sop_instance_uids and old.is_image_series
+                        and (source_lease is None or source_lease.upload_kind)
+                        and not self._rescans_conflicted_local_source(old, incoming, folder, folder_scan, source_lease)):
+                    if not source_lease or not old.source_lease:
+                        raise HTTPException(409, {"code": "upload-source-conflict"})
+                    incoming.series_id = matching_conflicted_upload(old, incoming, previous)
+                    retained.add(incoming.series_id)
+                elif incoming.series_id in claimed:
+                    incoming.series_id = str(uuid4())
+                elif (old is not None and registration and old.series_id in registration.retained_series_ids
+                      and source_lease and source_lease.direct_files and reselects_uploaded_subset(old, incoming)):
+                    retained.add(old.series_id)
+                elif (
                     old is not None
                     and not (folder_scan and all(i.path.is_relative_to(folder) for i in old.instances))
                     and {i.path for i in old.instances}.isdisjoint(i.path for i in incoming.instances)
@@ -1269,6 +1422,10 @@ class SeriesRegistry:
                 ):
                     incoming.series_id = str(uuid4())
                 claimed.add(incoming.series_id)
+
+            # Return the existing row without republishing its files, retiring masks or detaching views.
+            if retained:
+                grouped = {key: row for key, row in grouped.items() if row.series_id not in retained}
 
             # Folder reloads replace records and can span workspaces. Preserve
             # existing ownership before replacing the registry's references.
@@ -1283,16 +1440,18 @@ class SeriesRegistry:
                 for instance in series.instances:
                     instance.source_lease = source_lease or existing_leases.get(instance.path)
 
-            replaced_ids = claimed.intersection(self._series_by_id)
-            removed_ids = {s.series_id for s in previous if folder_scan and s.series_id not in claimed
-                           and s.instances and all(i.path.is_relative_to(folder) for i in s.instances)}
+            replaced_ids = (claimed - retained).intersection(self._series_by_id)
+            if folder_scan:
+                removed_ids.update(s.series_id for s in previous if s.series_id not in claimed
+                                   and s.instances and all(i.path.is_relative_to(folder) for i in s.instances))
             # Removing the last attached GSPS changes the target even though
             # the hidden document never had a visible series card to remove.
-            if not grouped and not removed_ids:
+            if not claimed and not removed_ids:
                 raise HTTPException(status_code=404, detail="No readable DICOM series found in path")
             changed_ids = replaced_ids | removed_ids
             phase_ids = {s.series_id for s in self._series_by_id.values()
                          if s.is_virtual and s.source_series_id in changed_ids}
+            previous_phases = [self._series_by_id[sid] for sid in phase_ids]
             retired_mask_series_ids = changed_ids | phase_ids
             if changed_ids:
                 segmentation_store.retire_series(normalized_workspace_id, retired_mask_series_ids)
@@ -1309,13 +1468,38 @@ class SeriesRegistry:
                 s for s in self._series_by_id.values() if s.workspace_id == normalized_workspace_id
             )
             real = self._list_real_series_records(normalized_workspace_id)
+            self._refresh_unclassified_slices(real)
+            # This refresh also mutates retained records. Capture the edge
+            # before it runs, not from pairs of potentially identical objects.
+            previously_blocked = {s.series_id for s in previous if s.phase_source_conflict}
+            blocked = four_d_service.refresh_source_conflicts(real)
+            if blocked:
+                # A new sibling can invalidate a still-live, unchanged parent.
+                withdrawn = {s.series_id for s in self._series_by_id.values()
+                             if s.is_virtual and s.workspace_id == normalized_workspace_id
+                             and s.source_series_id in blocked}
+                if withdrawn:
+                    segmentation_store.retire_series(normalized_workspace_id, withdrawn)
+                    retired_mask_series_ids.update(withdrawn)
+                    for sid in withdrawn:
+                        self._series_by_id.pop(sid)
             virtual = self._register_virtual_four_d_phase_series(real)
             summaries = {s.series_id: self._build_series_summary(s) for s in real}
             four_d_service.apply_four_d_metadata(list(summaries.values()), [*real, *virtual])
             before = self._display_states.get(normalized_workspace_id, {})
             after = {s.series_id: display_state(s, summaries.get(s.series_id)) for s in (*real, *virtual)}
+            for old in (*previous, *previous_phases):
+                if old.fusion_source_replaced and old.series_id in after:
+                    self._series_by_id[old.series_id].fusion_source_replaced = True
             changed = {sid for sid in before.keys() & after.keys() if before[sid] != after[sid]}
             removed = before.keys() - after.keys()
+            if changed or removed:
+                from app.services.view_reanchor import notify_registered_views
+
+                notify_registered_views(normalized_workspace_id, {
+                    s.series_id: (s, self._series_by_id[s.series_id]) for s in (*previous, *previous_phases)
+                    if s.series_id in changed
+                }, removed=removed, invalidated_phases=blocked - previously_blocked)
             if after:
                 self._display_states[normalized_workspace_id] = after
             else:
@@ -1323,18 +1507,59 @@ class SeriesRegistry:
             primary = set(claimed)
             for doc in grouped.values():
                 primary.update(targets.get(doc.series_id, ()))
-            reported = primary | changed | (after.keys() - before.keys())
+            appeared = after.keys() - before.keys()
+            reported = primary | changed | appeared
             series_list = [summaries[sid] for sid in reported if sid in summaries]
             series_list.sort(key=lambda item: (item.series_id not in primary, not item.is_image_series, item.series_id))
-            return LoadFolderResponse(
+            # A hidden document or a phase of a retained series can reappear under
+            # its old ID while a disconnected viewer still has the earlier tab open.
+            previous_ids = {s.series_id for s in previous}
+            reappeared = appeared & previous_ids
+            reappeared.update(s.series_id for s in virtual
+                              if s.series_id in appeared and s.source_series_id in previous_ids)
+            revision, missed, missed_masks = history.publish(registration, set(after), changed | reappeared,
+                                                            retired_mask_series_ids)
+            self._registration_history[normalized_workspace_id] = history
+            recovery = None
+            if missed is not None:
+                recovery = RegistrationRecovery(
+                    activeSeriesIds=sorted(after),
+                    seriesList=[summaries[sid] for sid in sorted(missed - reported) if sid in summaries],
+                )
+                changed.update(missed)
+                changed.update(reappeared)
+                retired_mask_series_ids.update(missed_masks)
+            response = LoadFolderResponse(
                 seriesId=series_list[0].series_id if series_list else None, seriesList=series_list,
                 changedSeriesIds=sorted(changed), removedSeriesIds=sorted(removed),
                 retiredMaskSeriesIds=sorted(retired_mask_series_ids),
+                registrationRevision=revision, registrationRecovery=recovery,
             )
+            if blocked:
+                # The upload response may never reach an already playing tab.
+                # Only schedule work here. Never wait for a socket while publishing.
+                from app.sockets.four_d_playback import four_d_playback_hub
+
+                four_d_playback_hub.invalidate_sources(normalized_workspace_id, blocked)
+            return response
+
+    def phase_source_conflicted(self, workspace_id: str, series_id: str) -> bool | None:
+        """Return None if this workspace has no registered image root with that ID."""
+        with self._lock:
+            series = self._series_by_id.get(series_id)
+            if (series is None or series.workspace_id != workspace_id
+                    or series.is_virtual or not series.is_image_series):
+                return None
+            return series.phase_source_conflict
 
     def _publish_registration(self, series: SeriesRecord) -> None:
         # All writes run under the publication and registry locks. Tokens cannot
         # be reused by a workspace that is released and subsequently reopened.
+        refresh_registered_identity(series)
+        series.registered_version = registered_data_version(series)
+        prior = self._series_by_id.get(series.series_id)
+        if prior is not None and prior.workspace_id == series.workspace_id and prior.fusion_source_replaced:
+            series.fusion_source_replaced = True
         self._registration_versions[series.workspace_id] = object()
         self._series_by_id[series.series_id] = series
 
@@ -1381,11 +1606,15 @@ class SeriesRegistry:
         mask_sampling.prune_sources()
 
     def _clear_registered_series(self, workspace_id: str | None = None) -> None:
+        from app.services.view_group_registry import view_group_registry
+
         with self._publication_lock, self._lock:
+            view_group_registry.retire_fusion_sources(workspace_id)
             if workspace_id is not None:
                 normalized_workspace_id = normalize_workspace_id(workspace_id)
                 self._registration_versions.pop(normalized_workspace_id, None)
                 self._display_states.pop(normalized_workspace_id, None)
+                self._registration_history.pop(normalized_workspace_id, None)
                 series_ids = {
                     series.series_id
                     for series in self._series_by_id.values()
@@ -1424,6 +1653,7 @@ class SeriesRegistry:
             self._series_by_id.clear()
             self._registration_versions.clear()
             self._display_states.clear()
+            self._registration_history.clear()
             self._series_id_by_key.clear()
             self._series_id_by_instance_path.clear()
             self._montage_tile_cache.clear()

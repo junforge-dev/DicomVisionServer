@@ -169,3 +169,77 @@ def test_historical_reference_reopens_long_plane_and_rejects_over_budget(tmp_pat
         assert client.post(url, json=request).status_code == 422
     finally:
         _clear_viewer_state()
+
+
+@pytest.mark.parametrize("syntax", ["explicit", "implicit", "rle"])
+@pytest.mark.parametrize("problem", ["late-burned", "late-face", "late-overlay", "hidden-tail",
+                                    "multi-flag", "embedded-nul", "malformed-flag", "clean"])
+def test_cpr_export_reads_the_complete_header_and_rejects_hidden_identity_flags(tmp_path, syntax, problem):
+    import struct
+
+    paths = write_ct_series(tmp_path, np.arange(3 * 6 * 8).reshape(3, 6, 8)).paths
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        ds.BurnedInAnnotation = "NO"
+        if syntax == "implicit":
+            ds.file_meta.TransferSyntaxUID = pydicom.uid.ImplicitVRLittleEndian
+        elif syntax == "rle":
+            ds.compress(pydicom.uid.RLELossless)
+        if path == paths[-1]:
+            if problem == "multi-flag":
+                ds.BurnedInAnnotation = ["NO", "YES"]
+            if problem == "malformed-flag":
+                if syntax == "implicit":  # No VR field in the implicit encoding.
+                    ds.RecognizableVisualFeatures = ["NO", "YES"]
+                else:
+                    ds.add_new(0x00280301, "OB", b"YES\0")
+            if problem == "embedded-nul":
+                ds.BurnedInAnnotation = "Y\0ES"
+        ds.save_as(path, enforce_file_format=True)
+    if problem.startswith("late-") or problem == "hidden-tail":
+        tag = {"late-face": (0x0028, 0x0302), "late-overlay": (0x6002, 0x0102)}.get(problem, (0x0028, 0x0301))
+        value = b"YES " if problem != "late-overlay" else struct.pack("<H", 14)
+        vr = b"CS" if problem != "late-overlay" else b"US"
+        with paths[-1].open("ab") as stream:
+            if problem == "hidden-tail":
+                stream.write(struct.pack("<HHI", 0xFFFE, 0xE00D, 0))
+            stream.write(struct.pack("<HH", *tag))
+            stream.write(struct.pack("<I", len(value)) if syntax == "implicit" else
+                         struct.pack("<2sH", vr, len(value)))
+            stream.write(value)
+
+    _clear_viewer_state()
+    try:
+        series = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path))).series_list[0]
+        view = create_view(series.series_id, "AX")
+        version = viewer_service._build_series_volume_cache_key(series_registry.get(series.series_id))
+        response = TestClient(fastapi_app).post("/api/v1/view/cpr/export-check",
+            headers={WORKSPACE_HEADER: view.workspace_id}, json={"viewId": view.view_id, "dataVersion": version})
+        assert str(tmp_path) not in response.text
+        if problem == "hidden-tail":
+            assert response.status_code == 422
+        else:
+            assert response.status_code == 200
+            assert response.json()["pixelRisk"] == ("noDeclaredRisk" if problem == "clean" else "declaredRisk")
+    finally:
+        _clear_viewer_state()
+
+
+@pytest.mark.parametrize("encapsulated", [True, False])
+def test_cpr_header_scan_skips_large_samples_within_the_read_budget(tmp_path, monkeypatch, encapsulated):
+    from pydicom.encaps import encapsulate
+
+    path, = write_ct_series(tmp_path, np.zeros((1, 32, 32))).paths
+    ds = pydicom.dcmread(path)
+    ds.BurnedInAnnotation = "NO"
+    # The header check must skip fragments by length without inspecting pixel bytes.
+    payload = b"\x28\x00\x01\x03CS\x04\x00YES " * 16384
+    if encapsulated:
+        ds.file_meta.TransferSyntaxUID = pydicom.uid.RLELossless
+        ds.PixelData = encapsulate([payload], fragments_per_frame=3)
+        ds["PixelData"].is_undefined_length = True
+    else:
+        ds.PixelData = payload
+    ds.save_as(path, enforce_file_format=True)
+    monkeypatch.setattr("app.services.pixel_header_risk._MAX_HEADER_BYTES", 4096)
+    assert classify_pixel_headers([(path, ds.SOPInstanceUID)]) == "noDeclaredRisk"

@@ -104,7 +104,8 @@ def test_final_is_drained_when_stack_preview_worker_already_holds_lock(volume_se
     asyncio.run(run())
 
 
-def test_rapid_restart_preserves_old_idless_move_and_end(tmp_path, volume_series, monkeypatch):
+@pytest.mark.parametrize("finish_old", [False, True], ids=["queued", "legacy-frame-first"])
+def test_rapid_restart_preserves_old_idless_move_and_end(tmp_path, volume_series, monkeypatch, finish_old):
     root = tmp_path / "pet"
     write_pet_bqml_series(root, np.full((3, 6, 8), 5000))
     series = series_registry.load_folder(LoadFolderRequest(folderPath=str(root)))
@@ -121,6 +122,13 @@ def test_rapid_restart_preserves_old_idless_move_and_end(tmp_path, volume_series
             await send("move", 1, 2)
             await send("move", 10, 20)
             await send("end", 0, 0)  # Older clients don't repeat the final displacement.
+            if finish_old:
+                # A completed legacy drag can publish an exportable frame without an ID.
+                release.set()
+                await _wait_for(lambda: any(f.get("exportFrameToken") for f in frames()))
+                old = next(f for f in frames() if f.get("exportFrameToken"))
+                assert "interactionId" not in old
+                assert (old["transform"]["offsetX"], old["transform"]["offsetY"]) == (21, 22)
             await send("start", 0, 0, "b")
             await send("move", 3, 4, "b")
             await send("end", 5, -7, "b")
@@ -130,7 +138,7 @@ def test_rapid_restart_preserves_old_idless_move_and_end(tmp_path, volume_series
         await _wait_for(lambda: not handlers._mpr_operation_queues)
         assert (view.offset_x, view.offset_y) == (1 + 2 * (10 + 5), 2 + 20 - 7)
         assert view.drag_origin_offset_x is None and view.drag_origin_offset_y is None
-        await _wait_for(lambda: any(f.get("exportFrameToken") and f["interactionId"] == "b" for f in frames()))
+        await _wait_for(lambda: any(f.get("exportFrameToken") and f.get("interactionId") == "b" for f in frames()))
         newest = max(frames(), key=lambda frame: frame["renderRevision"])
         assert (newest["transform"]["offsetX"], newest["transform"]["offsetY"]) == (31, 15)
         assert newest["interactionId"] == "b" and newest["exportFrameToken"]

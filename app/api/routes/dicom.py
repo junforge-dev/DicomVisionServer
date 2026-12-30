@@ -2,16 +2,18 @@ from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.workspace import get_request_workspace_id
+from app.api.workspace import RegistrationHeader, get_request_workspace_id
 from app.core.config import get_settings
+from app.models.viewer import SeriesRecord
 from app.schemas.dicom import (
     CornerInfoRequest,
     CornerInfoResponse,
@@ -27,20 +29,43 @@ from app.schemas.dicom import (
     LoadFolderRequest,
     LoadFolderResponse,
     LoadSampleResponse,
+    SliceIdentityRequest,
+    SliceIdentityResponse,
 )
 from app.services.dicom_deidentify_job_service import dicom_deidentify_job_service
 from app.services.dicom_deidentify_service import dicom_deidentify_service
+from app.services.dicom_source_guard import resolve_slice_identity
 from app.services.dicom_tag_job_service import dicom_tag_job_service
 from app.services.dicom_tag_service import dicom_tag_service
 from app.services.dicom_upload_service import dicom_upload_service
 from app.services.four_d_service import four_d_service
+from app.services.registration_recovery import RegistrationRequest
 from app.services.series_registry import series_registry
 from app.services.viewer_service import viewer_service
 from app.schemas.view import MontageDisplayConfigResponse
 
+
 class DicomUploadRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
+        if self.path.endswith("/loadFolder"):
+            async def folder_handler(request: Request):
+                if not get_settings().web_server_folders_enabled:
+                    raise HTTPException(403, "Server file access is disabled on this site")
+                return await handler(request)
+
+            return folder_handler
+        if self.path.endswith((
+            "/slice-identity", "/tags", "/modifyTag", "/modifyTag/jobs", "/deidentify", "/deidentify/jobs",
+        )):
+            async def source_handler(request: Request):
+                try:
+                    return await handler(request)
+                except RequestValidationError:
+                    # FastAPI's default detail may echo tag values or source identifiers.
+                    raise HTTPException(422, "Invalid DICOM source request") from None
+
+            return source_handler
         if not self.path.endswith("/upload"):
             return handler
 
@@ -49,7 +74,14 @@ class DicomUploadRoute(APIRoute):
             # to 1000 files/fields even when the upload service allows more.
             limit = max(1, int(get_settings().web_upload_max_files))
             try:
-                async with request.form(max_files=limit, max_fields=limit):
+                async with request.form(max_files=limit, max_fields=limit + 1) as form:
+                    # Reserve one field for the optional hint without raising the paths limit.
+                    hint = form.getlist("retainedSeriesIds")
+                    if hint and (len(hint) != 1 or not isinstance(hint[0], str) or not hint[0]):
+                        raise HTTPException(422, "Expected one retained series list.")
+                    if sum(isinstance(v, str) and k != "retainedSeriesIds"
+                           for k, v in form.multi_items()) > limit:
+                        raise HTTPException(413, f"Upload exceeds the configured limit of {limit} files or paths")
                     return await handler(request)
             except StarletteHTTPException as exc:
                 if exc.status_code == 400 and str(exc.detail).startswith(("Too many files.", "Too many fields.")):
@@ -76,6 +108,7 @@ def _resolve_existing_path(path: Path) -> str | None:
 def _dicom_artifact_headers(
     *,
     artifact_kind: str,
+    data_version: str | None = None,
     file_name: str,
     modified_count: int,
     series_folder: str,
@@ -97,6 +130,8 @@ def _dicom_artifact_headers(
         "X-DicomVision-Tag": tag,
         "X-DicomVision-VR": vr,
     }
+    if data_version:
+        headers["X-DicomVision-Data-Version"] = data_version
     if purpose:
         headers["X-DicomVision-Artifact-Purpose"] = purpose
     if purpose == "deidentify":
@@ -107,6 +142,7 @@ def _dicom_artifact_headers(
 def _dicom_tag_artifact_headers(
     *,
     artifact_kind: str,
+    data_version: str | None = None,
     file_name: str,
     keyword: str,
     modified_count: int,
@@ -117,6 +153,7 @@ def _dicom_tag_artifact_headers(
     fallback_file_name = "dicom-tag-edits.zip" if artifact_kind == "zip" else "dicom-tag-edit.dcm"
     return _dicom_artifact_headers(
         artifact_kind=artifact_kind,
+        data_version=data_version,
         fallback_file_name=fallback_file_name,
         file_name=file_name,
         keyword=keyword,
@@ -179,11 +216,13 @@ def _resolve_sample_dicom_path() -> str:
 def load_folder(
     payload: LoadFolderRequest,
     workspace_id: str = Depends(get_request_workspace_id),
+    registration: RegistrationHeader = None,
 ) -> LoadFolderResponse:
     """Register DICOM files without decoding all pixel data up front."""
+    request = RegistrationRequest.parse(registration)
     if Path(payload.folder_path).expanduser().suffix.lower() in {".zip", ".7z", ".rar"}:
-        return dicom_upload_service.load_archive_path(payload.folder_path, workspace_id=workspace_id)
-    return series_registry.load_folder(payload, workspace_id=workspace_id)
+        return dicom_upload_service.load_archive_path(payload.folder_path, workspace_id=workspace_id, registration=request)
+    return series_registry.load_folder(payload, workspace_id=workspace_id, registration=request)
 
 
 @router.post(
@@ -201,10 +240,18 @@ async def upload_dicom_files(
         default=None,
         description="Optional browser-relative paths, used to preserve folder structure for webkitdirectory uploads.",
     ),
+    retainedSeriesIds: str | None = Form(
+        default=None,
+        description="JSON array of up to 1024 visible series UUIDs (65536 UTF-8 bytes). "
+                    "With a confirmed registration, keep a live upload when identical files are reselected.",
+    ),
     workspace_id: str = Depends(get_request_workspace_id),
+    registration: RegistrationHeader = None,
 ) -> LoadFolderResponse:
     """Upload browser-selected files and register discovered DICOM series."""
-    return await dicom_upload_service.upload_and_load(files, relativePaths, workspace_id=workspace_id)
+    request = RegistrationRequest.parse(registration, retained_series_ids=retainedSeriesIds)
+    return await dicom_upload_service.upload_and_load(files, relativePaths, workspace_id=workspace_id,
+                                                      registration=request)
 
 
 @router.post(
@@ -215,10 +262,12 @@ async def upload_dicom_files(
 )
 def load_sample_folder(
     workspace_id: str = Depends(get_request_workspace_id),
+    registration: RegistrationHeader = None,
 ) -> LoadSampleResponse:
     """Load the demo dataset used by the web preview mode."""
     sample_path = _resolve_sample_dicom_path()
-    response = series_registry.load_folder(LoadFolderRequest(folderPath=sample_path), workspace_id=workspace_id)
+    response = series_registry.load_folder(LoadFolderRequest(folderPath=sample_path), workspace_id=workspace_id,
+                                           registration=RegistrationRequest.parse(registration))
     return LoadSampleResponse(**response.model_dump(), samplePath=sample_path)
 
 
@@ -252,6 +301,20 @@ def get_series_thumbnail(
     )
 
 
+def _montage_headers(series: SeriesRecord, index: int | None = None) -> dict[str, str]:
+    # An append or reorder can reuse the logical ID. Never label already
+    # rendered pixels with the version from a later registration.
+    if series_registry.get(series.series_id, workspace_id=series.workspace_id) is not series:
+        raise HTTPException(409, "Montage source changed. Reload the series.")
+    # The same workspace, series ID and tile URL can now refer to a different slice.
+    headers = {"Cache-Control": "no-store"}
+    if series.registered_version:
+        headers["X-DicomVision-Data-Version"] = series.registered_version
+        if index is not None:
+            headers["X-DicomVision-Slice-Index"] = str(index)
+    return headers
+
+
 @router.get(
     "/montage/corner-info",
     response_model=CornerInfoResponse,
@@ -259,19 +322,23 @@ def get_series_thumbnail(
     description="Returns one slice's complete corner overlay without changing any open viewer state.",
 )
 def get_montage_corner_info(
+    response: Response,
     seriesId: str,
     sliceIndex: int,
     ww: float | None = None,
     wl: float | None = None,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> CornerInfoResponse:
-    return viewer_service.get_montage_corner_info(
+    series = series_registry.get(seriesId, workspace_id=workspace_id)
+    result = viewer_service.get_montage_corner_info(
         seriesId,
         sliceIndex,
         window_width=ww,
         window_center=wl,
         workspace_id=workspace_id,
     )
+    response.headers.update(_montage_headers(series, sliceIndex))
+    return result
 
 
 @router.get(
@@ -280,15 +347,19 @@ def get_montage_corner_info(
     summary="Resolve montage display configuration",
 )
 def get_montage_display_config(
+    response: Response,
     seriesId: str,
     petUnit: str | None = None,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> MontageDisplayConfigResponse:
-    return viewer_service.get_montage_display_config(
+    series = series_registry.get(seriesId, workspace_id=workspace_id)
+    result = viewer_service.get_montage_display_config(
         seriesId,
         pet_unit=petUnit,
         workspace_id=workspace_id,
     )
+    response.headers.update(_montage_headers(series))
+    return result
 
 
 @router.get(
@@ -313,29 +384,25 @@ def get_montage_tile(
     renderIntent: Literal["preview", "final"] = "final",
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> Response:
-    return Response(
-        content=series_registry.get_montage_tile_webp(
-            seriesId,
-            sliceIndex,
-            size=size,
-            window_width=ww,
-            window_center=wl,
-            pseudocolor_preset=pseudocolorPreset,
-            pet_unit=petUnit,
-            zoom=zoom,
-            offset_x=offsetX,
-            offset_y=offsetY,
-            rotation_degrees=rotationDegrees,
-            hor_flip=horFlip,
-            ver_flip=verFlip,
-            render_intent=renderIntent,
-            workspace_id=workspace_id,
-        ),
-        media_type="image/webp",
-        headers={
-            "Cache-Control": "no-store" if renderIntent == "preview" else "private, max-age=300"
-        },
+    series = series_registry.get(seriesId, workspace_id=workspace_id)
+    content = series_registry.get_montage_tile_webp(
+        seriesId,
+        sliceIndex,
+        size=size,
+        window_width=ww,
+        window_center=wl,
+        pseudocolor_preset=pseudocolorPreset,
+        pet_unit=petUnit,
+        zoom=zoom,
+        offset_x=offsetX,
+        offset_y=offsetY,
+        rotation_degrees=rotationDegrees,
+        hor_flip=horFlip,
+        ver_flip=verFlip,
+        render_intent=renderIntent,
+        workspace_id=workspace_id,
     )
+    return Response(content=content, media_type="image/webp", headers=_montage_headers(series, sliceIndex))
 
 
 @router.post(
@@ -404,6 +471,20 @@ def get_four_d_preview(
 
 
 @router.post(
+    "/slice-identity",
+    response_model=SliceIdentityResponse,
+    summary="Verify a key slice against the registered image order",
+)
+def get_slice_identity(
+    payload: SliceIdentityRequest,
+    response: Response,
+    workspace_id: str = Depends(get_request_workspace_id),
+) -> SliceIdentityResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return resolve_slice_identity(payload, workspace_id)
+
+
+@router.post(
     "/tags",
     response_model=DicomTagsResponse,
     summary="Read DICOM tags",
@@ -444,6 +525,7 @@ def deidentify_dicom_series(
         media_type=artifact.media_type,
         headers=_dicom_artifact_headers(
             artifact_kind=artifact.artifact_kind,
+            data_version=artifact.data_version,
             fallback_file_name="dicom-metadata-copy.zip",
             file_name=artifact.file_name,
             modified_count=artifact.modified_count,
@@ -506,6 +588,7 @@ def get_deidentify_dicom_series_job_artifact(
         filename=artifact.file_name,
         headers=_dicom_artifact_headers(
             artifact_kind=artifact.artifact_kind,
+            data_version=artifact.data_version,
             fallback_file_name="dicom-metadata-copy.zip",
             file_name=artifact.file_name,
             modified_count=artifact.modified_count,
@@ -544,6 +627,7 @@ def modify_dicom_tag(
         media_type=artifact.media_type,
         headers=_dicom_tag_artifact_headers(
             artifact_kind=artifact.artifact_kind,
+            data_version=artifact.data_version,
             file_name=artifact.file_name,
             keyword=artifact.keyword,
             modified_count=artifact.modified_count,
@@ -610,6 +694,7 @@ def get_modify_dicom_tag_job_artifact(
         filename=artifact.file_name,
         headers=_dicom_tag_artifact_headers(
             artifact_kind=artifact.artifact_kind,
+            data_version=artifact.data_version,
             file_name=artifact.file_name,
             keyword=artifact.keyword,
             modified_count=artifact.modified_count,

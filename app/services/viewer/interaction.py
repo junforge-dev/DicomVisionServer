@@ -7,14 +7,17 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from app.models.measurement import MeasurementMetrics
+from app.services.drawing_source import current_drawing, source_version
 from app.schemas.ramp import RampRequest, RampResponse, RampSourceRequest, RampSourceResponse, RampReferenceRequest, RampReferenceResponse
 from app.services.ramp_reference import reference_png
 from app.schemas.view import QaStackSliceIdentity
-from app.services.qa_source import qa_source_fingerprint
+from app.services.qa_source import qa_source_proofs
+from app.services.pet_sampling import valid_hover
 from app.services.ramp_qa import measure_ramp
 from app.services.measurement_geometry import freeform_pixel_boundary
 from app.services.mr_display import is_mr, scalar_unit
 from app.services.series_references import current_presentation_states
+from app.services.view_reanchor import refresh_mpr_cursor
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -37,6 +40,7 @@ class ViewerInteractionMixin:
         self,
         view: ViewRecord,
         series: SeriesRecord | None,
+        *, fast_preview: bool = False,
     ) -> tuple[str, str]:
         group = view.view_group
         is_mpr = self._is_mpr_view_type(view.view_type)
@@ -50,17 +54,36 @@ class ViewerInteractionMixin:
             # COR/SAG are planes through the shared cursor, not stack instance indices.
             viewport = self._resolve_mpr_viewport(view)
             indices = (view.mpr_axial_index, view.mpr_coronal_index, view.mpr_sagittal_index)
-            plane = (viewport, indices, self._get_mpr_revision(group), getattr(group, "mpr_sampling_revision", None))
+            mip = view.mpr_mip
+            slab = mip.viewports.get(viewport)
+            plane = (viewport, indices, self._get_mpr_revision(group), getattr(group, "mpr_sampling_revision", None),
+                     mip.enabled, mip.algorithm, slab.thickness if slab else None, view.mpr_segmentation.client_revision)
         elif is_fusion:
-            plane = (view.fusion_pane_role, group.fusion_axial_index, group.fusion_revision, group.fusion_pet_unit)
+            plane = (view.fusion_pane_role, group.fusion_axial_index, group.fusion_revision, group.fusion_pet_unit,
+                     self._fusion_registration_visual_key(group.fusion_registration),
+                     group.fusion_alpha, group.fusion_ct_pseudocolor_preset, group.fusion_pet_pseudocolor_preset,
+                     group.fusion_pet_pane_pseudocolor_preset, group.fusion_mip_pseudocolor_preset,
+                     group.fusion_pet_window.window_width, group.fusion_pet_window.window_center)
+        elif self._is_3d_view_type(view.view_type):
+            plane = (view.rotation_quaternion, view.render_3d_mode, view.volume_preset, view.volume_remove_bed,
+                     view.volume_clip_mode, view.volume_clip_points, view.volume_clip_rotation_quaternion,
+                     view.volume_render_config, view.surface_render_config, view.pet_unit)
+            if view.transform.volume_clip_projection is not None:
+                plane = (*plane, view.transform.volume_clip_projection)
         else:
             plane = (view.current_index, view.pet_unit)
 
         # Hover coordinates are normalized to the presented canvas. A pan, flip,
         # fit, or resize can change the source pixel under the same pointer.
-        identity = (view.view_id, view.view_type, data_version, plane, view.width, view.height,
+        # Live exports also bind the display choices, including same-plane window changes.
+        identity = (view.view_id, view.series_id, view.secondary_series_id, view.view_type, data_version, plane,
+                    view.window_width, view.window_center, view.prefer_voi_lut, view.pseudocolor_preset,
+                    view.width, view.height,
                     view.zoom, view.offset_x, view.offset_y, view.rotation_degrees,
                     view.hor_flip, view.ver_flip, getattr(view, "phase_index", None))
+        if fast_preview:
+            # Preview interpolation and extent can differ even at equal bitmap dimensions.
+            identity = (*identity, "preview")
         frame_id = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
         return frame_id, data_version
 
@@ -85,6 +108,8 @@ class ViewerInteractionMixin:
         stale = bool((payload.frame_id and payload.frame_id != frame_id)
                      or (payload.data_version and payload.data_version != data_version))
         row, col, pixel_value, value_label, value_unit = 0, 0, None, None, None
+        if self._is_fusion_view_type(view.view_type):
+            stale = stale or view.fusion_drawing_frame is None or view.fusion_drawing_frame.frame_id != frame_id
         if not stale:
             row, col, pixel_value, value_label, value_unit = self._resolve_hover_sample_for_workspace(
                 view, payload.x, payload.y, workspace_id=workspace_id)
@@ -159,6 +184,8 @@ class ViewerInteractionMixin:
                 continue
             source_view = views[0]
             series = compat.series_registry.get(source_view.series_id, workspace_id=workspace_id)
+            # A state-only event can reach the client before the first image.
+            refresh_mpr_cursor(self, source_view, series)
             volume = self._get_series_volume(series)
             for view in views:
                 ensure_view_size(view)
@@ -366,8 +393,9 @@ class ViewerInteractionMixin:
             raise HTTPException(409, "The ramp source is unavailable; reload the series.") from exc
         ds = cached.dataset
         identity = (("SOPInstanceUID", target.sop_instance_uid), ("SeriesInstanceUID", series.series_instance_uid),
-                    ("StudyInstanceUID", series.study_instance_uid), ("PatientID", series.patient_id))
-        if any(value and str(ds.get(tag, "")).strip() != value for tag, value in identity):
+                    ("StudyInstanceUID", series.study_instance_uid))
+        if (any(value and str(ds.get(tag, "")).strip() != value for tag, value in identity)
+                or not series.matches_source_patient(ds)):
             raise HTTPException(409, "The requested ramp source no longer matches this view.")
         spacing = self._get_stack_spacing_xy(ds)
         pixels = cached.source_pixels
@@ -376,10 +404,11 @@ class ViewerInteractionMixin:
             raise HTTPException(status_code=422, detail="Wire-ramp QA needs monochrome pixels with valid patient PixelSpacing.")
         if hasattr(ds, "PixelPaddingValue"):
             pixels = cached.numeric_pixels()
-        if cached.ramp_source_fingerprint is None:
+        if cached.ramp_source_proofs is None:
             domain = f"ramp-source-v1:{ds.PhotometricInterpretation}:{scalar_unit(ds)}:{getattr(ds, 'Units', '')}"
-            cached.ramp_source_fingerprint = qa_source_fingerprint(ds, pixels, spacing, domain=domain)
-        return pixels, RampSourceResponse(sourceSlice=target, fingerprint=cached.ramp_source_fingerprint,
+            cached.ramp_source_proofs = qa_source_proofs(ds, pixels, spacing, domain=domain)
+        fingerprint, legacy = cached.ramp_source_proofs
+        return pixels, RampSourceResponse(sourceSlice=target, fingerprint=fingerprint, legacyFingerprint=legacy,
                                           width=pixels.shape[1], height=pixels.shape[0], spacingXyMm=spacing), cached
 
     def identify_qa_ramp(self, payload: RampSourceRequest, workspace_id: str) -> RampSourceResponse:
@@ -392,7 +421,8 @@ class ViewerInteractionMixin:
         window = payload.window
         png = reference_png(pixels, window.ww if window else cached.window_width,
                             window.wl if window else cached.window_center,
-                            cached.dataset.PhotometricInterpretation == "MONOCHROME1", payload.preset)
+                            cached.dataset.PhotometricInterpretation == "MONOCHROME1", payload.preset,
+                            dataset=cached.dataset, voi_lut=None if window else cached.voi_lut)
         return RampReferenceResponse(**source.model_dump(by_alias=True), png=png)
 
     def analyze_qa_ramp(self, payload: RampRequest, workspace_id: str) -> RampResponse:
@@ -435,6 +465,8 @@ class ViewerInteractionMixin:
             instance = series.instances[sample_view.current_index]
             if instance.sop_instance_uid:
                 dataset = compat.dicom_cache.get_registered(instance).dataset
+                if not series.matches_source_patient(dataset):
+                    raise HTTPException(409, "The requested QA source no longer matches this view.")
         return self._water_phantom_qa_service.analyze(payload, sample_view, source_dataset=dataset)
 
     def _resolve_hover_row_col(self, view: ViewRecord, normalized_x: float, normalized_y: float) -> tuple[int, int]:
@@ -488,6 +520,11 @@ class ViewerInteractionMixin:
         if row < 1 or col < 1:
             return (0, 0, None, value_label, value_unit)
 
+        if value_label in {"PET", "PET MIP"}:
+            frame = view.fusion_drawing_frame
+            if not valid_hover(source_pixels, image_transform, frame.pet_sampling_bounds if frame else None,
+                               canvas_width, canvas_height, normalized_x, normalized_y, row, col):
+                return (row, col, None, value_label, value_unit)
         sample = np.asarray(source_pixels)[row - 1, col - 1]
         if np.ndim(sample) != 0:
             return (row, col, None, value_label, value_unit)
@@ -502,6 +539,9 @@ class ViewerInteractionMixin:
         view: ViewRecord,
         workspace_id: str | None = None,
     ) -> tuple[np.ndarray, Any | None, str, str, str | None]:
+        if self._is_fusion_view_type(view.view_type):
+            frame = self._require_fusion_drawing_frame(view)
+            return frame.pixels, None, frame.label, frame.label, frame.unit
         series = compat.series_registry.get(view.series_id, workspace_id=workspace_id)
         modality = str(series.modality or "").strip().upper()
         instance_index = max(0, min(int(view.current_index), len(series.instances) - 1)) if series.instances else 0
@@ -554,6 +594,11 @@ class ViewerInteractionMixin:
     ) -> tuple[int, int, Any, int, int]:
         """Prepare the source-image dimensions and inverse transform used for hover lookup."""
 
+        if self._is_fusion_view_type(view.view_type):
+            frame = self._require_fusion_drawing_frame(view)
+            height, width = frame.pixels.shape
+            return width, height, frame.transform, view.width or 0, view.height or 0
+
         image_width, image_height = source_dimensions or self._get_hover_source_dimensions(
             view,
             workspace_id=workspace_id,
@@ -574,16 +619,14 @@ class ViewerInteractionMixin:
             pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(
                 self._get_stack_spacing_xy(cached.dataset if cached is not None else None)
             )
-        # MPR projects measurement handles with the full viewport, not its encoded preview size.
-        mapping_view = view if self._is_mpr_view_type(view.view_type) else self._build_render_plan_for_shape(
-            view, image_height, image_width, pixel_aspect_x=pixel_aspect_x, pixel_aspect_y=pixel_aspect_y,
-        ).render_view
+        # Settled Stack/PET and MPR frames use the full viewport. Reconstructing
+        # the rounded fast-preview dimensions here shifts fractional coordinates.
         image_transform = compat.viewport_transformer.build_image_to_canvas_transform(
             image_width=image_width,
             image_height=image_height,
-            canvas_width=mapping_view.width or 0,
-            canvas_height=mapping_view.height or 0,
-            view=mapping_view,
+            canvas_width=view.width or 0,
+            canvas_height=view.height or 0,
+            view=view,
             pixel_aspect_x=pixel_aspect_x,
             pixel_aspect_y=pixel_aspect_y,
         )
@@ -591,8 +634,8 @@ class ViewerInteractionMixin:
             image_width,
             image_height,
             image_transform,
-            mapping_view.width or 0,
-            mapping_view.height or 0,
+            view.width or 0,
+            view.height or 0,
         )
 
     def _get_hover_source_dimensions(self, view: ViewRecord, workspace_id: str | None = None) -> tuple[int, int]:
@@ -634,10 +677,19 @@ class ViewerInteractionMixin:
         source_point = affine_matrix @ np.asarray([canvas_x, canvas_y], dtype=np.float64) + offset
         return MeasurementPoint(x=float(source_point[0]), y=float(source_point[1]))
 
+    @staticmethod
+    def _require_fusion_drawing_frame(view):
+        if view.fusion_drawing_frame is None:
+            raise HTTPException(409, "Wait for a complete fusion image before drawing.")
+        return view.fusion_drawing_frame
+
     def _resolve_measurement_source_context(
         self,
         view: ViewRecord,
     ) -> tuple[np.ndarray, tuple[float, float] | None, MeasurementSliceContext]:
+        if self._is_fusion_view_type(view.view_type):
+            frame = self._require_fusion_drawing_frame(view)
+            return frame.pixels, frame.spacing_xy, frame.context
         if self._is_mpr_view_type(view.view_type):
             series = compat.series_registry.get(view.series_id)
             volume = self._get_series_volume(series)
@@ -654,7 +706,7 @@ class ViewerInteractionMixin:
             return (
                 plane_pixels,
                 spacing,
-                MeasurementSliceContext(kind="mpr", slice_index=current_index),
+                MeasurementSliceContext(kind="mpr", slice_index=current_index, source_version=source_version(self, series)),
             )
 
         series = compat.series_registry.get(view.series_id)
@@ -677,10 +729,15 @@ class ViewerInteractionMixin:
         return (
             source_pixels,
             self._get_stack_spacing_xy(cached.dataset),
-            MeasurementSliceContext(kind="stack", slice_index=view.current_index, sop_instance_uid=instance.sop_instance_uid),
+            MeasurementSliceContext(
+                kind="stack", slice_index=view.current_index, sop_instance_uid=instance.sop_instance_uid,
+                source_version=source_version(self, series), instance_digest=getattr(instance, "content_digest", None),
+            ),
         )
 
     def _resolve_measurement_intensity_unit(self, view: ViewRecord) -> str | None:
+        if self._is_fusion_view_type(view.view_type):
+            return self._require_fusion_drawing_frame(view).unit
         try:
             series = compat.series_registry.get(view.series_id)
         except Exception:
@@ -873,6 +930,23 @@ class ViewerInteractionMixin:
                 return previous.freeform_mode
         return payload.freeform_mode or "smooth"
 
+    @staticmethod
+    def _drawing_metrics(view, tool_type, points, pixels, spacing_xy, *, intensity_unit, freeform_mode):
+        metrics, labels = build_measurement_metrics(
+            tool_type, points, pixels, spacing_xy, intensity_unit=intensity_unit, freeform_mode=freeform_mode,
+        )
+        frame = getattr(view, "fusion_drawing_frame", None)
+        if frame is not None and tool_type in {"rect", "ellipse", "freeform"}:
+            if frame.ct_pixels is not None:
+                _, ct = build_measurement_metrics(
+                    tool_type, points, frame.ct_pixels, spacing_xy, intensity_unit=frame.ct_unit, freeform_mode=freeform_mode,
+                )
+                # Keep the shared geometry once, followed by both groups of statistics.
+                labels = (*labels[:2], frame.label, *labels[2:], "CT", *ct[2:])
+            elif frame.label == "PET MIP":
+                labels = (frame.label, *labels)
+        return metrics, labels
+
     def _build_measurement_preview(self, view: ViewRecord, payload: ViewOperationRequest) -> dict[str, object] | None:
         tool_type = self._resolve_measurement_tool_type(payload)
         if tool_type is None or not payload.points:
@@ -919,8 +993,8 @@ class ViewerInteractionMixin:
                 label_lines=(ALIGNMENT_SPACING_UNAVAILABLE_LABEL,),
             )
 
-        metrics, label_lines = build_measurement_metrics(
-            tool_type,
+        metrics, label_lines = self._drawing_metrics(
+            view, tool_type,
             image_points,
             source_pixels,
             spacing_xy,
@@ -960,8 +1034,8 @@ class ViewerInteractionMixin:
         if self._is_alignment_measurement(tool_type) and not self._has_alignment_physical_context(view, spacing_xy):
             metrics, label_lines = self._build_alignment_spacing_unavailable_metrics()
         else:
-            metrics, label_lines = build_measurement_metrics(
-                tool_type,
+            metrics, label_lines = self._drawing_metrics(
+                view, tool_type,
                 image_points,
                 source_pixels,
                 spacing_xy,
@@ -1066,13 +1140,9 @@ class ViewerInteractionMixin:
         slice_context: MeasurementSliceContext,
         slice_index: int | None,
     ) -> MeasurementSliceContext:
-        if slice_index is None:
+        if slice_index is None or slice_context.kind == "fusion":
             return slice_context
-        return MeasurementSliceContext(
-            kind=slice_context.kind,
-            slice_index=max(0, int(slice_index)),
-            sop_instance_uid=slice_context.sop_instance_uid,
-        )
+        return replace(slice_context, slice_index=max(0, int(slice_index)))
 
     def _handle_annotation(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
         tool_type = self._resolve_annotation_tool_type(payload)
@@ -1134,13 +1204,41 @@ class ViewerInteractionMixin:
         view.is_initialized = True
         return True
 
-    def _build_visible_measurements(self, view: ViewRecord) -> tuple[MeasurementRecord, ...]:
+    @staticmethod
+    def _on_current_fusion_grid(record, context: MeasurementSliceContext):
+        old_x, old_y = record.slice_context.fusion_ct_padding_xy
+        x, y = context.fusion_ct_padding_xy
+        if (x, y) == (old_x, old_y):
+            return record
+
+        # Always project from the saved points. Successive resizes must not
+        # accumulate a shift or change the coordinates used by another render.
+        def shifted(point):
+            return MeasurementPoint(point.x + (x - old_x), point.y + (y - old_y))
+
+        points = tuple(shifted(point) for point in record.points)
+        if isinstance(record, MeasurementRecord):
+            return replace(record, points=points, label_anchor=shifted(record.label_anchor))
+        return replace(record, points=points)
+
+    def _build_visible_measurements(
+        self, view: ViewRecord, series: SeriesRecord | None = None,
+    ) -> tuple[MeasurementRecord, ...]:
         if not view.measurements:
             return ()
 
         current_slice = self._resolve_current_measurement_slice_index(view)
         visible: list[MeasurementRecord] = []
-        for measurement in view.measurements:
+        for record in view.measurements:
+            measurement = current_drawing(self, view, record, series)
+            if measurement is None:
+                continue
+            if measurement.slice_context.kind == "fusion":
+                frame = self._require_fusion_drawing_frame(view)
+                if frame.matches(measurement.slice_context, measurement.scope):
+                    projected = self._on_current_fusion_grid(measurement, frame.context)
+                    visible.append(self._with_current_series_measurement_metrics(view, projected))
+                continue
             if measurement.slice_context.kind == "stack":
                 if not self._is_mpr_view_type(view.view_type) and (
                     measurement.scope == "series" or measurement.slice_context.slice_index == current_slice
@@ -1152,8 +1250,8 @@ class ViewerInteractionMixin:
             ):
                 try:
                     projected = self._project_mpr_measurement_to_current_plane(view, measurement)
-                except Exception:
-                    logger.debug("Failed to reproject MPR measurement", exc_info=True)
+                except Exception as exc:
+                    logger.debug("Failed to reproject MPR measurement error_type=%s", type(exc).__name__)
                     projected = measurement
                 visible.append(self._with_current_series_measurement_metrics(view, projected))
         return tuple(visible)
@@ -1163,7 +1261,7 @@ class ViewerInteractionMixin:
         view: ViewRecord,
         measurement: MeasurementRecord,
     ) -> MeasurementRecord:
-        if measurement.scope != "series":
+        if measurement.scope != "series" and measurement.slice_context.kind != "fusion":
             return measurement
 
         try:
@@ -1171,26 +1269,28 @@ class ViewerInteractionMixin:
             if self._is_alignment_measurement(measurement.tool_type) and not self._has_alignment_physical_context(view, spacing_xy):
                 metrics, label_lines = self._build_alignment_spacing_unavailable_metrics()
             else:
-                metrics, label_lines = build_measurement_metrics(
-                    measurement.tool_type,
+                metrics, label_lines = self._drawing_metrics(
+                    view, measurement.tool_type,
                     measurement.points,
                     source_pixels,
                     spacing_xy,
                     freeform_mode=measurement.freeform_mode,
                     intensity_unit=self._resolve_measurement_intensity_unit(view),
                 )
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Failed to refresh series-scope measurement metrics for current slice",
-                exc_info=True,
+                "Failed to refresh series-scope measurement metrics for current slice error_type=%s",
+                type(exc).__name__,
             )
+            if measurement.slice_context.kind == "fusion":
+                raise HTTPException(409, "Unable to confirm the fusion ROI on this image.") from exc
             return measurement
 
         return replace(
             measurement,
             metrics=metrics,
             label_lines=label_lines,
-            slice_context=MeasurementSliceContext(
+            slice_context=current_context if current_context.kind == "fusion" else MeasurementSliceContext(
                 kind=measurement.slice_context.kind,
                 slice_index=current_context.slice_index,
                 sop_instance_uid=(
@@ -1201,13 +1301,23 @@ class ViewerInteractionMixin:
             ),
         )
 
-    def _build_visible_annotations(self, view: ViewRecord) -> tuple[AnnotationRecord, ...]:
+    def _build_visible_annotations(
+        self, view: ViewRecord, series: SeriesRecord | None = None,
+    ) -> tuple[AnnotationRecord, ...]:
         if not view.annotations:
             return ()
 
         current_slice = self._resolve_current_measurement_slice_index(view)
         visible: list[AnnotationRecord] = []
-        for annotation in view.annotations:
+        for record in view.annotations:
+            annotation = current_drawing(self, view, record, series)
+            if annotation is None:
+                continue
+            if annotation.slice_context.kind == "fusion":
+                frame = self._require_fusion_drawing_frame(view)
+                if frame.matches(annotation.slice_context, annotation.scope):
+                    visible.append(self._on_current_fusion_grid(annotation, frame.context))
+                continue
             if annotation.slice_context.kind == "stack":
                 if not self._is_mpr_view_type(view.view_type) and (
                     annotation.scope == "series" or annotation.slice_context.slice_index == current_slice
@@ -1333,6 +1443,8 @@ class ViewerInteractionMixin:
         ]
 
     def _resolve_current_measurement_slice_index(self, view: ViewRecord) -> int:
+        if self._is_fusion_view_type(view.view_type):
+            return self._require_fusion_drawing_frame(view).context.slice_index
         if not self._is_mpr_view_type(view.view_type):
             return int(view.current_index)
         target_viewport = self._resolve_mpr_viewport(view)

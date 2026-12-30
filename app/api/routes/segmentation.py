@@ -19,6 +19,7 @@ from app.services.segmentation.editing import execute
 from app.schemas.segmentation import MaskArchiveExportRequest, MaskArchiveImportResponse
 from app.services.segmentation.archive import export_archive, import_archive
 from app.services.segmentation.mask_archive import MAX_ARCHIVE_BYTES
+from app.services.workspace_activity import workspace_activity_service
 from app.schemas.segmentation import MaskStatsStatusResponse
 from app.services.segmentation.editing import request_statistics, request_radiomics, request_nodules
 from app.schemas.segmentation import NoduleDetectionReport, NoduleDetectionRequest, RadiomicsReport
@@ -173,6 +174,7 @@ def _bounded_archive_request(request, exporting):
 
 async def _archive_operation(request, function, *args):
     future = _archive_worker.submit(_call, function, request.app, request.state.archive_access, *args)
+    workspace_activity_service.protect(request.state.archive_access.workspace_id, future)
     request.state.archive_work = future
     return await asyncio.wrap_future(future)
 

@@ -178,3 +178,28 @@ class VolumeHeader(BaseModel):
     quantitative_full_res_required: bool = Field(alias="quantitativeFullResRequired")
 
     model_config = {"populate_by_name": True}
+
+
+class MprLocatorColor(BaseModel):
+    model_config = {"extra": "forbid"}
+    id: str = Field(min_length=1, max_length=128)
+    kind: Literal["box", "sphere"]
+    color: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class MprLocatorRequest(BaseModel):
+    """A display-only projection tied to two existing views and one committed 3D frame."""
+    model_config = {"extra": "forbid", "populate_by_name": True}
+    view_id: str = Field(alias="viewId", min_length=1, max_length=128)
+    mpr_view_id: str = Field(alias="mprViewId", min_length=1, max_length=128)
+    frame_id: str = Field(alias="frameId", min_length=1, max_length=256)
+    data_version: str = Field(alias="dataVersion", min_length=1, max_length=256)
+    volume_clip_token: str = Field(alias="volumeClipToken", min_length=1, max_length=128)
+    expected_mpr_revision: int = Field(alias="expectedMprRevision", ge=0, strict=True)
+    client_revision: int = Field(alias="clientRevision", ge=0, strict=True)
+    palette: list[MprLocatorColor] | None = Field(default=None, max_length=512)
+    opacity: FiniteFloat | None = Field(default=None, ge=0, le=1)
+
+
+class MprLocatorResponse(MprLocatorRequest):
+    png: str

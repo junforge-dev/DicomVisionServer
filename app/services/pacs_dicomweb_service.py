@@ -6,16 +6,15 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import pydicom
 from PIL import Image, ImageOps
-from isotome_pacs.client import PacsError
+from isotome_pacs.client import HTJ2K_LOSSLESS_ACCEPT, PacsError, validate_instance
 from isotome_pacs.dicomweb import (
     DICOMWEB_ACCEPT_HEADER,
     DICOMWEB_DICOM_ACCEPT_HEADER,
     DICOMWEB_RENDERED_ACCEPT_HEADER,
-    TAG_SOP_INSTANCE_UID,
     build_series_query_params,
     build_study_query_params,
-    dicom_json_value,
     extract_dicom_multipart_payload,
     instance_resource_path,
     join_dicomweb_url,
@@ -25,6 +24,9 @@ from isotome_pacs.dicomweb import (
     summarize_series_preview_records,
 )
 
+from app.services.pacs_selection import (
+    PacsSelection, PacsSelectionError, checked_query_uids, checked_series, checked_studies, patient_fields,
+)
 from app.schemas.pacs import (
     PacsDicomwebProfile,
     PacsDicomwebTestResponse,
@@ -47,13 +49,32 @@ class PacsDicomwebError(RuntimeError):
         self.status_code = status_code
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+def _service_url(base_url: str, path: str, resource: str) -> str:
+    try:
+        base = httpx.URL(base_url.strip())
+        service = httpx.URL(path.strip())
+        if base.scheme not in {"http", "https"} or not base.host:
+            raise ValueError
+        if any(u.userinfo or u.query or u.fragment for u in (base, service)):
+            raise ValueError
+        if (service.scheme or service.host) and _origin(service) != _origin(base):
+            raise ValueError
+        return join_dicomweb_url(base_url, path, resource)
+    except (ValueError, httpx.InvalidURL):
+        raise PacsDicomwebError("Invalid DICOMweb address or service path.") from None
+
+
 class PacsDicomwebService:
     def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
         self._transport = transport
 
     def test_connection(self, profile: PacsDicomwebProfile) -> PacsDicomwebTestResponse:
         try:
-            url = join_dicomweb_url(profile.base_url, profile.qido_path, "studies")
+            url = _service_url(profile.base_url, profile.qido_path, "studies")
             response = self._get(profile, url, params={"limit": "1"})
             if 200 <= response.status_code < 300:
                 return PacsDicomwebTestResponse(
@@ -80,9 +101,15 @@ class PacsDicomwebService:
             study_date_from=payload.study_date_from,
             study_date_to=payload.study_date_to,
         )
-        url = join_dicomweb_url(payload.profile.base_url, payload.profile.qido_path, "studies")
-        records = self._get_dicom_json(payload.profile, url, params=params)
-        return PacsQidoStudyQueryResponse(items=[PacsStudyItem(**parse_study_record(record)) for record in records])
+        url = _service_url(payload.profile.base_url, payload.profile.qido_path, "studies")
+        records = self._get_dicom_json(payload.profile, url, params={
+            **params,
+            "includefield": ["IssuerOfPatientID", "TypeOfPatientID", "IssuerOfPatientIDQualifiersSequence"],
+        })
+        for row in records:
+            checked_query_uids(row)
+        items = [PacsStudyItem(**(parse_study_record(row) | patient_fields(row))) for row in records]
+        return PacsQidoStudyQueryResponse(items=checked_studies(items))
 
     def query_series(self, payload: PacsQidoSeriesQueryRequest) -> PacsQidoSeriesQueryResponse:
         params = build_series_query_params(
@@ -94,20 +121,20 @@ class PacsDicomwebService:
             body_part_examined=payload.body_part_examined,
         )
         study_uid = quote(payload.study_instance_uid, safe="")
-        url = join_dicomweb_url(payload.profile.base_url, payload.profile.qido_path, f"studies/{study_uid}/series")
+        url = _service_url(payload.profile.base_url, payload.profile.qido_path, f"studies/{study_uid}/series")
         records = self._get_dicom_json(payload.profile, url, params=params)
-        return PacsQidoSeriesQueryResponse(
-            items=[PacsSeriesItem(**parse_series_record(record, payload.study_instance_uid)) for record in records]
-        )
+        for row in records:
+            checked_query_uids(row, payload.study_instance_uid)
+        items = [PacsSeriesItem(**parse_series_record(row, payload.study_instance_uid), **patient_fields(row))
+                 for row in records]
+        return PacsQidoSeriesQueryResponse(items=checked_series(items, payload))
 
     def preview_series(self, payload: PacsSeriesPreviewRequest) -> PacsSeriesPreviewResponse:
-        records = self.query_instance_records(
-            payload.profile,
-            study_instance_uid=payload.study_instance_uid,
-            series_instance_uid=payload.series_instance_uid,
+        selection = PacsSelection(payload)
+        records, uids = self._query_instances(
+            payload.profile, payload.study_instance_uid, payload.series_instance_uid, selection,
         )
-        first_record = records[0] if records else {}
-        sop_instance_uid = dicom_json_value(first_record, TAG_SOP_INSTANCE_UID)
+        sop_instance_uid = uids[0] if uids else None
         metadata_record: dict[str, Any] = {}
         if sop_instance_uid:
             try:
@@ -119,6 +146,8 @@ class PacsDicomwebService:
                 )
             except PacsDicomwebError:
                 metadata_record = {}
+            selection.check_json(metadata_record, payload.study_instance_uid, payload.series_instance_uid,
+                                 sop_instance_uid)
 
         summary = summarize_series_preview_records(records, first_instance_metadata=metadata_record)
         thumbnail_src: str | None = None
@@ -126,12 +155,16 @@ class PacsDicomwebService:
 
         if payload.thumbnail and sop_instance_uid:
             try:
-                media_type, content = self.render_instance_thumbnail(
-                    payload.profile,
-                    study_instance_uid=payload.study_instance_uid,
-                    series_instance_uid=payload.series_instance_uid,
-                    sop_instance_uid=sop_instance_uid,
-                )
+                ids = dict(study_instance_uid=payload.study_instance_uid,
+                           series_instance_uid=payload.series_instance_uid, sop_instance_uid=sop_instance_uid)
+                if selection.identity.model_dump(exclude_none=True):
+                    # A rendered JPEG has no DICOM IDs to compare with the requested patient.
+                    source = self.download_instance(payload.profile, **ids)
+                    ds = pydicom.dcmread(io.BytesIO(source), stop_before_pixels=True)
+                    selection.check_header(ds)
+                    media_type, content = "image/png", self._render_dicom_thumbnail(source)
+                else:
+                    media_type, content = self.render_instance_thumbnail(payload.profile, **ids)
                 if content:
                     encoded = base64.b64encode(content).decode("ascii")
                     thumbnail_src = f"data:{media_type};base64,{encoded}"
@@ -160,13 +193,10 @@ class PacsDicomwebService:
         *,
         study_instance_uid: str,
         series_instance_uid: str,
+        selection: PacsSelection | None = None,
     ) -> list[str]:
-        records = self.query_instance_records(
-            profile,
-            study_instance_uid=study_instance_uid,
-            series_instance_uid=series_instance_uid,
-        )
-        return [uid for record in records if (uid := dicom_json_value(record, TAG_SOP_INSTANCE_UID))]
+        _, uids = self._query_instances(profile, study_instance_uid, series_instance_uid, selection or PacsSelection())
+        return uids
 
     def query_instance_records(
         self,
@@ -175,9 +205,38 @@ class PacsDicomwebService:
         study_instance_uid: str,
         series_instance_uid: str,
     ) -> list[dict[str, Any]]:
-        path = instance_resource_path(study_instance_uid, series_instance_uid)
-        url = join_dicomweb_url(profile.base_url, profile.qido_path, path)
-        return self._get_dicom_json(profile, url, params={})
+        records, _ = self._query_instances(profile, study_instance_uid, series_instance_uid, PacsSelection())
+        return records
+
+    def _query_instances(
+        self, profile: PacsDicomwebProfile, study: str, series: str, selection: PacsSelection,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        path = instance_resource_path(study, series)
+        url = _service_url(profile.base_url, profile.qido_path, path)
+        records, uids, seen = [], [], set()
+        expected = selection.expected_count
+        while True:
+            # Use the original endpoint for every page. Never send credentials
+            # to a server-provided Link URL. Older servers can omit paging hints.
+            params = {"offset": str(len(records))} if records else {}
+            response = self._get(profile, url, params=params)
+            page = self._read_dicom_json(response)
+            page_uids = selection.check_instances(page, study, series)
+            if (records and not page) or seen.intersection(page_uids):
+                raise PacsSelectionError
+            seen.update(page_uids)
+            records.extend(page)
+            uids.extend(page_uids)
+            if len(records) > 100_000 or (expected is not None and len(records) > expected):
+                raise PacsSelectionError
+            warning = response.headers.get("warning", "").lower()
+            more = "next" in response.links or (
+                "299" in warning and ("exceed" in warning or "additional results" in warning or "truncat" in warning)
+            )
+            if not more and (expected is None or len(records) == expected):
+                return records, uids
+            if not page or len(records) == expected:
+                raise PacsSelectionError
 
     def get_instance_metadata(
         self,
@@ -188,8 +247,10 @@ class PacsDicomwebService:
         sop_instance_uid: str,
     ) -> dict[str, Any]:
         path = f"{instance_resource_path(study_instance_uid, series_instance_uid, sop_instance_uid)}/metadata"
-        url = join_dicomweb_url(profile.base_url, profile.wado_path, path)
+        url = _service_url(profile.base_url, profile.wado_path, path)
         records = self._get_dicom_json(profile, url, params={})
+        if len(records) > 1:
+            raise PacsSelectionError
         return records[0] if records else {}
 
     def download_instance(
@@ -201,14 +262,26 @@ class PacsDicomwebService:
         sop_instance_uid: str,
     ) -> bytes:
         path = instance_resource_path(study_instance_uid, series_instance_uid, sop_instance_uid)
-        url = join_dicomweb_url(profile.base_url, profile.wado_path, path)
+        url = _service_url(profile.base_url, profile.wado_path, path)
         response = self._get(profile, url, params={}, accept_header=DICOMWEB_DICOM_ACCEPT_HEADER)
-        if not 200 <= response.status_code < 300:
+        retry = response.status_code == 406
+        if retry:
+            response = self._get(profile, url, params={}, accept_header=HTJ2K_LOSSLESS_ACCEPT)
+        # A partial representation must never enter the full-instance import path.
+        if response.status_code != 200:
             raise PacsDicomwebError(f"DICOMweb WADO returned HTTP {response.status_code}.", status_code=response.status_code)
         try:
-            return extract_dicom_multipart_payload(response.content, response.headers.get("content-type", ""))
+            data = extract_dicom_multipart_payload(response.content, response.headers.get("content-type", ""))
         except PacsError as exc:
             raise PacsDicomwebError(str(exc)) from exc
+        try:
+            validate_instance(io.BytesIO(data), study_instance_uid, series_instance_uid, sop_instance_uid,
+                              require_htj2k=retry)
+        except PacsError as exc:
+            if retry:
+                raise PacsDicomwebError("WADO did not return the requested lossless HTJ2K instance.") from exc
+            raise PacsDicomwebError("WADO did not return the requested instance.") from exc
+        return data
 
     def render_instance_thumbnail(
         self,
@@ -219,7 +292,7 @@ class PacsDicomwebService:
         sop_instance_uid: str,
     ) -> tuple[str, bytes]:
         path = f"{instance_resource_path(study_instance_uid, series_instance_uid, sop_instance_uid)}/rendered"
-        url = join_dicomweb_url(profile.base_url, profile.wado_path, path)
+        url = _service_url(profile.base_url, profile.wado_path, path)
         response = self._get(profile, url, params={}, accept_header=DICOMWEB_RENDERED_ACCEPT_HEADER)
         if not 200 <= response.status_code < 300:
             rendered_error = PacsDicomwebError(
@@ -262,12 +335,15 @@ class PacsDicomwebService:
         profile: PacsDicomwebProfile,
         url: str,
         *,
-        params: dict[str, str],
+        params: dict[str, str | list[str]],
     ) -> list[dict[str, Any]]:
-        response = self._get(profile, url, params=params)
+        return self._read_dicom_json(self._get(profile, url, params=params))
+
+    @staticmethod
+    def _read_dicom_json(response: httpx.Response) -> list[dict[str, Any]]:
         if response.status_code == 204:
             return []
-        if not 200 <= response.status_code < 300:
+        if response.status_code != 200:
             raise PacsDicomwebError(f"DICOMweb QIDO returned HTTP {response.status_code}.", status_code=response.status_code)
         try:
             payload = response.json()
@@ -275,34 +351,49 @@ class PacsDicomwebService:
             raise PacsDicomwebError("DICOMweb QIDO did not return valid JSON.", status_code=response.status_code) from exc
         if not isinstance(payload, list):
             raise PacsDicomwebError("DICOMweb QIDO response must be a JSON array.", status_code=response.status_code)
-        return [record for record in payload if isinstance(record, dict)]
+        if not all(isinstance(record, dict) for record in payload):
+            raise PacsSelectionError
+        return payload
 
     def _get(
         self,
         profile: PacsDicomwebProfile,
         url: str,
         *,
-        params: dict[str, str],
+        params: dict[str, str | list[str]],
         accept_header: str = DICOMWEB_ACCEPT_HEADER,
     ) -> httpx.Response:
         headers = {"Accept": accept_header}
-        if profile.auth_type == "bearer" and profile.bearer_token:
+        if profile.auth_type == "bearer":
+            if not (profile.bearer_token or "").strip():
+                raise PacsDicomwebError("DICOMweb bearer token is required.")
             headers["Authorization"] = f"Bearer {profile.bearer_token}"
         auth: httpx.Auth | None = None
         if profile.auth_type == "basic":
-            auth = httpx.BasicAuth(profile.username or "", profile.password or "")
+            if not (profile.username or "").strip():
+                raise PacsDicomwebError("DICOMweb username is required.")
+            auth = httpx.BasicAuth(profile.username, profile.password or "")
+
+        expected = _origin(httpx.URL(profile.base_url.strip()))
+
+        def verify_origin(request: httpx.Request) -> None:
+            # This hook runs before the initial request and each redirect.
+            if request.url.userinfo or _origin(request.url) != expected:
+                raise PacsDicomwebError("DICOMweb response redirected outside the configured server.")
+
         try:
             with httpx.Client(
                 headers=headers,
                 auth=auth,
                 timeout=profile.timeout_seconds,
                 follow_redirects=True,
+                event_hooks={"request": [verify_origin]},
                 trust_env=False,
                 transport=self._transport,
             ) as client:
                 return client.get(url, params=params)
-        except httpx.RequestError as exc:
-            raise PacsDicomwebError(f"DICOMweb request failed: {exc}") from exc
+        except (httpx.RequestError, httpx.InvalidURL, ValueError):
+            raise PacsDicomwebError("DICOMweb request failed.") from None
 
     @staticmethod
     def _render_dicom_thumbnail(content: bytes) -> bytes:

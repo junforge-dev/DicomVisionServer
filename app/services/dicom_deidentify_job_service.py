@@ -5,8 +5,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import os
-import stat
-import tempfile
 import threading
 from typing import Literal
 from urllib.parse import quote
@@ -14,69 +12,23 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app.core.logging import get_logger
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
+from app.services.workspace_activity import workspace_activity_service
+from app.services.dicom_source_guard import bind_job_source, publish_copy
 from app.schemas.dicom import DicomDeidentifyRequest, DicomTagModifyJobStatusResponse
 from app.services.dicom_deidentify_service import DicomDeidentifyArtifact, dicom_deidentify_service
 from app.services.dicom_job_utils import (
     delete_stale_temp_files,
+    detach_jobs,
     format_datetime,
     normalize_progress_counts,
+    prepare_job_spool,
     resolve_progress_percent,
     utc_now,
 )
 
 
 DicomDeidentifyJobState = Literal["pending", "running", "succeeded", "failed"]
-logger = get_logger(__name__)
-
-
-def _prepare_spool(path: Path, *, managed: bool) -> Path:
-    if os.name != "posix":
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return path
-
-    if not managed:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass  # Inspect the entry itself, not the destination of a link.
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        if info.st_uid != os.geteuid():
-            raise PermissionError("DICOM copy spool is not owned by the current user")
-        if managed and stat.S_IMODE(info.st_mode) != 0o700:
-            os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-    return path
-
-
-def _default_spool() -> Path | None:
-    name = "dicomvision-deidentify-jobs"
-    if os.name != "posix":
-        return _prepare_spool(Path(tempfile.gettempdir()) / name, managed=True)
-
-    uid = os.geteuid()
-    try:
-        parent = Path(tempfile.gettempdir()).resolve(strict=True)
-        # Later writes/cleanup use paths. Other users must not be able to
-        # replace an owned directory after the descriptor check (e.g. sticky /tmp).
-        for ancestor in (*reversed(parent.parents), parent):
-            info = ancestor.stat()
-            if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-                raise PermissionError("Untrusted temporary directory")
-        for candidate in (name, f"{name}-{uid}"):
-            try:
-                return _prepare_spool(parent / candidate, managed=True)
-            except OSError:
-                continue
-    except OSError:
-        pass
-    logger.warning("Private DICOM metadata copy spool unavailable; asynchronous copies disabled")
-    return None
 
 
 @dataclass(frozen=True)
@@ -87,6 +39,7 @@ class DicomDeidentifyJobArtifact:
     modified_count: int
     artifact_kind: Literal["zip"]
     series_folder: str
+    data_version: str | None = None
 
 
 @dataclass
@@ -95,6 +48,7 @@ class DicomDeidentifyJob:
     workspace_id: str
     status: DicomDeidentifyJobState
     created_at: datetime
+    data_version: str | None = None
     processed_count: int = 0
     total_count: int = 0
     completed_at: datetime | None = None
@@ -111,7 +65,7 @@ class DicomDeidentifyJobService:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dicom-deidentify")
         self._jobs: dict[str, DicomDeidentifyJob] = {}
         self._lock = threading.Lock()
-        self._temp_root = _default_spool() if temp_root is None else _prepare_spool(temp_root, managed=False)
+        self._temp_root = prepare_job_spool("dicomvision-deidentify-jobs", temp_root)
         self._delete_stale_temp_files()
 
     def create_job(
@@ -123,17 +77,21 @@ class DicomDeidentifyJobService:
             raise HTTPException(status_code=503, detail="Private DICOM metadata copy storage is unavailable")
         job_id = uuid4().hex
         normalized_workspace_id = normalize_workspace_id(workspace_id)
+        payload = bind_job_source(payload, normalized_workspace_id)
         job = DicomDeidentifyJob(
             job_id=job_id,
             workspace_id=normalized_workspace_id,
             status="pending",
             created_at=utc_now(),
+            data_version=payload.expected_data_version,
         )
         with self._lock:
+            workspace_activity_service.require_current_request(normalized_workspace_id)
             self._jobs[job_id] = job
             self._prune_locked()
 
-        self._executor.submit(self._run_job, job_id, normalized_workspace_id, payload)
+        future = self._executor.submit(self._run_job, job_id, normalized_workspace_id, payload)
+        workspace_activity_service.protect(normalized_workspace_id, future)
         return self.get_status(job_id, workspace_id=normalized_workspace_id)
 
     def get_status(
@@ -164,12 +122,12 @@ class DicomDeidentifyJobService:
             raise HTTPException(status_code=410, detail="DICOM de-identification artifact is no longer available")
         return artifact
 
-    def clear(self) -> None:
+    def clear(self, workspace_id: str | None = None) -> None:
         with self._lock:
-            artifacts = [job.artifact for job in self._jobs.values() if job.artifact is not None]
-            self._jobs.clear()
-        for artifact in artifacts:
-            self._delete_artifact(artifact)
+            jobs = detach_jobs(self._jobs, workspace_id)
+        for job in jobs:
+            if job.artifact is not None:
+                self._delete_artifact(job.artifact)
 
     def _run_job(self, job_id: str, workspace_id: str, payload: DicomDeidentifyRequest) -> None:
         if not self._mark_running(job_id):
@@ -185,15 +143,18 @@ class DicomDeidentifyJobService:
                 workspace_id=workspace_id,
             )
             stored_artifact = self._store_artifact(job_id, artifact)
+            try:
+                with publish_copy(payload, workspace_id, stored_artifact.data_version):
+                    self._mark_succeeded(job_id, stored_artifact)
+            except Exception:
+                self._delete_artifact(stored_artifact)
+                raise
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
             self._mark_failed(job_id, detail)
             return
         except Exception:
             self._mark_failed(job_id, "Could not create the DICOM metadata copy")
-            return
-
-        self._mark_succeeded(job_id, stored_artifact)
 
     def _mark_running(self, job_id: str) -> bool:
         with self._lock:
@@ -250,6 +211,7 @@ class DicomDeidentifyJobService:
             modified_count=artifact.modified_count,
             artifact_kind="zip",
             series_folder=artifact.series_folder,
+            data_version=artifact.data_version,
         )
 
     def _to_response(self, job: DicomDeidentifyJob) -> DicomTagModifyJobStatusResponse:
@@ -261,6 +223,7 @@ class DicomDeidentifyJobService:
         )
         return DicomTagModifyJobStatusResponse(
             jobId=job.job_id,
+            dataVersion=job.data_version,
             status=job.status,
             statusUrl=self._status_url(job.job_id, job.workspace_id),
             artifactUrl=artifact_url,
@@ -309,6 +272,9 @@ class DicomDeidentifyJobService:
         if job is None:
             return None
         if workspace_id is not None and job.workspace_id != normalize_workspace_id(workspace_id):
+            return None
+        if job.completed_at and (utc_now() - job.completed_at).total_seconds() > self._ARTIFACT_MAX_AGE_SECONDS:
+            self._remove_job_locked(job)
             return None
         return job
 

@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from app.core import MPR_VIEWPORT_CORONAL, MPR_VIEWPORT_SAGITTAL
 from app.models.viewer import SeriesRecord, ViewRecord
 from app.services.dicom_cache import dicom_cache
+from app.services.dicom_compatibility import MISSING_SOP_VOLUME_REASON
 from app.services.dicom_geometry import build_standardized_volume, get_dataset_orientation, get_dataset_position
 
 
@@ -37,14 +38,14 @@ def get_series_volume(
     *,
     logger: Any,
 ) -> np.ndarray:
+    if any(not instance.sop_instance_uid for instance in series.instances):
+        raise HTTPException(status_code=422, detail=MISSING_SOP_VOLUME_REASON)
     cached_volume = volume_cache.get(series.series_id)
     if cached_volume is not None:
         return cached_volume
 
     slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = []
     for instance in series.instances:
-        if not instance.sop_instance_uid:
-            continue
         cached = dicom_cache.get_registered(instance)
         dataset = cached.dataset
         orientation = get_dataset_orientation(dataset)

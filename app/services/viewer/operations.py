@@ -8,9 +8,24 @@ from weakref import ref
 
 from app.models.viewer import NumericMprCrosshairDragRecord
 from app.services.viewer.shared import *  # noqa: F403
-from app.services.dicom_compatibility import get_series_volume_block_reason
+from app.services.displayed_frame import DisplayedFrameChanged
+from app.services.dicom_compatibility import MISSING_SOP_VOLUME_REASON, get_series_volume_block_reason
+from app.services.series_references import fusion_source_fingerprint, ordered_data_version
+from app.services.view_reanchor import copy_region_definitions
+from app.services.mpr_intensity import SegmentationIntensityMismatch
+from app.services.pet_quantification import PET_UNIT_ORDER
+from app.services.window_target import WindowSourceChanged, commit_window
+from app.services.volume_calibration import SurfaceThresholdOutOfRange, calibrated_hu_ct, require_bed_removal
 from isotome_core.pet_grid import plan_pet_grid
 from app.services.mpr.planes import plane_image_point_to_world
+from app.services.fusion_patient_interaction import (
+    ManualRegistrationRejected,
+    apply_patient_fusion_registration,
+    expired_canvas_drag,
+    registration_drag_key,
+    rotate_around_registration_pivot,
+    sampling_angle_sign,
+)
 
 
 @dataclass
@@ -49,7 +64,11 @@ class ViewerOperationsMixin:
         if instance_count <= 1:
             return 0
         if str(getattr(series, "modality", None) or "").upper() == "MR":
-            return instance_count // 2
+            middle = instance_count // 2
+            if series.instances[middle].sop_instance_uid:
+                return middle
+            candidates = (i for i, item in enumerate(series.instances) if item.sop_instance_uid)
+            return min(candidates, key=lambda i: abs(i - middle), default=middle)
 
         cached_entry = self._series_representative_slice_cache.get(series.series_id)
         if cached_entry is not None and cached_entry[0] == instance_count:
@@ -111,7 +130,45 @@ class ViewerOperationsMixin:
                 pass
         return (1.0, 1.0, 1.0)
 
+    @staticmethod
+    def _require_current_volume(series: SeriesRecord) -> None:
+        # A newly registered neighbour can disqualify an otherwise byte-identical
+        # volume. Validate once per publication, separately from the pixel cache.
+        registry = compat.series_registry
+        revision = registry.registration_version(series.workspace_id)
+        if revision is not None and series.volume_validation_revision is revision:
+            return
+        if series.instances and series.instances[0].registered_stamp is not None:
+            current = registry.get(series.series_id, workspace_id=series.workspace_id)
+            # Timeline and thumbnail requests rematerialize virtual phase records
+            # from the same instances. A real rescan publishes new instances.
+            if current is not series and not (
+                series.is_virtual and current.is_virtual
+                and current.source_series_id == series.source_series_id
+                and current.four_d_phase_sort_value == series.four_d_phase_sort_value
+                and len(current.instances) == len(series.instances)
+                and all(a is b for a, b in zip(current.instances, series.instances))
+            ):
+                raise HTTPException(409, "Volume source was replaced; reopen the current series.")
+        blocked_reason = get_series_volume_block_reason(series)
+        if blocked_reason is not None:
+            raise HTTPException(status_code=422, detail=blocked_reason)
+        if revision is not registry.registration_version(series.workspace_id):
+            raise HTTPException(409, "Volume registration changed; retry with the current series.")
+        series.volume_validation_revision = revision
+
     def _get_series_volume(
+        self,
+        series: SeriesRecord,
+        *,
+        progress_callback: ViewRenderProgressCallback | None = None,
+    ) -> np.ndarray:
+        volume = self._load_series_volume(series, progress_callback=progress_callback)
+        # Includes cache hits, waiting on other builders and scans during a build.
+        self._require_current_volume(series)
+        return volume
+
+    def _load_series_volume(
         self,
         series: SeriesRecord,
         *,
@@ -157,9 +214,8 @@ class ViewerOperationsMixin:
                 total_count=len(series.instances),
             )
             logger.info(
-                "series volume built series_id=%s cache_key=%s shape=%s bytes=%s elapsed_ms=%.1f",
+                "series volume built series_id=%s shape=%s bytes=%s elapsed_ms=%.1f",
                 series.series_id,
-                volume_cache_key,
                 stored_volume.shape,
                 int(stored_volume.nbytes),
                 (perf_counter() - started_at) * 1000.0,
@@ -188,11 +244,10 @@ class ViewerOperationsMixin:
                 return cached_volume
 
             slices: list[np.ndarray] = []
-            readable_total = sum(1 for instance in series.instances if instance.sop_instance_uid)
-            for loaded_count, instance in enumerate(
-                (item for item in series.instances if item.sop_instance_uid),
-                start=1,
-            ):
+            if any(not instance.sop_instance_uid for instance in series.instances):
+                raise HTTPException(status_code=422, detail=MISSING_SOP_VOLUME_REASON)
+            readable_total = len(series.instances)
+            for loaded_count, instance in enumerate(series.instances, start=1):
                 cached = compat.dicom_cache.get_registered(instance)
                 pixels = np.asarray(cached.source_pixels)
                 if pixels.ndim != 2:
@@ -221,18 +276,19 @@ class ViewerOperationsMixin:
 
             content_keys: list[str] = []
             for instance in series.instances:
-                if not instance.sop_instance_uid:
-                    continue
                 try:
                     content_key = compat.dicom_cache.build_registered_content_key(instance)
+                    if not instance.sop_instance_uid and instance.content_digest is not None:
+                        # Preserve the gap and its bytes in the revision without creating
+                        # a synthetic SOP reference or tying the revision to a path.
+                        content_key = f"missing-sop::{instance.content_digest.hex()}"
                 except OSError:
                     # Registry entries can outlive a moved file long enough for a
                     # deterministic cache lookup; the actual decoder still reports
                     # the missing file when rendering is attempted.
                     content_key = f"{instance.sop_instance_uid}::{instance.path.resolve()}"
                 content_keys.append(content_key)
-            digest = hashlib.sha256("\n".join(content_keys).encode("utf-8")).hexdigest()
-            volume_cache_key = f"volume::{digest}"
+            volume_cache_key = ordered_data_version(content_keys)
             try:
                 series.volume_cache_key = volume_cache_key
             except Exception:
@@ -245,19 +301,14 @@ class ViewerOperationsMixin:
         *,
         progress_callback: ViewRenderProgressCallback | None = None,
     ) -> np.ndarray:
-        blocked_reason = get_series_volume_block_reason(series)
-        if blocked_reason is not None:
-            raise HTTPException(status_code=422, detail=blocked_reason)
-
+        self._require_current_volume(series)
         slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = []
         pet = self._is_pet_series(series)
-        readable_total = sum(1 for instance in series.instances if instance.sop_instance_uid)
+        readable_total = len(series.instances)
         loaded_count = 0
         last_progress_percent = -1
 
         for instance in series.instances:
-            if not instance.sop_instance_uid:
-                continue
             cached = compat.dicom_cache.get_registered(instance)
             dataset = cached.dataset
             orientation = self._get_dataset_orientation(dataset)
@@ -331,6 +382,9 @@ class ViewerOperationsMixin:
                 else volume_cache_key
             )
             self._pet_quantification_context_cache.pop(content_key, None)
+            for key in tuple(self._pet_auto_windows):
+                if key[0] == content_key:
+                    self._pet_auto_windows.pop(key)
             stale_pet_keys = [
                 cache_key
                 for cache_key in self._pet_display_volume_cache
@@ -348,9 +402,8 @@ class ViewerOperationsMixin:
             self._series_representative_slice_cache.pop(series_id, None)
         self._volume_render_preprocess_cache.clear()
         logger.debug(
-            "volume cache evict cache_key=%s series_ids=%s bytes=%s",
-            volume_cache_key,
-            sorted(series_ids),
+            "volume cache evict series_count=%s bytes=%s",
+            len(series_ids),
             int(volume.nbytes),
         )
 
@@ -681,6 +734,10 @@ class ViewerOperationsMixin:
                 current_control_point=current_control_point,
             )
             view.is_initialized = True
+        else:
+            # Each point is absolute relative to the press pose. Returning to
+            # it must undo any intervening move, even if only the end arrived.
+            view.rotation_quaternion = origin_quaternion
 
         if payload.action_type == DRAG_ACTION_END:
             view.drag_origin_arcball_x = None
@@ -735,6 +792,26 @@ class ViewerOperationsMixin:
             view.surface_render_config_token = None
         view.is_initialized = True
 
+    def check_surface_threshold(self, view: ViewRecord, payload: ViewOperationRequest) -> None:
+        config = payload.surface_config
+        if (
+            config is None or "iso_value" not in config.model_fields_set
+            or (payload.sub_op_type or "").strip().startswith("surfacePreset")
+        ):
+            return
+        series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+        threshold = config.iso_value
+        if self._is_pet_series(series) or (calibrated_hu_ct(series) and -2000.0 <= threshold <= 4000.0):
+            return
+        token = self._build_series_volume_cache_key(series)
+        bounds = view.surface_source_range
+        if bounds is None or bounds[0] != token:
+            volume = self._get_series_volume(series)
+            bounds = token, float(np.nanmin(volume)), float(np.nanmax(volume))
+            view.surface_source_range = bounds
+        if not (np.isfinite(bounds[1]) and np.isfinite(bounds[2]) and bounds[1] <= threshold <= bounds[2]):
+            raise SurfaceThresholdOutOfRange()
+
     def _handle_surface_config(self, view: ViewRecord, payload: ViewOperationRequest) -> None:
         if not self._is_3d_view_type(view.view_type):
             return
@@ -754,32 +831,67 @@ class ViewerOperationsMixin:
             view.surface_render_config_source = "preset"
             view.surface_render_config_token = None
         else:
-            view.surface_render_config = normalize_surface_render_config(payload.surface_config, "bone")
+            self.check_surface_threshold(view, payload)
+            changes = (
+                payload.surface_config.model_dump(by_alias=True, exclude_unset=True)
+                if payload.surface_config is not None else {}
+            )
+            base = view.surface_render_config or {}
+            if "isoValue" not in changes and (not base or view.surface_render_config_source == "preset"):
+                # Presets are normally resolved on a private rendering snapshot.
+                # Preserve its source threshold on colour or smoothing edits.
+                series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+                base = self._resolve_surface_render_config_for_render(
+                    view, series=series, volume=self._get_series_volume(series),
+                    volume_token=self._build_series_volume_cache_key(series),
+                )
+            view.surface_render_config = normalize_surface_render_config(
+                {**base, **changes}, "bone", source_units=True,
+            )
             view.surface_render_config_source = "manual"
             view.surface_render_config_token = None
         view.render_3d_mode = "surface"
         view.is_initialized = True
 
-    def _handle_volume_render_options(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
-        if not self._is_3d_view_type(view.view_type):
-            return False
+    @staticmethod
+    def checked_bed_removal(view: ViewRecord, payload: ViewOperationRequest) -> bool | None:
         next_remove_bed: bool | None = payload.remove_bed
         if payload.volume_render_options is not None:
             next_remove_bed = bool(payload.volume_render_options.remove_bed)
+        if next_remove_bed:
+            require_bed_removal(compat.series_registry.get(view.series_id, workspace_id=view.workspace_id))
+        return next_remove_bed
+
+    def _handle_volume_render_options(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
+        if not self._is_3d_view_type(view.view_type):
+            return False
+        next_remove_bed = self.checked_bed_removal(view, payload)
         if next_remove_bed is None:
             return False
-        view.volume_remove_bed = False if self._is_pet_view_series(view) else bool(next_remove_bed)
+        view.volume_remove_bed = next_remove_bed
         view.is_initialized = True
         return True
+
+    def checked_volume_camera(self, view: ViewRecord, payload: ViewOperationRequest) -> tuple[float, ...]:
+        camera = view.volume_camera
+        if camera is None:
+            raise DisplayedFrameChanged()
+        if payload.volume_clip_token is not None and (
+            self._volume_clip_token(view, *camera) != payload.volume_clip_token
+            or compat.view_registry.get(view.view_id, workspace_id=view.workspace_id) is not view
+        ):
+            raise DisplayedFrameChanged()
+        series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+        if self._build_remote_frame_identity(view, series)[0] != camera[0]:
+            raise DisplayedFrameChanged()
+        return camera[1]
 
     def _handle_volume_clip(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
         if not self._is_3d_view_type(view.view_type):
             return False
         sub_op = str(payload.sub_op_type or "").strip().lower()
         if sub_op == "reset":
-            view.volume_clip_mode = None
-            view.volume_clip_points = ()
-            view.volume_clip_rotation_quaternion = tuple(float(value) for value in view.rotation_quaternion)
+            view.clear_volume_clip()
             view.is_initialized = True
             return True
         if sub_op not in {"inside", "outside"}:
@@ -790,14 +902,19 @@ class ViewerOperationsMixin:
         )
         if len(points) < 3:
             return False
-        view.volume_clip_mode = sub_op
-        view.volume_clip_points = points
-        view.volume_clip_rotation_quaternion = tuple(float(value) for value in view.rotation_quaternion)
-        view.is_initialized = True
+        # A stale or unfinished render does not locate this stroke. Keep the
+        # previous selection intact until a full frame is ready for this view.
+        with compat.series_registry.publication_guard(), compat.view_registry.publication_guard():
+            projection = self.checked_volume_camera(view, payload)
+            view.volume_clip_mode = sub_op
+            view.volume_clip_points = points
+            view.volume_clip_rotation_quaternion = tuple(float(value) for value in view.rotation_quaternion)
+            view.transform.volume_clip_projection = projection
+            view.is_initialized = True
         return True
 
     @staticmethod
-    def _build_volume_render_options_response(view: ViewRecord) -> dict[str, object]:
+    def _build_volume_render_options_response(view: ViewRecord, *, supports_remove_bed: bool) -> dict[str, object]:
         clip: dict[str, object] | None = None
         if view.volume_clip_mode in {"inside", "outside"} and len(view.volume_clip_points) >= 3:
             clip = {
@@ -809,6 +926,7 @@ class ViewerOperationsMixin:
             }
         return {
             "removeBed": bool(view.volume_remove_bed),
+            "supportsRemoveBed": supports_remove_bed,
             "clip": clip,
         }
 
@@ -865,8 +983,11 @@ class ViewerOperationsMixin:
 
         anchor_canvas_x = float(payload.anchor_x) * float(view.width) / float(payload.canvas_width)
         anchor_canvas_y = float(payload.anchor_y) * float(view.height) / float(payload.canvas_height)
-        anchor_from_center_x = anchor_canvas_x - float(view.width) * 0.5
-        anchor_from_center_y = anchor_canvas_y - float(view.height) * 0.5
+        # Bitmap anchors use sample-center coordinates. The 3D camera
+        # continues to use the outer edges of its logical viewport.
+        bias = 0.0 if compat.ViewerService._is_3d_view_type(view.view_type) else 0.5
+        anchor_from_center_x = anchor_canvas_x + bias - view.width * 0.5
+        anchor_from_center_y = anchor_canvas_y + bias - view.height * 0.5
         base_offset_x = view.drag_origin_offset_x if view.drag_origin_offset_x is not None else view.offset_x
         base_offset_y = view.drag_origin_offset_y if view.drag_origin_offset_y is not None else view.offset_y
         zoom_ratio = float(next_zoom) / float(base_zoom)
@@ -879,6 +1000,7 @@ class ViewerOperationsMixin:
         if payload.action_type == DRAG_ACTION_START:
             view.drag_origin_window_width = view.window_width
             view.drag_origin_window_center = view.window_center
+            view.drag.drag_origin_prefer_voi_lut = view.prefer_voi_lut
             view.drag_origin_volume_render_config = None
             return
 
@@ -890,13 +1012,28 @@ class ViewerOperationsMixin:
             base_wl = float(base_wl or 0.0)
             delta_x = float(payload.x or 0.0)
             delta_y = float(payload.y or 0.0)
-            sensitivity = self._resolve_window_drag_sensitivity(base_ww)
             is_mr = str(modality or "").upper() == "MR"
-            if is_mr:
+            minimum = 0.001 if is_mr else float(WINDOW_WIDTH_MIN)
+            if 0 < base_ww < minimum:
+                sensitivity = base_ww / WINDOW_DRAG_REFERENCE_WIDTH
+            elif is_mr:
                 sensitivity = max(0.0000025, min(2.0, base_ww / 400.0))
-            view.prefer_voi_lut = False
-            view.window_width = max(0.001 if is_mr else float(WINDOW_WIDTH_MIN), base_ww + delta_x * sensitivity)
+            else:
+                sensitivity = self._resolve_window_drag_sensitivity(base_ww)
+
+            window = view.scalar_window
+            source_width = window.source_window[0] if window.source_window else None
+            for width in (source_width, window.explicit_width, base_ww):
+                if width is not None and 0 < width < minimum:
+                    minimum = width
+            view.window_width = max(minimum, base_ww + delta_x * sensitivity)
             view.window_center = base_wl - delta_y * sensitivity
+            # A release may carry the whole gesture, including a return to the
+            # origin. Restore its actual LUT choice, never infer it from WW/WL.
+            if view.window_width != base_ww or view.window_center != base_wl:
+                view.prefer_voi_lut = False
+            elif view.drag.drag_origin_prefer_voi_lut is not None:
+                view.prefer_voi_lut = view.drag.drag_origin_prefer_voi_lut
             view.is_initialized = True
             if payload.action_type == DRAG_ACTION_MOVE:
                 return
@@ -970,30 +1107,19 @@ class ViewerOperationsMixin:
         return role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_PET_CORONAL_MIP}
 
     @staticmethod
-    def _set_pet_window_range(
-        view: ViewRecord,
-        *,
-        min_value: float = 0.0,
-        max_value: float,
-    ) -> bool:
-        if not np.isfinite(float(min_value)) or not np.isfinite(float(max_value)):
-            raise HTTPException(status_code=400, detail="PET window range must be finite")
-        next_low = float(min_value)
-        next_high = float(max_value)
-        if next_high <= next_low:
-            raise HTTPException(status_code=400, detail="PET window max must be greater than min")
-        next_width = max(1e-6, next_high - next_low)
-        next_center = (next_low + next_high) / 2.0
-        if (
-            view.window_width is not None
-            and view.window_center is not None
-            and abs(float(view.window_width) - next_width) <= 1e-6
-            and abs(float(view.window_center) - next_center) <= 1e-6
-        ):
-            return False
-        view.window_width = next_width
-        view.window_center = next_center
-        return True
+    def _pet_window_values(low: float, high: float, *, checked: bool) -> tuple[float, float]:
+        # Rendering and quantitative sampling use float32. Keep the small PET
+        # interval supported by both paths and reject unrepresentable inputs.
+        if (not np.isfinite(low) or not np.isfinite(high) or high <= low
+                or (checked and high < low + 1e-6)
+                or max(abs(low), abs(high), high - low) > float(np.finfo(np.float32).max)):
+            raise HTTPException(status_code=400, detail="Invalid PET window interval")
+        # Older clients only set an upper limit. Expanding the width around
+        # the original midpoint would introduce a negative floor. A verified
+        # automatic interval takes its separate path in _handle_pet_config.
+        if not checked and low == 0.0:
+            high = max(1e-6, high)
+        return max(1e-6, high - low), (low + high) / 2.0
 
     def _set_fusion_pet_window_range(
         self,
@@ -1008,12 +1134,8 @@ class ViewerOperationsMixin:
             next_high = next_low + 1e-6
         next_width = max(1e-6, next_high - next_low)
         next_center = (next_low + next_high) / 2.0
-        if (
-            group.fusion_pet_window.window_width is not None
-            and group.fusion_pet_window.window_center is not None
-            and abs(float(group.fusion_pet_window.window_width) - next_width) <= 1e-6
-            and abs(float(group.fusion_pet_window.window_center) - next_center) <= 1e-6
-        ):
+        # Even a sub-micro change can be a large fraction of a small PET window.
+        if (group.fusion_pet_window.window_width, group.fusion_pet_window.window_center) == (next_width, next_center):
             return False
         group.fusion_pet_window.window_width = next_width
         group.fusion_pet_window.window_center = next_center
@@ -1026,47 +1148,36 @@ class ViewerOperationsMixin:
 
     def _handle_pet_window(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
         current_high = self._resolve_window_max(view.window_width, view.window_center)
+        current_low = self._resolve_window_min(view.window_width, view.window_center)
         group = view.view_group if self._is_mpr_view_type(view.view_type) else None
         control_high = group.pet_control_window_max if group is not None else view.pet_control_window_max
-
-        def clamp_to_control(value: float) -> float:
-            upper = float(control_high) if control_high is not None and np.isfinite(float(control_high)) else None
-            return max(1e-6, min(float(value), upper)) if upper is not None else max(1e-6, float(value))
-
+        low = float(current_low or 0.0) if view.view_type != "Stack" else 0.0
+        high = float(current_high if current_high is not None else FUSION_DEFAULT_SUV_WINDOW_MAX)
+        checked = payload.expected_pet_unit is not None
         if payload.action_type is None and (payload.ww is not None or payload.wl is not None):
             if payload.ww is not None and payload.wl is not None:
-                next_high = float(payload.wl) + float(payload.ww) / 2.0
+                high = float(payload.wl) + float(payload.ww) / 2.0
+                if checked:
+                    low = float(payload.wl) - float(payload.ww) / 2.0
             elif payload.ww is not None:
-                next_high = float(payload.ww)
+                high = float(payload.ww)
             else:
-                next_high = float(payload.wl or 0.0) * 2.0
-            changed = self._set_pet_window_range(
-                view,
-                min_value=0.0,
-                max_value=clamp_to_control(next_high),
-            )
+                high = float(payload.wl or 0.0) * 2.0
+            if not checked:
+                low = 0.0  # Legacy explicit WW commands use a zero-based upper limit.
+            elif control_high is not None and high > control_high:
+                raise HTTPException(status_code=400, detail="PET window exceeds the control range")
         elif payload.action_type == DRAG_ACTION_START:
-            view.drag_origin_window_width = float(
-                current_high if current_high is not None else FUSION_DEFAULT_SUV_WINDOW_MAX
-            )
-            view.drag_origin_window_center = 0.0
+            view.drag_origin_window_width = high
+            view.drag_origin_window_center = low
             return True
         elif payload.action_type == DRAG_ACTION_MOVE or self._is_authoritative_drag_end(payload):
-            base_high = float(
-                view.drag_origin_window_width
-                if view.drag_origin_window_width is not None
-                else current_high if current_high is not None else FUSION_DEFAULT_SUV_WINDOW_MAX
-            )
+            if view.drag_origin_window_width is not None:
+                high = float(view.drag_origin_window_width)
+            if view.drag_origin_window_center is not None:
+                low = float(view.drag_origin_window_center)
             delta = float(payload.x or 0.0) - float(payload.y or 0.0)
-            next_high = base_high + delta * self._resolve_fusion_pet_window_drag_sensitivity(base_high)
-            changed = self._set_pet_window_range(
-                view,
-                min_value=0.0,
-                max_value=clamp_to_control(next_high),
-            )
-            if payload.action_type == DRAG_ACTION_END:
-                view.drag_origin_window_width = None
-                view.drag_origin_window_center = None
+            high += delta * self._resolve_fusion_pet_window_drag_sensitivity(high)
         elif payload.action_type == DRAG_ACTION_END:
             view.drag_origin_window_width = None
             view.drag_origin_window_center = None
@@ -1074,161 +1185,160 @@ class ViewerOperationsMixin:
         else:
             return False
 
+        high = max(low + 1e-6, high) if not checked or payload.action_type else high
+        if control_high is not None:
+            high = min(high, control_high)
+        window = self._pet_window_values(low, high, checked=checked)
+        changed = (view.window_width, view.window_center) != window
         if changed:
+            view.window_width, view.window_center = window
             view.is_initialized = True
+        if payload.action_type == DRAG_ACTION_END:
+            view.drag_origin_window_width = None
+            view.drag_origin_window_center = None
+            return True
         return changed
 
-    def _handle_pet_config(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
-        series: SeriesRecord | None = None
-        if not self._is_pet_view_type(view.view_type):
+    def _handle_pet_config(
+        self, view: ViewRecord, payload: ViewOperationRequest, *, series: SeriesRecord | None = None,
+    ) -> bool:
+        checked = payload.expected_pet_unit is not None
+        if series is None and (checked or not self._is_pet_view_type(view.view_type)):
             series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
-            if not self._is_pet_series(series):
-                return False
-        changed = False
+        if not self._is_pet_view_type(view.view_type) and not self._is_pet_series(series):
+            return False
+        if checked and payload.pet_unit is not None and payload.pet_unit not in PET_UNIT_ORDER:
+            raise HTTPException(status_code=400, detail="Unknown PET unit")
+
         group = view.view_group if self._is_mpr_view_type(view.view_type) else None
-        is_fresh_standalone_pet = (
-            group is None
-            and self._is_pet_view_type(view.view_type)
-            and not view.is_initialized
-        )
-        if is_fresh_standalone_pet:
-            if payload.pet_unit is not None:
-                view.pending_pet_unit = self._normalize_fusion_pet_unit(payload.pet_unit)
-                if payload.pet_window_min is not None:
-                    view.pending_pet_window_min = float(payload.pet_window_min)
-                if payload.pet_window_max is not None:
-                    view.pending_pet_window_max = float(payload.pet_window_max)
-                if payload.pet_control_window_max is not None:
-                    view.pending_pet_control_window_max = float(payload.pet_control_window_max)
-        if payload.pseudocolor_preset is not None:
-            next_preset = normalize_pseudocolor_preset(payload.pseudocolor_preset)
-            if is_fresh_standalone_pet:
-                if view.pending_pet_pseudocolor_preset != next_preset:
-                    view.pending_pet_pseudocolor_preset = next_preset
-                    changed = True
-            current_preset = group.pet_pseudocolor_preset if group is not None else view.pseudocolor_preset
-            if current_preset != next_preset:
-                if group is not None:
-                    group.pet_pseudocolor_preset = next_preset
-                view.pseudocolor_preset = next_preset
-                changed = True
-        if payload.pet_unit is not None:
-            next_unit = self._normalize_fusion_pet_unit(payload.pet_unit)
-            current_unit = group.pet_unit if group is not None else view.pet_unit
+        owner = group if group is not None else view
+        revision = view.source_revision
+        current_unit = owner.pet_unit
+        next_unit = self._normalize_fusion_pet_unit(payload.pet_unit) if payload.pet_unit is not None else current_unit
+        pet_display = None
+        previous = group.mpr_segmentation if group is not None else None
+        # A small-activity native PET can suggest less than the manual minimum.
+        # Only an exact replay of the automatic endpoints may use that interval.
+        tiny_reset = (checked and payload.pet_window_min is not None and payload.pet_window_max is not None
+                      and payload.pet_window_min < payload.pet_window_max < payload.pet_window_min + 1e-6)
+        if current_unit != next_unit or tiny_reset:
+            if series is None:
+                series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+            is_native_stack = group is None and self._is_pet_view_type(view.view_type)
+            pet_volume = (
+                self._get_series_native_slice_volume(series)
+                if is_native_stack
+                else self._get_series_volume(series)
+            )
+            display_kwargs = {"source_kind": "native"} if is_native_stack else {}
+            if group is not None and current_unit != next_unit:
+                previous_display = self._build_fusion_pet_display_volume(series, pet_volume, current_unit)
+            display = self._build_fusion_pet_display_volume(series, pet_volume, next_unit, **display_kwargs)
+            if tiny_reset and (payload.pet_window_min, payload.pet_window_max) != display.auto_range:
+                raise HTTPException(status_code=400, detail="Invalid PET window interval")
+            default_window = self._derive_default_pet_window_for_display_volume(display)
+            if is_native_stack and display.auto_range[1] - display.auto_range[0] < 1e-6:
+                low, high = display.auto_range
+                default_window = high - low, (low + high) / 2.
             if current_unit != next_unit:
-                if series is None:
-                    series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
-                is_native_stack = group is None and self._is_pet_view_type(view.view_type)
-                pet_volume = (
-                    self._get_series_native_slice_volume(series)
-                    if is_native_stack
-                    else self._get_series_volume(series)
+                pet_display = display
+            if group is not None and pet_display is not None:
+                # Keep the original measurement set visible during the conversion.
+                segmentation = copy_region_definitions(previous, same_grid=True)
+                previous_scale = float(previous_display.scale)
+                if previous_scale == 0 or not np.isfinite(previous_scale):
+                    raise SegmentationIntensityMismatch()
+                scale_ratio = float(pet_display.scale) / previous_scale
+                offset_delta = float(pet_display.offset) - float(previous_display.offset) * scale_ratio
+                if not np.isfinite(scale_ratio) or not np.isfinite(offset_delta):
+                    raise SegmentationIntensityMismatch()
+                segmentation.lower_value = segmentation.lower_value * scale_ratio + offset_delta
+                segmentation.upper_value = segmentation.upper_value * scale_ratio + offset_delta
+                for region in segmentation.threshold_regions:
+                    if self._normalize_mpr_threshold_mode(region.threshold_mode) == "absolute":
+                        region.threshold_value = region.threshold_value * scale_ratio + offset_delta
+                self._refresh_mpr_segmentation_stats_for_view(
+                    view, segmentation, series=series, pet_display=pet_display,
                 )
-                display_kwargs = {"source_kind": "native"} if is_native_stack else {}
-                previous_display = self._build_fusion_pet_display_volume(
-                    series,
-                    pet_volume,
-                    current_unit,
-                    **display_kwargs,
-                )
-                pet_display = self._build_fusion_pet_display_volume(
-                    series,
-                    pet_volume,
-                    next_unit,
-                    **display_kwargs,
-                )
-                view.pet_unit = pet_display.unit
-                view.pet_unit_label = pet_display.unit_label
+
+        # Keep slow mapping and statistics outside the publication guards. Check
+        # every endpoint against the target unit and NEW control before writing
+        # the unit, measurements, LUT or interval to the live view.
+        guard = commit_window(view, series, payload) if checked else compat.view_registry.publication_guard()
+        with guard:
+            if view.source_revision != revision or current_unit != owner.pet_unit:
+                if checked:
+                    raise WindowSourceChanged()
+                raise SegmentationIntensityMismatch()
+            if pet_display is not None and group is not None and group.mpr_segmentation is not previous:
+                raise SegmentationIntensityMismatch()
+            window = view.window_width, view.window_center
+            control = owner.pet_control_window_max
+            if pet_display is not None:
+                window = default_window
+                control = derive_pet_control_range_max(pet_display.auto_range[1], pet_display.unit)
+            if payload.pet_control_window_max is not None:
+                control = float(payload.pet_control_window_max)
+                if not 0 < control <= float(np.finfo(np.float32).max):
+                    raise HTTPException(status_code=400, detail="Invalid PET control range")
+                control = max(control, 1e-6)  # Matches the published control minimum.
+            low, high = self._resolve_window_min(*window), self._resolve_window_max(*window)
+            explicit_range = payload.pet_window_min is not None or payload.pet_window_max is not None
+            if explicit_range:
+                low = payload.pet_window_min if payload.pet_window_min is not None else float(low or 0.)
+                if payload.pet_window_max is not None:
+                    high = payload.pet_window_max
+                elif high is None:
+                    high = FUSION_DEFAULT_SUV_WINDOW_MAX
+            if ((explicit_range or payload.pet_control_window_max is not None)
+                    and high is not None and control is not None and high > control):
+                if checked and payload.pet_window_max is not None:
+                    raise HTTPException(status_code=400, detail="PET window exceeds the control range")
+                high = control
+                explicit_range = True
+            if explicit_range:
+                window = default_window if tiny_reset else self._pet_window_values(low, high, checked=checked)
+            fresh = group is None and self._is_pet_view_type(view.view_type) and not view.is_initialized
+            changed = (window != (view.window_width, view.window_center)
+                       or control != owner.pet_control_window_max or pet_display is not None)
+            if changed:
+                view.window_width, view.window_center = window
+                owner.pet_control_window_max = control
+                view.drag_origin_window_width = view.drag_origin_window_center = None
+            if pet_display is not None:
                 if group is not None:
+                    group.mpr_segmentation = segmentation
                     group.pet_unit = pet_display.unit
                     group.pet_unit_label = pet_display.unit_label
-                    previous_scale = float(previous_display.scale)
-                    if abs(previous_scale) > 1e-12:
-                        scale_ratio = float(pet_display.scale) / previous_scale
-                        offset_delta = float(pet_display.offset) - float(previous_display.offset) * scale_ratio
-                        segmentation = group.mpr_segmentation
-                        segmentation.lower_value = segmentation.lower_value * scale_ratio + offset_delta
-                        segmentation.upper_value = segmentation.upper_value * scale_ratio + offset_delta
-                        for region in segmentation.threshold_regions:
-                            if self._normalize_mpr_threshold_mode(region.threshold_mode) == "absolute":
-                                region.threshold_value = region.threshold_value * scale_ratio + offset_delta
-                        self._refresh_mpr_segmentation_stats_for_view(
-                            view,
-                            segmentation,
-                            series=series,
-                        )
-                pet_ww, pet_wl = self._derive_default_pet_window_for_display_volume(pet_display)
-                view.window_width = pet_ww
-                view.window_center = pet_wl
-                _auto_low, auto_high = pet_display.auto_range
-                if group is not None:
-                    group.pet_control_window_max = derive_pet_control_range_max(
-                        auto_high,
-                        pet_display.unit,
-                    )
                     self._bump_mpr_revision(group)
-                else:
-                    view.pet_control_window_max = derive_pet_control_range_max(
-                        auto_high,
-                        pet_display.unit,
-                    )
-                changed = True
-        if payload.pet_window_min is not None or payload.pet_window_max is not None:
-            current_low = self._resolve_window_min(view.window_width, view.window_center)
-            current_high = self._resolve_window_max(view.window_width, view.window_center)
-            next_low = (
-                float(payload.pet_window_min)
-                if payload.pet_window_min is not None
-                else float(current_low if current_low is not None else 0.0)
-            )
-            next_high = (
-                float(payload.pet_window_max)
-                if payload.pet_window_max is not None
-                else float(current_high if current_high is not None else FUSION_DEFAULT_SUV_WINDOW_MAX)
-            )
-            control_high = group.pet_control_window_max if group is not None else view.pet_control_window_max
-            if control_high is not None and np.isfinite(float(control_high)):
-                next_high = min(next_high, float(control_high))
-            if self._set_pet_window_range(view, min_value=next_low, max_value=next_high):
-                changed = True
-        if payload.pet_control_window_max is not None:
-            next_control_max = float(payload.pet_control_window_max)
-            if not np.isfinite(next_control_max) or next_control_max <= 0:
-                raise HTTPException(status_code=400, detail="PET control window max must be positive and finite")
-            current_control_max = (
-                group.pet_control_window_max if group is not None else view.pet_control_window_max
-            )
-            if current_control_max is None or abs(float(current_control_max) - next_control_max) > 1e-6:
-                if group is not None:
-                    group.pet_control_window_max = next_control_max
-                else:
-                    view.pet_control_window_max = next_control_max
-                changed = True
-            current_high = self._resolve_window_max(view.window_width, view.window_center)
-            if current_high is not None and float(current_high) > next_control_max:
-                if self._set_pet_window_range(view, min_value=0.0, max_value=next_control_max):
+                view.pet_unit = pet_display.unit
+                view.pet_unit_label = pet_display.unit_label
+            if fresh and payload.pet_unit is not None:
+                view.pending_pet_unit = next_unit
+                view.pending_pet_window_min = payload.pet_window_min
+                view.pending_pet_window_max = payload.pet_window_max
+                view.pending_pet_control_window_max = payload.pet_control_window_max
+            if payload.pseudocolor_preset is not None:
+                preset = normalize_pseudocolor_preset(payload.pseudocolor_preset)
+                if fresh and view.pending_pet_pseudocolor_preset != preset:
+                    view.pending_pet_pseudocolor_preset = preset
                     changed = True
-        if changed:
-            # PET configuration can arrive before the DOM reports its real
-            # viewport size. It is display state, not proof that geometry was
-            # fitted. Do not mark a fresh standalone viewport initialized here:
-            # doing so skips the first physical contain-fit and leaves PET at
-            # the dataclass default 1x zoom until the user presses Reset.
-            if self._is_3d_view_type(view.view_type):
+                if (group.pet_pseudocolor_preset if group else view.pseudocolor_preset) != preset:
+                    if group is not None:
+                        group.pet_pseudocolor_preset = preset
+                    view.pseudocolor_preset = preset
+                    changed = True
+            # A config can precede the first physical fit. Geometry initialization
+            # remains the renderer's responsibility.
+            if changed and self._is_3d_view_type(view.view_type):
                 view.volume_render_config_token = None
                 view.surface_render_config_token = None
-            if group is not None:
+            if changed and group is not None:
                 for group_view in self._get_mpr_group_views(view):
                     group_view.pet_unit = group.pet_unit
                     group_view.pet_unit_label = group.pet_unit_label
                     group_view.pseudocolor_preset = group.pet_pseudocolor_preset
-                    # PET config may be sent before the first MPR render so the first
-                    # frame can use the correct unit/LUT/range. Do not mark a fresh
-                    # MPR viewport initialized here: geometry centering and fit-to-plane
-                    # still need to run in _initialize_mpr_viewport. Otherwise the
-                    # render path builds a cursor from the group's default 0/0/0 indices
-                    # and the first PET MPR frame lands on the volume edge until reset.
-        return changed
+            return changed
 
     def _bump_fusion_revision(self, group: ViewGroupRecord | None) -> int | None:
         if group is None or str(group.group_type).lower() != "fusion":
@@ -1283,8 +1393,8 @@ class ViewerOperationsMixin:
             row_mm = float(source_delta[1]) * float(plane.pixel_spacing_row_mm)
             if np.isfinite(col_mm) and np.isfinite(row_mm):
                 return row_mm, col_mm
-        except Exception:
-            logger.debug("failed to map fusion registration canvas delta; falling back to zoom", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to map fusion registration canvas delta; falling back to zoom error_type=%s", type(exc).__name__)
 
         pixels_per_mm = max(float(view.zoom or 1.0), 1e-6)
         return float(delta_y) / pixels_per_mm, float(delta_x) / pixels_per_mm
@@ -1328,13 +1438,15 @@ class ViewerOperationsMixin:
                 pixel_aspect_y=pixel_aspect_y,
             )
             inverse_linear, inverse_offset = image_transform.inverse_components()
-            source_point = inverse_linear @ np.asarray([float(canvas_x), float(canvas_y)], dtype=np.float64) + inverse_offset
-            col_mm = (float(source_point[0]) - float(plane.output_shape[1]) / 2.0) * float(plane.pixel_spacing_col_mm)
-            row_mm = (float(source_point[1]) - float(plane.output_shape[0]) / 2.0) * float(plane.pixel_spacing_row_mm)
+            # Registration pivots are measured from the outer bitmap edge.
+            pivot = np.asarray([canvas_x, canvas_y], dtype=np.float64) - 0.5
+            source_point = inverse_linear @ pivot + inverse_offset
+            col_mm = (float(source_point[0]) - (plane.output_shape[1] - 1) / 2.0) * float(plane.pixel_spacing_col_mm)
+            row_mm = (float(source_point[1]) - (plane.output_shape[0] - 1) / 2.0) * float(plane.pixel_spacing_row_mm)
             if np.isfinite(row_mm) and np.isfinite(col_mm):
                 return row_mm, col_mm
-        except Exception:
-            logger.debug("failed to map fusion registration canvas pivot; falling back to viewport center", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to map fusion registration canvas pivot; falling back to viewport center error_type=%s", type(exc).__name__)
 
         pixels_per_mm = max(float(view.zoom or 1.0), 1e-6)
         center_x = float(view.width or 0.0) / 2.0 + float(view.offset_x or 0.0)
@@ -1366,8 +1478,8 @@ class ViewerOperationsMixin:
                 return cached.canvas_mapping
             locked_frame = self._get_locked_fusion_registration_overlay_frame(view, group)
             return locked_frame.canvas_mapping if locked_frame is not None else None
-        except Exception:
-            logger.debug("failed to resolve fusion registration cached canvas mapping", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to resolve fusion registration cached canvas mapping error_type=%s", type(exc).__name__)
             return None
 
     def _resolve_fusion_registration_overlay_render_frame(
@@ -1396,8 +1508,8 @@ class ViewerOperationsMixin:
                 return None
             self._lock_fusion_registration_overlay_frame(view, group, cached.overlay_frame)
             return cached.overlay_frame
-        except Exception:
-            logger.debug("failed to resolve fusion registration overlay render frame", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to resolve fusion registration overlay render frame error_type=%s", type(exc).__name__)
             return None
 
     def _resolve_fusion_registration_pet_center_canvas(
@@ -1425,8 +1537,8 @@ class ViewerOperationsMixin:
                 return None
             self._lock_fusion_registration_overlay_frame(view, group, cached.overlay_frame)
             return cached.pet_center_canvas
-        except Exception:
-            logger.debug("failed to resolve fusion registration PET center", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to resolve fusion registration PET center error_type=%s", type(exc).__name__)
             return None
 
     def _resolve_fusion_registration_pointer_angle_rad(
@@ -1517,6 +1629,22 @@ class ViewerOperationsMixin:
             return pointer_delta
         return float(payload.x or 0.0) * 0.35
 
+    def _fusion_sampling_angle_sign(self, view: ViewRecord, group: ViewGroupRecord) -> int:
+        frame = self._get_locked_fusion_registration_overlay_frame(view, group)
+        if frame is not None:
+            return sampling_angle_sign(frame.plane)
+
+        # A view can lose its preview layer on resize, or a gesture can arrive
+        # from a linked pane without a cached overlay. Use the render geometry.
+        if group.fusion_pet_series_id or view.secondary_series_id:
+            _, series, _ = self._resolve_fusion_group_series(view)
+            if self._get_series_patient_transform(series) is not None:
+                shape = self._get_series_volume(series).shape
+                geometry = self._get_series_volume_geometry(series, shape)
+                return sampling_angle_sign(build_ct_axial_plane(geometry, shape, group.fusion_axial_index))
+        # Unreferenced local grids use the identity (slice, row, column) basis.
+        return 1
+
     def _apply_fusion_registration_rotation_drag(
         self,
         view: ViewRecord,
@@ -1524,64 +1652,26 @@ class ViewerOperationsMixin:
         registration: FusionRegistrationState,
         *,
         origin_registration: FusionRegistrationState,
-        origin_row: float,
-        origin_col: float,
-        origin_rotation: float,
+        sampling_sign: int,
+        screen_sign: int,
     ) -> bool:
-        group = view.view_group
+        pivot_x, pivot_y = payload.pivot_x, payload.pivot_y
 
-        def resolve_rotation_pivot_canvas() -> tuple[float | None, float | None]:
-            return payload.pivot_x, payload.pivot_y
-
-        pivot_x, pivot_y = resolve_rotation_pivot_canvas()
-
-        def apply_absolute_delta(delta_degrees: float) -> None:
+        def apply_delta(delta_degrees: float, *, incremental: bool = False) -> None:
             pivot_row, pivot_col = self._map_fusion_registration_canvas_point_to_plane_mm(
                 view,
                 canvas_x=pivot_x,
                 canvas_y=pivot_y,
                 origin_registration=origin_registration,
             )
-            angle_rad = float(np.deg2rad(float(delta_degrees)))
-            cos_angle = float(np.cos(angle_rad))
-            sin_angle = float(np.sin(angle_rad))
-            origin_vector_col = float(origin_col) - pivot_col
-            origin_vector_row = float(origin_row) - pivot_row
-            registration.translate_col_mm = (
-                pivot_col
-                + cos_angle * origin_vector_col
-                - sin_angle * origin_vector_row
+            base = registration if incremental else origin_registration
+            row, col, rotation = rotate_around_registration_pivot(
+                (base.translate_row_mm, base.translate_col_mm, base.rotation_degrees),
+                pivot_row, pivot_col, screen_sign * delta_degrees, sampling_sign,
             )
-            registration.translate_row_mm = (
-                pivot_row
-                + sin_angle * origin_vector_col
-                + cos_angle * origin_vector_row
-            )
-            registration.rotation_degrees = float(origin_rotation) + float(delta_degrees)
-
-        def apply_incremental_delta(delta_degrees: float) -> None:
-            pivot_row, pivot_col = self._map_fusion_registration_canvas_point_to_plane_mm(
-                view,
-                canvas_x=pivot_x,
-                canvas_y=pivot_y,
-                origin_registration=origin_registration,
-            )
-            angle_rad = float(np.deg2rad(float(delta_degrees)))
-            cos_angle = float(np.cos(angle_rad))
-            sin_angle = float(np.sin(angle_rad))
-            current_vector_col = float(registration.translate_col_mm) - pivot_col
-            current_vector_row = float(registration.translate_row_mm) - pivot_row
-            registration.translate_col_mm = (
-                pivot_col
-                + cos_angle * current_vector_col
-                - sin_angle * current_vector_row
-            )
-            registration.translate_row_mm = (
-                pivot_row
-                + sin_angle * current_vector_col
-                + cos_angle * current_vector_row
-            )
-            registration.rotation_degrees = float(registration.rotation_degrees) + float(delta_degrees)
+            registration.translate_row_mm = row
+            registration.translate_col_mm = col
+            registration.rotation_degrees = rotation
 
         absolute_delta = self._resolve_fusion_registration_rotation_delta_degrees(
             view,
@@ -1598,13 +1688,12 @@ class ViewerOperationsMixin:
                 pivot_y=pivot_y,
             ) is not None
         ):
-            apply_absolute_delta(float(absolute_delta))
+            apply_delta(float(absolute_delta))
             if payload.action_type == DRAG_ACTION_END:
                 view.drag_origin_arcball_x = None
                 view.drag_origin_arcball_y = None
             return True
 
-        absolute_pointer_delta = None
         pointer_angle_rad = self._resolve_fusion_registration_pointer_angle_rad(view, payload)
         previous_angle_rad = view.drag_origin_arcball_x
         if payload.action_type == DRAG_ACTION_END:
@@ -1614,17 +1703,13 @@ class ViewerOperationsMixin:
             view.drag_origin_arcball_x = pointer_angle_rad
             view.drag_origin_arcball_y = None
 
-        if absolute_pointer_delta is not None:
-            apply_absolute_delta(float(absolute_pointer_delta))
-            return True
-
         if previous_angle_rad is not None and pointer_angle_rad is not None:
             delta_angle_rad = self._normalize_screen_full_turn_delta(
                 float(pointer_angle_rad) - float(previous_angle_rad)
             )
             if abs(delta_angle_rad) < 1e-8:
                 return payload.action_type == DRAG_ACTION_END
-            apply_incremental_delta(float(np.degrees(delta_angle_rad)))
+            apply_delta(float(np.degrees(delta_angle_rad)), incremental=True)
             return True
 
         if pointer_angle_rad is not None and payload.action_type != DRAG_ACTION_END:
@@ -1632,7 +1717,7 @@ class ViewerOperationsMixin:
             view.drag_origin_arcball_y = None
             return False
 
-        apply_absolute_delta(absolute_delta)
+        apply_delta(absolute_delta)
         return True
 
     def _handle_fusion_scroll(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
@@ -1656,7 +1741,9 @@ class ViewerOperationsMixin:
                 group_view.drag_origin_offset_x = group_view.offset_x
                 group_view.drag_origin_offset_y = group_view.offset_y
             return
-        if payload.action_type == DRAG_ACTION_MOVE:
+        # The queue may coalesce every move into a tagged release. Its
+        # displacement is measured from pointer down, never the last preview.
+        if payload.action_type == DRAG_ACTION_MOVE or self._is_authoritative_drag_end(payload):
             for group_view in group_views:
                 base_x = group_view.drag_origin_offset_x if group_view.drag_origin_offset_x is not None else group_view.offset_x
                 base_y = group_view.drag_origin_offset_y if group_view.drag_origin_offset_y is not None else group_view.offset_y
@@ -1666,7 +1753,8 @@ class ViewerOperationsMixin:
             if group is not None:
                 self._clear_fusion_registration_overlay_frame_locks(group)
                 group.fusion_revision += 1
-            return
+            if payload.action_type == DRAG_ACTION_MOVE:
+                return
         if payload.action_type == DRAG_ACTION_END:
             for group_view in group_views:
                 group_view.drag_origin_offset_x = None
@@ -1792,7 +1880,8 @@ class ViewerOperationsMixin:
             base_ww = float(group.drag_origin_window_width if group.drag_origin_window_width is not None else target_window.window_width or 0.0)
             base_wl = float(group.drag_origin_window_center if group.drag_origin_window_center is not None else target_window.window_center or 0.0)
             sensitivity = self._resolve_window_drag_sensitivity(base_ww)
-            target_window.window_width = base_ww + float(payload.x or 0.0) * sensitivity
+            width = base_ww + float(payload.x or 0.0) * sensitivity
+            target_window.window_width = width if width > 0 else float(WINDOW_WIDTH_MIN)
             target_window.window_center = base_wl - float(payload.y or 0.0) * sensitivity
             if payload.action_type == DRAG_ACTION_END:
                 group.drag_origin_window_width = None
@@ -1843,6 +1932,12 @@ class ViewerOperationsMixin:
         group = view.view_group
         if group is None:
             return False
+        # Validate before changing the palette, unit or any other linked state.
+        control = payload.fusion_pet_control_window_max
+        if control is not None:
+            if not np.isfinite(control) or control <= 0:
+                raise HTTPException(status_code=400, detail="Fusion PET control window max must be positive and finite")
+            control = max(control, 1e-6)
         should_finalize_drag = payload.action_type == DRAG_ACTION_END
         changed = False
         if payload.fusion_alpha is not None:
@@ -1865,12 +1960,26 @@ class ViewerOperationsMixin:
             if group.fusion_window_target != next_target:
                 group.fusion_window_target = next_target
                 changed = True
+        verified_reset = False
+        verified_low = 0.0
         if payload.fusion_pet_unit is not None:
             next_unit = self._normalize_fusion_pet_unit(payload.fusion_pet_unit)
-            if group.fusion_pet_unit != next_unit:
+            # Only an exact automatic range for this grid and unit may restore
+            # a calibrated floor or replace a user's previous control ceiling.
+            check_reset = payload.fusion_pet_window_min is not None and payload.fusion_pet_window_max is not None
+            unit_changed = group.fusion_pet_unit != next_unit
+            if unit_changed or check_reset:
                 _, _, pet_series = self._resolve_fusion_group_series(view)
                 pet_volume = self._get_series_volume(pet_series)
                 pet_display = self._build_fusion_pet_display_volume(pet_series, pet_volume, next_unit)
+                if check_reset and pet_display.auto_range == (
+                    payload.fusion_pet_window_min, payload.fusion_pet_window_max,
+                ):
+                    verified_reset = True
+                    verified_low = pet_display.auto_range[0]
+                    if control is None:
+                        control = derive_pet_control_range_max(pet_display.auto_range[1], pet_display.unit)
+            if unit_changed:
                 group.fusion_pet_unit = pet_display.unit
                 pet_ww, pet_wl = self._derive_default_pet_window_for_display_volume(pet_display)
                 group.fusion_pet_window.window_width = pet_ww
@@ -1881,6 +1990,10 @@ class ViewerOperationsMixin:
                     pet_display.unit,
                 )
                 changed = True
+        # Apply the new ceiling before interpreting endpoints from the same command.
+        if control is not None and group.fusion_pet_control_window_max != control:
+            group.fusion_pet_control_window_max = control
+            changed = True
         if payload.fusion_pet_window_min is not None or payload.fusion_pet_window_max is not None:
             current_high = self._resolve_window_max(group.fusion_pet_window.window_width, group.fusion_pet_window.window_center)
             next_high = (
@@ -1895,27 +2008,21 @@ class ViewerOperationsMixin:
                 and np.isfinite(float(group.fusion_pet_control_window_max))
             ):
                 next_high = min(next_high, float(group.fusion_pet_control_window_max))
-            if self._set_fusion_pet_window_range(group, min_value=0.0, max_value=next_high):
+            # Legacy upper-only inputs below the minimum still start at zero.
+            if not verified_reset:
+                next_high = max(1e-6, next_high)
+            if self._set_fusion_pet_window_range(group, min_value=verified_low, max_value=next_high):
                 changed = True
-        if payload.fusion_pet_control_window_max is not None:
-            next_control_max = float(payload.fusion_pet_control_window_max)
-            if not np.isfinite(next_control_max) or next_control_max <= 0:
-                raise HTTPException(status_code=400, detail="Fusion PET control window max must be positive and finite")
-            if (
-                group.fusion_pet_control_window_max is None
-                or abs(float(group.fusion_pet_control_window_max) - next_control_max) > 1e-6
-            ):
-                group.fusion_pet_control_window_max = next_control_max
-                changed = True
+        elif control is not None:
             current_high = self._resolve_window_max(
                 group.fusion_pet_window.window_width,
                 group.fusion_pet_window.window_center,
             )
-            if current_high is not None and float(current_high) > next_control_max:
+            if current_high is not None and float(current_high) > control:
                 if self._set_fusion_pet_window_range(
                     group,
                     min_value=0.0,
-                    max_value=next_control_max,
+                    max_value=control,
                 ):
                     changed = True
         if changed:
@@ -1924,7 +2031,21 @@ class ViewerOperationsMixin:
             for group_view in self._get_group_views(view):
                 self._sync_fusion_view_state_from_group(group_view)
                 group_view.is_initialized = True
-        return changed or should_finalize_drag
+        # Changing tools does not change geometry or invalidate a numeric slice.
+        # Freeze the last displayed pose, but release both kinds of drag origin.
+        cancelled = False
+        if payload.fusion_manual_registration is not None:
+            group.fusion_manual_registration = payload.fusion_manual_registration
+            if not group.fusion_manual_registration:
+                group.fusion_manual_drag = None
+                cancelled = group.crosshair_drag_origin_center is not None or group.group_id in self._fusion_patient_drags
+                group.crosshair_drag_origin_center = None
+                self._fusion_patient_drags.pop(group.group_id, None)
+                self._fusion_registration_preview_drags.pop(group.group_id, None)
+                self._clear_fusion_registration_overlay_frame_locks(group)
+                for sibling in self._get_group_views(view):
+                    sibling.drag_origin_arcball_x = sibling.drag_origin_arcball_y = None
+        return changed or should_finalize_drag or cancelled
 
     @staticmethod
     def _finite_or_default(value: float | int | None, default: float) -> float:
@@ -1973,22 +2094,49 @@ class ViewerOperationsMixin:
                 continue
             try:
                 self._render_fusion_view(group_view, image_format="png", fast_preview=False)
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "failed to prime fusion registration preview cache view_id=%s group_id=%s",
+                    "failed to prime fusion registration preview cache view_id=%s group_id=%s error_type=%s",
                     group_view.view_id,
                     group.group_id,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
 
     def _handle_fusion_registration(self, view: ViewRecord, payload: ViewOperationRequest) -> bool:
         group = view.view_group
         if group is None:
+            if payload.expected_registration is not None:
+                raise HTTPException(409, "Fusion registration is unavailable.")
             return False
         sub_op = str(payload.sub_op_type or "translate").strip().lower()
-        if payload.coordinate_space == "patient-lps" and sub_op in {"translate", "rotate"}:
-            from app.services.fusion_patient_interaction import apply_patient_fusion_registration
-            return apply_patient_fusion_registration(self, view, payload)
+        compat.view_group_registry.require_live_fusion(group)
+        if sub_op == "load":
+            changed = self._load_fusion_registration_sidecar(view, payload.fusion_registration_file)
+            group.fusion_manual_drag = None
+            return changed
+        if sub_op == "save" and payload.expected_registration is not None:
+            # Check on dequeue, after preceding gestures in the shared group have
+            # actually completed. A refused command must preserve a newer gesture.
+            group, ct, pet = self._resolve_fusion_group_series(view)
+            snapshot = self._registration_snapshot(group)
+            self._require_registration_pose(snapshot, payload.expected_registration)
+            with self._commit_fusion_registration(view, snapshot, ct, pet) as live:
+                if live.fusion_manual_drag is not None or live.group_id in self._fusion_patient_drags:
+                    raise HTTPException(409, "Finish the current registration gesture first.")
+                compat.view_group_registry.save_fusion_registration(live, captured=snapshot.fusion_registration)
+                self._fusion_registration_preview_drags.pop(live.group_id, None)
+                live.fusion_revision += 1
+            return True
+        if sub_op not in {"save", "reset"}:
+            disabled = group.fusion_manual_registration is False
+            if disabled or expired_canvas_drag(group, payload):
+                raise ManualRegistrationRejected(disabled=disabled)
+            if payload.coordinate_space == "patient-lps" and sub_op in {"translate", "rotate"}:
+                changed = apply_patient_fusion_registration(self, view, payload)
+                group.fusion_manual_drag = None
+                return changed
+        if sub_op in {"save", "reset"} or payload.action_type == DRAG_ACTION_END:
+            group.fusion_manual_drag = None
         self._fusion_patient_drags.pop(group.group_id, None)
         registration = group.fusion_registration
         if sub_op == "reset":
@@ -1997,13 +2145,11 @@ class ViewerOperationsMixin:
             group.fusion_registration = FusionRegistrationState()
         elif sub_op == "save":
             self._fusion_registration_preview_drags.pop(group.group_id, None)
-            compat.view_group_registry.save_fusion_registration(group)
-        elif sub_op == "load":
-            self._fusion_registration_preview_drags.pop(group.group_id, None)
-            self._clear_fusion_registration_overlay_frame_locks(group)
-            return self._load_fusion_registration_sidecar(view, payload.fusion_registration_file)
+            with compat.series_registry.publication_guard():
+                compat.view_group_registry.save_fusion_registration(group)
         elif payload.action_type == DRAG_ACTION_START:
             group.rotation_drag = None
+            group.fusion_manual_drag = registration_drag_key(payload)
             origin_registration = self._copy_fusion_registration_state(registration)
             group.crosshair_drag_origin_center = (
                 registration.translate_row_mm,
@@ -2039,14 +2185,16 @@ class ViewerOperationsMixin:
                 saved=bool(registration.saved),
             )
             if sub_op == "rotate":
+                sampling_sign = self._fusion_sampling_angle_sign(view, group)
+                # The sign of a turn changes only under an odd number of mirrors.
+                screen_sign = -1 if view.hor_flip != view.ver_flip else 1
                 changed = self._apply_fusion_registration_rotation_drag(
                     view,
                     payload,
                     registration,
                     origin_registration=origin_registration,
-                    origin_row=origin_row,
-                    origin_col=origin_col,
-                    origin_rotation=origin_rotation,
+                    sampling_sign=sampling_sign,
+                    screen_sign=screen_sign,
                 )
                 if not changed:
                     if payload.action_type == DRAG_ACTION_END:
@@ -2066,7 +2214,7 @@ class ViewerOperationsMixin:
             registration.saved = False
             if payload.action_type in {DRAG_ACTION_MOVE, DRAG_ACTION_END}:
                 effective_rotation_delta = (
-                    float(registration.rotation_degrees) - float(origin_rotation)
+                    (float(registration.rotation_degrees) - origin_rotation) * sampling_sign * screen_sign
                     if sub_op == "rotate"
                     else None
                 )
@@ -2099,22 +2247,46 @@ class ViewerOperationsMixin:
     @staticmethod
     def _require_finite_fusion_registration_number(value: object, name: str) -> float:
         try:
+            if isinstance(value, bool):
+                raise ValueError
             number = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=f"{name} must be a finite number") from exc
         if not np.isfinite(number):
             raise HTTPException(status_code=400, detail=f"{name} must be a finite number")
         return number
 
     @staticmethod
-    def _fusion_registration_sidecar_matches_series(sidecar_series: dict[str, object], series: SeriesRecord) -> bool:
+    def _fusion_registration_sidecar_matches_series(
+        sidecar_series: dict[str, object], series: SeriesRecord, version: int
+    ) -> bool:
         sidecar_series_id = str(sidecar_series.get("seriesId") or "").strip()
         sidecar_uid = str(sidecar_series.get("seriesInstanceUid") or "").strip()
         current_uid = str(series.series_instance_uid or "").strip()
-        return bool(
-            (sidecar_series_id and sidecar_series_id == series.series_id)
-            or (sidecar_uid and current_uid and sidecar_uid == current_uid)
-        )
+        if sidecar_uid and sidecar_uid != current_uid:
+            return False
+        fingerprint = fusion_source_fingerprint(series)
+        if version == 2:
+            return sidecar_uid == current_uid and sidecar_series.get("sourceFingerprint") == fingerprint
+        # Never reinterpret a partially stripped v2 file as an old UID-only registration.
+        if "sourceFingerprint" in sidecar_series or series.fusion_source_replaced:
+            return False
+        if sidecar_series_id and sidecar_series_id == series.series_id:
+            return True
+        # v1 lacks an authority or content proof. Keep its moved-file fallback
+        # only for a unique unqualified source with no contradictory registration.
+        if not sidecar_uid or series.patient_id_scope != () or series.is_virtual:
+            return False
+        for other in compat.series_registry.list_all(workspace_id=series.workspace_id):
+            if other.series_id == series.series_id:
+                continue
+            if other.is_virtual or other.series_instance_uid != current_uid:
+                if other.series_id == sidecar_series_id:
+                    return False
+                continue
+            if not series.matches_patient(other) or fusion_source_fingerprint(other) != fingerprint:
+                return False
+        return True
 
     def _load_fusion_registration_sidecar(
         self,
@@ -2122,55 +2294,58 @@ class ViewerOperationsMixin:
         sidecar_payload: dict[str, Any] | None,
     ) -> bool:
         payload = self._require_fusion_registration_mapping(sidecar_payload, "fusionRegistrationFile")
-        if payload.get("format") != "DicomVisionFusionRegistration":
+        version = payload.get("version", 1)
+        if (payload.get("format") != "DicomVisionFusionRegistration"
+                or type(version) is not int or version not in (1, 2)):
             raise HTTPException(status_code=400, detail="Unsupported registration file format")
 
         group, ct_series, pet_series = self._resolve_fusion_group_series(view)
+        snapshot = self._registration_snapshot(group)
         ct_payload = self._require_fusion_registration_mapping(payload.get("ct"), "ct")
         pet_payload = self._require_fusion_registration_mapping(payload.get("pet"), "pet")
-        if not self._fusion_registration_sidecar_matches_series(ct_payload, ct_series):
+        if not self._fusion_registration_sidecar_matches_series(ct_payload, ct_series, version):
             raise HTTPException(status_code=400, detail="Registration file CT series does not match the current fusion view")
-        if not self._fusion_registration_sidecar_matches_series(pet_payload, pet_series):
+        if not self._fusion_registration_sidecar_matches_series(pet_payload, pet_series, version):
             raise HTTPException(status_code=400, detail="Registration file PET series does not match the current fusion view")
 
         registration_payload = self._require_fusion_registration_mapping(payload.get("registration"), "registration")
-        group.fusion_registration.translate_row_mm = self._require_finite_fusion_registration_number(
-            registration_payload.get("translateRowMm"),
-            "registration.translateRowMm",
+        number = self._require_finite_fusion_registration_number
+        registration = FusionRegistrationState(
+            translate_row_mm=number(registration_payload.get("translateRowMm"), "registration.translateRowMm"),
+            translate_col_mm=number(registration_payload.get("translateColMm"), "registration.translateColMm"),
+            rotation_degrees=number(registration_payload.get("rotationDegrees"), "registration.rotationDegrees"),
         )
-        group.fusion_registration.translate_col_mm = self._require_finite_fusion_registration_number(
-            registration_payload.get("translateColMm"),
-            "registration.translateColMm",
-        )
-        group.fusion_registration.rotation_degrees = self._require_finite_fusion_registration_number(
-            registration_payload.get("rotationDegrees"),
-            "registration.rotationDegrees",
-        )
-        self._clear_fusion_registration_overlay_frame_locks(group)
-
         pet_unit = pet_payload.get("unit")
         if pet_unit is not None:
-            group.fusion_pet_unit = self._normalize_fusion_pet_unit(str(pet_unit))
-
+            if not isinstance(pet_unit, str):
+                raise HTTPException(400, "Registration PET unit must be text.")
+            pet_unit = self._normalize_fusion_pet_unit(pet_unit)
+        window = None
         window_payload = pet_payload.get("window")
-        if isinstance(window_payload, dict) and (
-            window_payload.get("min") is not None or window_payload.get("max") is not None
-        ):
-            window_min = self._require_finite_fusion_registration_number(
-                window_payload.get("min", 0.0),
-                "pet.window.min",
-            )
-            window_max = self._require_finite_fusion_registration_number(
-                window_payload.get("max"),
-                "pet.window.max",
-            )
-            self._set_fusion_pet_window_range(group, min_value=window_min, max_value=window_max)
+        if window_payload is not None:
+            window_payload = self._require_fusion_registration_mapping(window_payload, "pet.window")
+            if window_payload.get("min") is not None or window_payload.get("max") is not None:
+                low = number(window_payload.get("min", 0.0), "pet.window.min")
+                high = number(window_payload.get("max"), "pet.window.max")
+                if high <= low or not np.isfinite([high - low, high + low]).all():
+                    raise HTTPException(400, "Invalid registration PET window range.")
+                window = low, high
 
-        compat.view_group_registry.save_fusion_registration(group)
-        group.fusion_revision += 1
-        for group_view in self._get_group_views(view):
-            self._sync_fusion_view_state_from_group(group_view)
-            group_view.is_initialized = True
+        # Keep transforms, display settings and any in-progress drag intact until validation succeeds.
+        with self._commit_fusion_registration(view, snapshot, ct_series, pet_series):
+            self._fusion_patient_drags.pop(group.group_id, None)
+            self._fusion_registration_preview_drags.pop(group.group_id, None)
+            self._clear_fusion_registration_overlay_frame_locks(group)
+            group.fusion_registration = registration
+            if pet_unit is not None:
+                group.fusion_pet_unit = pet_unit
+            if window is not None:
+                self._set_fusion_pet_window_range(group, min_value=window[0], max_value=window[1])
+            compat.view_group_registry.save_fusion_registration(group)
+            group.fusion_revision += 1
+            for group_view in self._get_group_views(view):
+                self._sync_fusion_view_state_from_group(group_view)
+                group_view.is_initialized = True
         return True
 
     def _get_fusion_reference_plane(self, view: ViewRecord) -> PlanePose:
@@ -2334,14 +2509,14 @@ class ViewerOperationsMixin:
             previous_center = (float(view.mpr_axial_index), float(view.mpr_coronal_index), float(view.mpr_sagittal_index))
             next_center = np.array(previous_center, dtype=np.float64)
             if target_viewport == MPR_VIEWPORT_CORONAL:
-                next_center[2] = float(max(0.0, min(image_x - 0.5, width - 1)))
-                next_center[0] = float(max(0.0, min(depth - image_y - 0.5, depth - 1)))
+                next_center[2] = float(max(0.0, min(image_x, width - 1)))
+                next_center[0] = float(max(0.0, min(depth - 1 - image_y, depth - 1)))
             elif target_viewport == MPR_VIEWPORT_SAGITTAL:
-                next_center[1] = float(max(0.0, min(image_x - 0.5, height - 1)))
-                next_center[0] = float(max(0.0, min(depth - image_y - 0.5, depth - 1)))
+                next_center[1] = float(max(0.0, min(image_x, height - 1)))
+                next_center[0] = float(max(0.0, min(depth - 1 - image_y, depth - 1)))
             else:
-                next_center[2] = float(max(0.0, min(image_x - 0.5, width - 1)))
-                next_center[1] = float(max(0.0, min(image_y - 0.5, height - 1)))
+                next_center[2] = float(max(0.0, min(image_x, width - 1)))
+                next_center[1] = float(max(0.0, min(image_y, height - 1)))
 
         center_changed = not np.allclose(next_center, np.asarray(previous_center, dtype=np.float64), atol=1e-6)
 

@@ -275,8 +275,11 @@ def test_surface_preview_and_final_share_session_key(monkeypatch) -> None:
     assert list(renderer._sessions.keys()) == [("surface-view", "shared")]
 
 
-def test_3d_mode_and_surface_config_handlers_initialize_surface_state() -> None:
+def test_3d_mode_and_surface_config_handlers_initialize_surface_state(monkeypatch) -> None:
     service = ViewerService()
+    series = _build_series()
+    series.instances = [SimpleNamespace(ct_hu_supported=True) for _ in range(3)]
+    monkeypatch.setattr("app.services.viewer.operations.compat.series_registry.get", lambda *_a, **_kw: series)
     view = ViewRecord(view_id="surface-view", series_id="surface-series", view_type="3D")
 
     service._handle_render_3d_mode(

@@ -617,7 +617,10 @@ def test_fusion_registration_pet_axial_preview_returns_complete_backend_frame(mo
     assert result.meta.fusion_info.pane_role == FUSION_PANE_PET_AXIAL
     preview = Image.open(io.BytesIO(result.image_bytes)).convert("RGB")
     assert preview.size == (64, 64)
-    _assert_near_white(np.asarray(preview)[:, :4])
+    # The displacement exposes missing cells *inside* the resampled image.
+    # Do not invert them into valid zero activity. The real zero band remains white.
+    assert int(np.max(np.asarray(preview)[:, :4])) <= 5
+    _assert_near_white(np.asarray(preview)[:, 12:15])
     assert result.extra_image_bytes == {}
 
 
@@ -974,7 +977,8 @@ def test_fusion_overlay_expands_source_plane_to_avoid_registered_pet_crop() -> N
     assert result.pixels.shape[1] > ct_volume.shape[2] + 8
 
 
-def test_fusion_overlay_positive_registration_rotation_is_screen_clockwise() -> None:
+def test_positive_sampling_angle_on_the_identity_grid_is_screen_clockwise() -> None:
+    # This basis (slice, row, column) has the opposite handedness to an axial CT.
     ct_volume = np.zeros((5, 101, 101), dtype=np.float32)
     pet_volume = np.zeros_like(ct_volume)
     pet_volume[:, 50, 70] = 12.0
@@ -1274,8 +1278,9 @@ def test_pet_coronal_mip_projection_uses_pet_volume_world_coordinates() -> None:
 
     assert projection is not None
     assert projection.reference_world == pytest.approx((12.0, 5.0, 12.0))
-    assert projection.reference_x == pytest.approx(3.0 / 7.0)
-    assert projection.reference_y == pytest.approx(4.0 / 9.0)
+    # The center sample (3, 4) lies halfway across the 7 x 9 bitmap.
+    assert projection.reference_x == pytest.approx(.5)
+    assert projection.reference_y == pytest.approx(.5)
 
 
 def test_fusion_coronal_mip_initial_fit_uses_physical_aspect() -> None:
@@ -2099,7 +2104,7 @@ def test_fusion_registration_move_broadcasts_overlay_and_pet_axial_backend_previ
     assert end.mode == "broadcast"
     assert end.fast_preview is False
     assert end.metadata_mode == "full"
-    assert end.broadcast_viewports == (FUSION_PANE_OVERLAY_AXIAL, FUSION_PANE_PET_AXIAL)
+    assert end.broadcast_viewports is None  # Every linked pane receives the settled revision.
 
 
 def test_fusion_registration_end_applies_final_delta_without_move() -> None:
@@ -2778,6 +2783,51 @@ def test_fusion_config_pet_unit_updates_group_and_resets_pet_window(monkeypatch)
     assert group.fusion_revision == 1
 
 
+@pytest.mark.parametrize(
+    ("unit", "unit_label", "window_label"),
+    [
+        ("SUVbw", "g/ml (SUVbw)", "SUV:0.75--12.50g/ml (SUVbw)"),
+        ("SUVbsa", "cm²/ml (SUVbsa)", "SUV:0.75--12.50cm²/ml (SUVbsa)"),
+        ("SUL", "g/ml (SUL, Janmahasatian)", "SUV:0.75--12.50g/ml (SUL)"),
+        ("kBqml", "kBq/ml", "PET:0.75--12.50kBq/ml"),
+        ("source", "Source", "PET:0.75--12.50Source"),
+    ],
+)
+def test_pet_corner_info_names_normalization_for_the_same_range(
+    unit: str, unit_label: str, window_label: str
+) -> None:
+    display = FusionPetDisplayVolume(
+        volume=np.zeros((1, 2, 2), dtype=np.float32), unit=unit, unit_label=unit_label
+    )
+    info = CornerInfoOverlay(
+        bottom_left=("W: 11.75 L: 6.625", "3.3mm"),
+        tags={"windowLevel": ("W: 11.75 L: 6.625",), "sliceThickness": ("3.3mm",)},
+    )
+    updated = ViewerService()._with_pet_window_corner_info(info, display, 11.75, 6.625)
+    assert updated.tags["windowLevel"] == (window_label,)
+    assert updated.bottom_left == (window_label, "3.3mm")
+    assert updated.tags["sliceThickness"] == ("3.3mm",)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "limits"),
+    [
+        (0, 0.001, "0.00--0.001"),
+        (0.7501, 0.7502, "0.7501--0.7502"),
+        (0.750001, 0.750003, "0.750001--0.750003"),
+        (10.00001, 10.00002, "10.00001--10.00002"),
+        (-0.7502, -0.7501, "-0.7502---0.7501"),
+        (0, 3.1769139766693, "0.00--3.18"),
+    ],
+)
+def test_pet_corner_info_preserves_distinct_limits(low: float, high: float, limits: str) -> None:
+    display = FusionPetDisplayVolume(
+        volume=np.zeros((1, 2, 2), dtype=np.float32), unit="SUL", unit_label="g/ml (SUL)"
+    )
+    label = ViewerService()._build_pet_window_label(display, high - low, (low + high) / 2)
+    assert label == f"SUV:{limits}g/ml (SUL)"
+
+
 def test_fusion_pet_corner_info_uses_pet_window_label() -> None:
     display = FusionPetDisplayVolume(
         volume=np.zeros((2, 2, 2), dtype=np.float32),
@@ -2791,8 +2841,8 @@ def test_fusion_pet_corner_info_uses_pet_window_label() -> None:
 
     updated = ViewerService()._with_pet_window_corner_info(corner_info, display, 8.0, 4.0)
 
-    assert updated.tags["windowLevel"] == ("SUV:0.00--8.00g/ml",)
-    assert updated.bottom_left[0] == "SUV:0.00--8.00g/ml"
+    assert updated.tags["windowLevel"] == ("SUV:0.00--8.00g/ml (SUVbw)",)
+    assert updated.bottom_left[0] == "SUV:0.00--8.00g/ml (SUVbw)"
     assert "W: 8 L: 4" not in updated.bottom_left
 
 
@@ -2809,8 +2859,8 @@ def test_fusion_pet_corner_info_replaces_leaked_ct_window_label() -> None:
 
     updated = ViewerService()._with_pet_window_corner_info(corner_info, display, 4.49, 2.245)
 
-    assert updated.tags["windowLevel"] == ("SUV:0.00--4.49g/ml",)
-    assert updated.bottom_left[0] == "SUV:0.00--4.49g/ml"
+    assert updated.tags["windowLevel"] == ("SUV:0.00--4.49g/ml (SUVbw)",)
+    assert updated.bottom_left[0] == "SUV:0.00--4.49g/ml (SUVbw)"
     assert "W: 400 L: 40" not in updated.bottom_left
 
 
@@ -2938,7 +2988,7 @@ def _export_test_series(series_id: str, modality: str, description: str) -> Seri
         series_id=series_id,
         folder_path="",
         series_instance_uid=f"1.2.826.0.1.3680043.10.5432.{uid_suffix}",
-        study_instance_uid="study",
+        study_instance_uid="1.2.826.0.1.3680043.10.5432.99",
         patient_id="patient",
         patient_name="Patient",
         study_date="20200101",
@@ -2971,6 +3021,7 @@ def _export_test_group_and_view() -> tuple[ViewGroupRecord, ViewRecord]:
 
 
 def _patch_export_dependencies(
+    tmp_path,
     monkeypatch,
     service: ViewerService,
     group: ViewGroupRecord,
@@ -2979,11 +3030,32 @@ def _patch_export_dependencies(
     ct_volume: np.ndarray | None = None,
     pet_volume: np.ndarray | None = None,
 ) -> tuple[SeriesRecord, SeriesRecord]:
+    from hashlib import sha256
+    from app.core.source_file import FileStamp
+
     ct_series = _export_test_series("ct", "CT", "CT")
     pet_series = _export_test_series("pet", "PT", "PET FDG SUV")
     ct_data = ct_volume if ct_volume is not None else np.zeros((2, 3, 4), dtype=np.float32)
+    depth, rows, cols = ct_data.shape
+    for record in (ct_series, pet_series):
+        path = tmp_path / f"{record.series_id}.dcm"
+        data = record.series_instance_uid.encode()
+        path.write_bytes(data)
+        suffix = "2" if record is ct_series else "128"
+        for i in range(depth):
+            record.instances.append(InstanceRecord(
+                path, f"{record.series_instance_uid}.{i}", i + 1, rows, cols,
+                registered_stamp=FileStamp.from_path(path), content_digest=sha256(data).digest(),
+                frame_of_reference_uid="1.2.3.999", sop_class_uid=f"1.2.840.10008.5.1.4.1.1.{suffix}",
+                pixel_spacing=(1., 1.), image_orientation_patient=(1., 0., 0., 0., 1., 0.),
+                image_position_patient=(0., 0., float(i)), slice_thickness=1.,
+            ))
     pet_data = pet_volume if pet_volume is not None else np.arange(np.prod(ct_data.shape), dtype=np.float32).reshape(ct_data.shape)
-    geometry = build_identity_geometry(tuple(int(value) for value in ct_data.shape))
+    from dataclasses import replace
+    affine = np.eye(4)
+    affine[:3, :3] = np.eye(3)[::-1]
+    geometry = replace(build_identity_geometry(tuple(ct_data.shape)), patient_referenced=True,
+                       ijk_to_world=affine, world_to_ijk=affine.copy())
 
     monkeypatch.setattr("app.services.viewer_service.view_registry.get", lambda *_args, **_kwargs: view)
     monkeypatch.setattr(service, "_resolve_fusion_group_series", lambda _view: (group, ct_series, pet_series))
@@ -3038,10 +3110,16 @@ def _registration_sidecar_payload(
     }
 
 
-def test_fusion_registration_export_writes_br_sidecar(tmp_path, monkeypatch) -> None:
+@pytest.fixture
+def registered_fusion_export(tmp_path, monkeypatch):
     service = ViewerService()
     group, view = _export_test_group_and_view()
-    _patch_export_dependencies(monkeypatch, service, group, view)
+    records = _patch_export_dependencies(tmp_path, monkeypatch, service, group, view)
+    return service, group, view, records
+
+
+def test_fusion_registration_export_writes_br_sidecar(tmp_path, registered_fusion_export) -> None:
+    service, group, view, _ = registered_fusion_export
 
     response = service.export_fusion_registration(
         FusionRegistrationExportRequest(
@@ -3060,6 +3138,7 @@ def test_fusion_registration_export_writes_br_sidecar(tmp_path, monkeypatch) -> 
     assert file_path.exists()
     payload = json.loads(file_path.read_text(encoding="utf-8"))
     assert payload["format"] == "DicomVisionFusionRegistration"
+    assert payload["version"] == 2 and payload["ct"]["sourceFingerprint"] != payload["pet"]["sourceFingerprint"]
     assert payload["ct"]["seriesId"] == "ct"
     assert payload["pet"]["seriesId"] == "pet"
     assert payload["pet"]["unit"] == "SUVbw"
@@ -3073,6 +3152,7 @@ def test_fusion_registration_export_writes_derived_dicom_series(tmp_path, monkey
     group, view = _export_test_group_and_view()
     group.fusion_pet_unit = "source"
     _, pet_series = _patch_export_dependencies(
+        tmp_path,
         monkeypatch,
         service,
         group,
@@ -3120,10 +3200,8 @@ def test_fusion_registration_export_writes_derived_dicom_series(tmp_path, monkey
     assert float(dataset[(0x0011, 0x1005)].value) == pytest.approx(6.0)
 
 
-def test_fusion_registration_artifact_exports_br_json(monkeypatch) -> None:
-    service = ViewerService()
-    group, view = _export_test_group_and_view()
-    _patch_export_dependencies(monkeypatch, service, group, view)
+def test_fusion_registration_artifact_exports_br_json(registered_fusion_export) -> None:
+    service, group, view, _ = registered_fusion_export
 
     result = service.export_fusion_registration_artifact(
         FusionRegistrationArtifactExportRequest(
@@ -3138,16 +3216,18 @@ def test_fusion_registration_artifact_exports_br_json(monkeypatch) -> None:
     assert result.media_type == "application/json"
     assert result.extra_headers == {"x-dicomvision-artifact-kind": "br", "x-dicomvision-file-count": "1"}
     assert payload["format"] == "DicomVisionFusionRegistration"
+    assert payload["version"] == 2 and payload["ct"]["sourceFingerprint"] != payload["pet"]["sourceFingerprint"]
     assert payload["pet"]["unit"] == "SUVbw"
     assert payload["registration"]["translateRowMm"] == pytest.approx(1.5)
     assert group.fusion_registration.saved is True
 
 
-def test_fusion_registration_artifact_exports_derived_dicom_zip(monkeypatch) -> None:
+def test_fusion_registration_artifact_exports_derived_dicom_zip(tmp_path, monkeypatch) -> None:
     service = ViewerService()
     group, view = _export_test_group_and_view()
     group.fusion_pet_unit = "source"
     _, pet_series = _patch_export_dependencies(
+        tmp_path,
         monkeypatch,
         service,
         group,
@@ -3191,7 +3271,7 @@ def test_fusion_registration_quantitative_dicom_export_rejects_non_source_unit(
 ) -> None:
     service = ViewerService()
     group, view = _export_test_group_and_view()
-    _patch_export_dependencies(monkeypatch, service, group, view)
+    _patch_export_dependencies(tmp_path, monkeypatch, service, group, view)
 
     with pytest.raises(HTTPException) as error:
         service.export_fusion_registration(
@@ -3206,10 +3286,8 @@ def test_fusion_registration_quantitative_dicom_export_rejects_non_source_unit(
     assert "Source unit" in str(error.value.detail)
 
 
-def test_fusion_registration_load_applies_matching_br_payload(monkeypatch) -> None:
-    service = ViewerService()
-    group, view = _export_test_group_and_view()
-    ct_series, pet_series = _patch_export_dependencies(monkeypatch, service, group, view)
+def test_fusion_registration_load_applies_matching_br_payload(registered_fusion_export) -> None:
+    service, group, view, (ct_series, pet_series) = registered_fusion_export
     payload = _registration_sidecar_payload(ct_series, pet_series)
 
     changed = service._handle_fusion_registration(
@@ -3233,10 +3311,8 @@ def test_fusion_registration_load_applies_matching_br_payload(monkeypatch) -> No
     assert group.fusion_revision == 1
 
 
-def test_fusion_registration_load_rejects_mismatched_series(monkeypatch) -> None:
-    service = ViewerService()
-    group, view = _export_test_group_and_view()
-    ct_series, pet_series = _patch_export_dependencies(monkeypatch, service, group, view)
+def test_fusion_registration_load_rejects_mismatched_series(registered_fusion_export) -> None:
+    service, group, view, (ct_series, pet_series) = registered_fusion_export
     payload = _registration_sidecar_payload(ct_series, pet_series)
     payload["pet"] = {**payload["pet"], "seriesId": "other-pet", "seriesInstanceUid": "9.9.9"}
 
@@ -3252,10 +3328,8 @@ def test_fusion_registration_load_rejects_mismatched_series(monkeypatch) -> None
         )
 
 
-def test_fusion_registration_load_rejects_invalid_payload(monkeypatch) -> None:
-    service = ViewerService()
-    group, view = _export_test_group_and_view()
-    ct_series, pet_series = _patch_export_dependencies(monkeypatch, service, group, view)
+def test_fusion_registration_load_rejects_invalid_payload(registered_fusion_export) -> None:
+    service, group, view, (ct_series, pet_series) = registered_fusion_export
     payload = _registration_sidecar_payload(ct_series, pet_series, rotation_degrees=float("nan"))
 
     with pytest.raises(HTTPException, match="finite number"):

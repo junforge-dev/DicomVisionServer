@@ -20,11 +20,13 @@ from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
 
 from app.core.logging import get_logger
+from app.core.patient_identity import is_linkable_uid
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import FourDPhaseItem, FourDPhasesResponse, SeriesSummary, SeriesViewCapability
 from app.services.dicom_compatibility import get_instances_volume_compatibility
-from app.services.dicom_cache import dicom_cache
+from app.services.dicom_cache import CachedDicom, dicom_cache
+from app.services.mr_display import apply_scalar_window
 from app.services.gated_ct import GATED_DESCRIPTION, source_signature
 from app.services.dicom_geometry import (
     build_standardized_volume, get_dataset_orientation, get_dataset_position, get_standardized_axis_mapping,
@@ -76,6 +78,9 @@ class PhaseEntry:
 def _unique_series(records: list[SeriesRecord]) -> dict[str, SeriesRecord | None]:
     by_id: dict[str, SeriesRecord | None] = {}
     for record in records:
+        # A mixed snapshot cannot attest that the retained phases are the entire cycle.
+        if record.workspace_id != records[0].workspace_id:
+            return {}
         by_id[record.series_id] = None if record.series_id in by_id else record
     return by_id
 
@@ -85,13 +90,46 @@ def _digest(parts: object) -> str:
 
 
 def _valid_uid(uid: str | None) -> bool:
-    return isinstance(uid, str) and len(uid) <= 64 and _DICOM_UID_RE.fullmatch(uid) is not None
+    # The stable-key path checks every SOP. Skip constructing a UID object per slice.
+    return (isinstance(uid, str) and len(uid) <= 64 and "." in uid
+            and bool(uid.strip("0.")) and _DICOM_UID_RE.fullmatch(uid) is not None)
 
 
 PHASE_GEOMETRY_REQUIRED = (
     "4D MPR requires compatible volume orientations in the same patient frame. "
     "When all FrameOfReferenceUIDs are absent, only identical source grids can be synchronized."
 )
+
+
+PHASE_SOURCE_CONFLICT = (
+    "Conflicting copies of a DICOM instance prevent 4D playback. Verify the original files "
+    "and load a single complete source in a new workspace."
+)
+
+
+def require_phase_source(*records: SeriesRecord) -> None:
+    if any(record.phase_source_conflict for record in records):
+        raise HTTPException(422, PHASE_SOURCE_CONFLICT)
+
+
+def _conflict_capability() -> SeriesViewCapability:
+    return SeriesViewCapability(supported=False, blockedCode="phase-source-conflict",
+                                blockedReason=PHASE_SOURCE_CONFLICT)
+
+
+def same_phase_owner(records: Iterable[SeriesRecord]) -> bool:
+    """A shared folder, date or phase label is not evidence of a shared study."""
+    owner = None
+    for series in records:
+        if (series.phase_source_conflict or series.invalid_phase_identity or series.patient_id_scope is None
+                or not is_linkable_uid(series.study_instance_uid)):
+            return False
+        current = (series.workspace_id, series.study_instance_uid, series.patient_id,
+                   series.patient_id_issuer, series.patient_id_scope, series.patient_name)
+        if owner is not None and owner != current:
+            return False
+        owner = current
+    return owner is not None
 
 
 def compatible_phase_geometry(phases: Iterable[list[InstanceRecord]]) -> bool:
@@ -116,7 +154,7 @@ def compatible_phase_geometry(phases: Iterable[list[InstanceRecord]]) -> bool:
         first = grid(phases[0])
         if not all(grid(phase) == first for phase in phases[1:]):
             return False
-    elif len(frames) != 1 or not _valid_uid(next(iter(frames))):
+    elif len(frames) != 1 or not is_linkable_uid(next(iter(frames))):
         return False
 
     reference_axes = None
@@ -155,6 +193,28 @@ class FourDService:
             return None
         return GATED_DESCRIPTION.fullmatch((series.series_description or "").strip())
 
+    def refresh_source_conflicts(self, records: list[SeriesRecord]) -> set[str]:
+        """Mark conflicts before choosing a preferred copy or binding virtual phases."""
+        keys: set[tuple[Any, ...]] = set()
+        blocked: set[str] = set()
+        for record in records:
+            if not record.is_image_series or not record.ambiguous_sop_instance_uids:
+                continue
+            if self._detect_series_phase(record) is not None:
+                blocked.add(record.series_id)
+                keys.update(self._build_multi_series_group_keys(record))
+            elif len(self._group_instances_by_dataset_phase(record)) >= 2:
+                blocked.add(record.series_id)
+        if keys:
+            for record in records:
+                if (record.is_image_series and record.series_id not in blocked
+                        and self._detect_series_phase(record) is not None
+                        and keys.intersection(self._build_multi_series_group_keys(record))):
+                    blocked.add(record.series_id)
+        for record in records:
+            record.phase_source_conflict = record.series_id in blocked
+        return blocked
+
     def get_four_d_phases(
         self,
         series_id: str,
@@ -169,7 +229,8 @@ class FourDService:
             return FourDPhasesResponse(seriesId=series_id, isFourDSeries=False, fourDPhaseCount=0, fourDPhases=[])
 
         phase_entries = self._resolve_phase_entries(target_series, series_records)
-        view_capability = self._build_four_d_view_capability(phase_entries)
+        view_capability = (_conflict_capability() if target_series.phase_source_conflict
+                           else self._build_four_d_view_capability(phase_entries))
 
         if len(phase_entries) < 2:
             return FourDPhasesResponse(
@@ -235,6 +296,7 @@ class FourDService:
                 or record.series_id in members or entry.phase.sort_value in phases
                 or record.is_virtual != virtual_group or record.workspace_id != source.workspace_id
                 or record.study_instance_uid != source.study_instance_uid
+                or not source.matches_patient(record)
                 or not _valid_uid(record.series_instance_uid)
             ):
                 return {}
@@ -247,9 +309,10 @@ class FourDService:
                 return {}
             phases.add(entry.phase.sort_value)
             seen_frames.update(frames)
-            members[record.series_id] = _digest(
-                [record.study_instance_uid, record.series_instance_uid, sorted(frames.items())]
-            )
+            identity = [record.study_instance_uid, record.series_instance_uid, sorted(frames.items())]
+            if record.patient_id_scope:
+                identity.append(record.qualified_patient_key)
+            members[record.series_id] = _digest(identity)
         if virtual_group and seen_frames != _instance_frames(source.instances):
             return {}
         if (root.is_virtual or not virtual_group) and root.series_id not in members:
@@ -287,6 +350,12 @@ class FourDService:
             return
 
         summaries_by_id = {summary.series_id: summary for summary in summaries}
+        for record in series_records:
+            if record.phase_source_conflict and (summary := summaries_by_id.get(record.series_id)) is not None:
+                summary.is_four_d_series = False
+                summary.four_d_phase_count = 0
+                summary.four_d_phases = []
+                summary.view_capabilities["4d"] = _conflict_capability()
         by_id = _unique_series(series_records)
         self._apply_multi_series_groups(summaries_by_id, series_records, by_id)
         self._apply_single_series_groups(summaries_by_id, series_records, by_id)
@@ -424,6 +493,10 @@ class FourDService:
     def _entries_for_multi_group(
         self, target_series: SeriesRecord, candidates: list[PhaseCandidate]
     ) -> list[PhaseEntry]:
+        # Validate before dropping duplicate phase numbers or selecting a
+        # subset. Otherwise a conflicting phase can silently disappear.
+        if not same_phase_owner(candidate.series for candidate in candidates):
+            return []
         candidate_count = len(candidates)
         if self._gated_ct_description(target_series):
             # Do not let the legacy browsing tiebreak pick a phase from competing cycles.
@@ -449,6 +522,8 @@ class FourDService:
         series: SeriesRecord,
         series_records: list[SeriesRecord] | None = None,
     ) -> list[PhaseEntry]:
+        if not same_phase_owner((series,)):
+            return []
         if series_records is not None:
             registered_entries = self._resolve_registered_single_series_phase_entries(series, series_records)
             if registered_entries:
@@ -479,6 +554,8 @@ class FourDService:
         self,
         series: SeriesRecord,
     ) -> list[tuple[PhaseValue, list[InstanceRecord]]]:
+        if not same_phase_owner((series,)):
+            return []
         grouped_instances = self._group_instances_by_dataset_phase(series)
         if len(grouped_instances) < 2:
             return []
@@ -520,6 +597,8 @@ class FourDService:
         for candidate in series_records:
             if not candidate.is_virtual or candidate.source_series_id != series.series_id:
                 continue
+            if not same_phase_owner((series, candidate)):
+                return []
             if candidate.four_d_phase_sort_value is None or candidate.four_d_phase_label_value is None:
                 continue
 
@@ -667,9 +746,8 @@ class FourDService:
     def _build_multi_series_group_keys(self, series: SeriesRecord) -> set[tuple[Any, ...]]:
         first = series.instances[0] if series.instances else None
         base_key = (
-            series.study_instance_uid or series.folder_path,
-            series.patient_id,
-            series.patient_id_issuer,
+            series.workspace_id,
+            series.study_instance_uid,
             series.modality or "",
             first.rows if first is not None else None,
             first.columns if first is not None else None,
@@ -689,7 +767,7 @@ class FourDService:
             signature = source_signature(series.instances)
             if signature is None or (signature[0] and not _valid_uid(signature[0])):
                 return set()
-            return {(*base_key, "gated", marker["index"] is not None, series.workspace_id, frame, signature,
+            return {(*base_key, "gated", marker["index"] is not None, frame, signature,
                      marker["acquisition"].strip().casefold(), marker["suffix"].upper())}
         return {(*base_key, group_label_key) for group_label_key in self._build_multi_series_group_label_keys(series)}
 
@@ -852,7 +930,7 @@ class FourDService:
         try:
             return pydicom.dcmread(str(path), stop_before_pixels=True, force=True)
         except Exception as exc:
-            logger.debug("failed to read DICOM header for 4D phase detection path=%s error=%s", path, exc)
+            logger.debug("failed to read DICOM header for 4D phase detection error_type=%s", type(exc).__name__)
             return None
 
     def _build_phase_viewport_image_png(self, instances: list[InstanceRecord], viewport_key: str) -> bytes:
@@ -862,8 +940,7 @@ class FourDService:
             raise HTTPException(status_code=404, detail="4D phase preview is not available")
 
         try:
-            volume = self._build_preview_volume(instances)
-            volume_min, volume_max = self._resolve_window_range(volume)
+            volume, reference = self._build_preview_volume(instances)
             depth, height, width = volume.shape
             if viewport_key == MPR_CORONAL:
                 plane = volume[:, height // 2, :]
@@ -871,27 +948,36 @@ class FourDService:
                 plane = volume[:, :, width // 2]
             else:
                 plane = volume[depth // 2, :, :]
-            return self._encode_plane_png(plane, volume_min, volume_max)
+            if reference.voi_lut is not None:
+                inverted = reference.dataset.PhotometricInterpretation == "MONOCHROME1"
+                gray = reference.voi_lut.apply(plane, inverted)
+            else:
+                ww, wl = reference.window_width, reference.window_center
+                if ww is None or ww <= 0 or wl is None:
+                    low, high = self._resolve_window_range(volume)
+                    ww, wl = high - low, (low + high) / 2
+                gray = apply_scalar_window(plane, reference.dataset, ww, wl)
+            return self._encode_plane_png(gray)
         except Exception as exc:
             if isinstance(exc, HTTPException) and exc.status_code == 409:
                 raise
-            logger.warning("failed to build 4D phase preview image viewport_key=%s error=%s", viewport_key, exc)
+            logger.warning("failed to build 4D phase preview image viewport_key=%s error_type=%s", viewport_key, type(exc).__name__)
             raise HTTPException(status_code=500, detail="Failed to build 4D phase preview") from exc
 
-    def _build_preview_volume(self, instances: list[InstanceRecord]) -> np.ndarray:
+    def _build_preview_volume(self, instances: list[InstanceRecord]) -> tuple[np.ndarray, CachedDicom]:
         selected_instances = self._select_preview_instances(instances)
         slice_entries: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = []
-        first_shape: tuple[int, int] | None = None
+        reference = None
 
         for instance in selected_instances:
             cache_key = instance.sop_instance_uid or instance.path.resolve().as_posix()
             cached = dicom_cache.get_registered(instance, cache_key)
-            pixels = np.asarray(cached.source_pixels, dtype=np.float32)
+            pixels = cached.numeric_pixels() if cached.padding_mask is not None else cached.source_pixels
             if pixels.ndim != 2:
                 raise ValueError("4D preview expects 2D source slices")
-            if first_shape is None:
-                first_shape = pixels.shape
-            elif pixels.shape != first_shape:
+            if reference is None:
+                reference = cached
+            elif pixels.shape != reference.source_pixels.shape:
                 raise ValueError("4D preview requires consistent slice dimensions")
 
             dataset = cached.dataset
@@ -903,9 +989,9 @@ class FourDService:
                 )
             )
 
-        if not slice_entries:
+        if reference is None:
             raise ValueError("4D preview has no readable slices")
-        return build_standardized_volume(slice_entries, logger=logger)
+        return build_standardized_volume(slice_entries, logger=logger), reference
 
     @staticmethod
     def _select_preview_instances(instances: list[InstanceRecord]) -> list[InstanceRecord]:
@@ -933,11 +1019,8 @@ class FourDService:
         return low, high
 
     @staticmethod
-    def _encode_plane_png(plane: np.ndarray, low: float, high: float) -> bytes:
-        pixels = np.asarray(plane, dtype=np.float32)
-        clipped = np.clip(pixels, low, high)
-        normalized = ((clipped - low) * (255.0 / max(high - low, 1e-6))).astype(np.uint8)
-        image = Image.fromarray(normalized)
+    def _encode_plane_png(gray: np.ndarray) -> bytes:
+        image = Image.fromarray(gray)
         image = image.resize(PREVIEW_SIZE, Image.Resampling.LANCZOS)
 
         buffer = io.BytesIO()

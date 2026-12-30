@@ -1,13 +1,19 @@
 ﻿from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from isotome_core.pet_quantification import PetQuantificationContext
+from isotome_core.pixel_calibration import FallbackCalibration
 from weakref import ReferenceType
 
 
 from app.core.workspace import DEFAULT_WORKSPACE_ID
+from app.core.patient_identity import PatientScope, SourcePatientKey, dataset_patient_key, qualified_patient_key
 from app.core.source_file import FileStamp
 from app.core.upload_lease import UploadLease
-from app.models.measurement import DrawingScope, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
+from app.models.measurement import DrawingScope, FusionDrawingFrame, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
+
+if TYPE_CHECKING:
+    from app.services.volume_render_config import RegisteredVolumeStats
 
 
 Quaternion = tuple[float, float, float, float]
@@ -61,6 +67,24 @@ class InstanceRecord:
     pet_quantification: PetQuantificationContext | None = field(default=None, repr=False, compare=False)
     has_pet_rwvm: bool = False
     sop_class_uid: str | None = None
+    has_lossy_compression_history: bool = False
+    has_unclassified_slice: bool = field(default=False, repr=False, compare=False)
+    # Preserve evidence across incremental selections without changing the displayed first header.
+    name_without_patient_id: str | None = field(default=None, repr=False, compare=False)
+    scalar_calibration: FallbackCalibration | None = field(default=None, repr=False)
+    ct_display_unit: str | None = field(default=None, repr=False)
+    # Keep names with an ID separate from the existing no-ID source verification.
+    name_with_patient_id: str | None = field(default=None, repr=False, compare=False)
+    slice_thickness: float | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def window_unit(self) -> str | None:
+        """Only calibrated CT sections can share absolute window values across series."""
+        return "HU" if self.ct_hu_supported is True and self.ct_display_unit == "HU" else None
+
+    @property
+    def window_domain(self) -> tuple[str | None, FallbackCalibration | None]:
+        return self.ct_display_unit, self.scalar_calibration
 
     @property
     def requires_frame_decoding(self) -> bool:
@@ -132,6 +156,7 @@ class SeriesRecord:
     four_d_phase_label_value: str | None = None
     four_d_phase_source: str | None = None
     volume_cache_key: str | None = None
+    volume_validation_revision: object | None = field(default=None, init=False, repr=False, compare=False)
     instances: list[InstanceRecord] = field(default_factory=list)
     presentation_states_by_sop_uid: dict[str, list[PresentationStateRecord]] = field(default_factory=dict)
     ambiguous_sop_instance_uids: set[str] = field(default_factory=set)
@@ -139,6 +164,66 @@ class SeriesRecord:
     gsps_records_by_path: dict[Path, list[PresentationStateRecord]] = field(default_factory=dict, repr=False)
     gsps_fully_attached: bool = False
     patient_id_issuer: str | None = None
+    patient_id_scope: PatientScope = field(default=(), repr=False)
+
+    _window_domain_ids: dict[tuple[str | None, FallbackCalibration | None], str] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+    # Frozen at registration after ordering, shared by the list and every montage tile.
+    registered_version: str | None = field(default=None, init=False, repr=False, compare=False)
+    volume_statistics: "RegisteredVolumeStats | None" = field(default=None, init=False, repr=False, compare=False)
+    registered_names: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+    # A legacy registration has no byte evidence to distinguish two versions of this ID.
+    fusion_source_replaced: bool = field(default=False, init=False, repr=False, compare=False)
+    invalid_phase_identity: bool = field(default=False, init=False, repr=False, compare=False)
+    phase_source_conflict: bool = field(default=False, init=False, repr=False, compare=False)
+    invalid_report_sources: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def window_domain_id(self, instance: InstanceRecord) -> str:
+        """A series-local comparison key without emitting private unit strings."""
+        domain = instance.window_domain
+        if self.instances and self.instances[0].window_domain == domain:
+            return "0"
+        if domain not in self._window_domain_ids:
+            # Mixed series only. Publish the complete map, independent of
+            # request order, so simultaneous prefetches see the same labels.
+            labels = {}
+            for item in self.instances:
+                labels.setdefault(item.window_domain, str(len(labels)))
+            self._window_domain_ids = labels
+        return self._window_domain_ids[domain]
+
+    @property
+    def qualified_patient_key(self) -> tuple | None:
+        return qualified_patient_key(self.patient_id, self.patient_id_issuer, self.patient_id_scope)
+
+    @property
+    def source_patient_key(self) -> SourcePatientKey | None:
+        if self.patient_id_scope is None:
+            return None
+        return SourcePatientKey(self.patient_id, self.patient_id_issuer, self.patient_id_scope, self.name_without_patient_id)
+
+    def matches_source_patient(self, dataset) -> bool:
+        key = self.source_patient_key
+        return key is not None and dataset_patient_key(dataset) == key
+
+    @property
+    def name_without_patient_id(self) -> str | None:
+        if self.patient_id:
+            return None
+        return self.patient_name or next((i.name_without_patient_id for i in self.instances if i.name_without_patient_id), None)
+
+    def matches_patient(self, other: "SeriesRecord", *, legacy_document: bool = False) -> bool:
+        if (self.patient_id_scope is None or self.patient_id_scope != other.patient_id_scope
+                or self.patient_id != other.patient_id):
+            return False
+        # Old PR/SEG writers sometimes omitted the local issuer. This allowance
+        # applies only when neither record carries additional ID qualifiers.
+        if self.patient_id_issuer != other.patient_id_issuer and not (
+                legacy_document and not self.patient_id_issuer and not self.patient_id_scope):
+            return False
+        left, right = self.name_without_patient_id, other.name_without_patient_id
+        return not left or not right or left == right
 
 
 @dataclass
@@ -162,12 +247,23 @@ class ViewTransformState:
     volume_clip_mode: str | None = None
     volume_clip_points: tuple[tuple[float, float], ...] = field(default_factory=tuple)
     volume_clip_rotation_quaternion: Quaternion = (0.0, 0.0, 0.0, 1.0)
+    # Frozen when the stroke is accepted. Later camera moves must not move the cut.
+    volume_clip_projection: tuple[float, ...] | None = None
 
 
 @dataclass
 class WindowState:
     window_width: float | None = None
     window_center: float | None = None
+    # DICOM/automatic defaults follow the sampled plane, a manual width follows
+    # the calibration domain. Neither should drift as successive drags widen it.
+    source_window: tuple[float, float] | None = None
+    explicit_width: float | None = None
+
+    def reset_source(self, width: float, center: float) -> None:
+        self.source_window = (width, center)
+        self.window_width, self.window_center = self.source_window
+        self.explicit_width = None
 
 
 @dataclass
@@ -182,6 +278,7 @@ class DragState:
     drag_origin_window_width: float | None = None
     drag_origin_window_center: float | None = None
     drag_origin_volume_render_config: dict[str, object] | None = None
+    drag_origin_prefer_voi_lut: bool | None = None
 
 
 @dataclass
@@ -240,6 +337,7 @@ class MprThresholdRegionStatsState:
     tlg: float | None = None
     tlg_available: bool = False
     tlg_reason: str | None = None
+    effective_upper_threshold: float | None = None
 
     @property
     def hu_mean(self) -> float | None:
@@ -307,6 +405,7 @@ class MprThresholdRegionState:
     enabled: bool = True
     label: str = ""
     threshold_value: float = 300.0
+    upper_threshold: float | None = None
     threshold_mode: str = "absolute"
     threshold_percent_max: float = 40.0
     component_mode: str = "hotspotConnected"
@@ -325,6 +424,7 @@ class MprThresholdRegionState:
         label: str = "",
         threshold_value: float | None = None,
         threshold_hu: float | None = None,
+        upper_threshold: float | None = None,
         threshold_mode: str = "absolute",
         threshold_percent_max: float | None = None,
         threshold_percentile: float | None = None,
@@ -340,6 +440,7 @@ class MprThresholdRegionState:
             threshold_value if threshold_value is not None else threshold_hu if threshold_hu is not None else 300.0
         )
         self.threshold_mode = threshold_mode
+        self.upper_threshold = upper_threshold
         self.threshold_percent_max = float(
             threshold_percent_max
             if threshold_percent_max is not None
@@ -390,6 +491,10 @@ class MprSegmentationState:
     color: str = "#ff4df8"
     voi_box: MprSegmentationVoiBoxState | None = None
     legacy_enabled: bool = False
+    # Server-only. Drags can echo the panel's previous statistics. Even
+    # a PET unit refresh cannot commit a drag on the client's behalf.
+    edit_in_progress: bool = field(default=False, init=False, repr=False, compare=False)
+    statistics_confirmed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -547,6 +652,8 @@ class ViewGroupRecord:
     mpr_segmentation: MprSegmentationState = field(default_factory=MprSegmentationState)
     mpr_cursor: MprCursorRecord | None = None
     mpr_cursor_grid: tuple | None = None
+    # Consumed once, after the replacement grid has actually passed validation.
+    pending_mpr_reanchor: object | None = field(default=None, repr=False, compare=False)
     mpr_crosshair_angles: dict[str, tuple[float, float]] = field(default_factory=dict)
     mpr_crosshair_mode: str = "orthogonal"
     mpr_independent_plane_normals: dict[str, Vec3] = field(default_factory=dict)
@@ -561,6 +668,10 @@ class ViewGroupRecord:
         (0.0, 0.0, 1.0),
     )
     mpr_model_rotation_pivot_world: Vec3 | None = None
+    # Older viewers have no manual registration switch and send only drag events.
+    fusion_manual_registration: bool | None = None
+    fusion_sources_retired: bool = False
+    fusion_manual_drag: tuple[str, str, str | None] | None = None
 
 
 @dataclass
@@ -584,14 +695,30 @@ class ViewRecord:
     height: int | None = None
     current_index: int = 0
     numeric_navigation_generation: int = 0
+    # Live registrations and their queued copies share a number, not an image owner.
+    source_revision: int | None = field(default=None, repr=False, compare=False)
+    uses_four_d_source: bool = field(default=False, kw_only=True, repr=False, compare=False)
     transform: ViewTransformState = field(default_factory=ViewTransformState)
     window: WindowState = field(default_factory=WindowState)
     drag: DragState = field(default_factory=DragState)
     view_group: ViewGroupRecord | None = None
     measurements: list[MeasurementRecord] = field(default_factory=list)
+    fusion_drawing_frame: FusionDrawingFrame | None = field(default=None, repr=False, compare=False)
     annotations: list[AnnotationRecord] = field(default_factory=list)
     is_initialized: bool = False
     prefer_voi_lut: bool = True
+    stack_window_domain: tuple[str | None, FallbackCalibration | None] | None = field(default=None, repr=False)
+    relative_intensity_range: tuple[float, float] | None = None
+    relative_intensity_source: str | None = None
+    surface_source_range: tuple[str, float, float] | None = None
+    # Private frame ID and 3x4 voxel-to-viewport matrix from the last full VTK draw.
+    volume_camera: tuple[str, tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
+
+    def clear_volume_clip(self) -> None:
+        self.volume_clip_mode = None
+        self.volume_clip_points = ()
+        self.volume_clip_rotation_quaternion = tuple(self.rotation_quaternion)
+        self.transform.volume_clip_projection = None
 
     @property
     def zoom(self) -> float:
@@ -753,6 +880,10 @@ class ViewRecord:
         )
 
     @property
+    def scalar_window(self) -> WindowState:
+        return self.view_group.window if self.view_group is not None else self.window
+
+    @property
     def window_width(self) -> float | None:
         if self._uses_fusion_pet_window():
             return self.view_group.fusion_pet_window.window_width
@@ -852,6 +983,8 @@ class ViewRecord:
 
     @drag_origin_window_width.setter
     def drag_origin_window_width(self, value: float | None) -> None:
+        if value is None:
+            self.drag.drag_origin_prefer_voi_lut = None
         if self.view_group is not None:
             self.view_group.drag_origin_window_width = value
             return

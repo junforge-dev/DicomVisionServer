@@ -3,10 +3,15 @@ from dataclasses import dataclass
 import numpy as np
 from isotome_core.dicom_grid import get_standardized_axis_mapping, standardized_stack_affine
 from isotome_core.pet_grid import plan_pet_grid
+from pydicom.uid import HTJ2K
 
+from app.core.patient_identity import is_linkable_patient_id
 from app.models.viewer import InstanceRecord, SeriesRecord
 
 from app.schemas.dicom import DicomCompatibilityIssue, DicomCompatibilitySeverity, SeriesViewCapability
+
+
+MISSING_SOP_VOLUME_REASON = "Volume reconstruction requires a SOPInstanceUID on every slice."
 
 
 @dataclass(frozen=True)
@@ -63,7 +68,54 @@ def _normalized_pixel_spacing(value: object) -> np.ndarray | None:
     return np.abs(spacing)
 
 
-def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modality: str = "") -> SeriesVolumeCompatibility:
+def interleaved_unclassified_slice(instances: list[InstanceRecord], candidates: list[InstanceRecord]) -> bool:
+    """A separately readable plane must not turn two gaps into an apparently regular volume."""
+    if len(instances) < 2 or not candidates:
+        return False
+    first = instances[0]
+    axes = _normalized_orientation(first.image_orientation_patient)
+    spacing = _normalized_pixel_spacing(first.pixel_spacing)
+    if axes is None or spacing is None:
+        return False  # The ordinary geometry checks handle this case.
+    xyz = [_finite_vector(instance.image_position_patient, 3) for instance in instances]
+    if any(p is None for p in xyz):
+        return False
+    normal = axes[2]
+    points = np.asarray(xyz)
+    points = points[np.argsort(points @ normal)]
+    levels = points @ normal
+    for item in candidates:
+        if (item.sop_class_uid != first.sop_class_uid
+                or item.frame_of_reference_uid != first.frame_of_reference_uid
+                or (item.rows, item.columns) != (first.rows, first.columns)):
+            continue
+        position = _finite_vector(item.image_position_patient, 3)
+        orientation = _normalized_orientation(item.image_orientation_patient)
+        pitch = _normalized_pixel_spacing(item.pixel_spacing)
+        if (position is None or orientation is None or pitch is None
+                or not np.allclose(orientation, axes, atol=1e-5, rtol=1e-4)
+                or not np.allclose(pitch, spacing, atol=1e-5, rtol=1e-4)):
+            continue
+        at = float(position @ normal)
+        right = int(np.searchsorted(levels, at))
+        if right == 0 or right == len(levels):
+            continue
+        left = right - 1
+        if min(at - levels[left], levels[right] - at) <= 1e-3:
+            continue
+        # Interpolate all three coordinates to account for a uniform gantry tilt.
+        t = (at - levels[left]) / (levels[right] - levels[left])
+        if np.linalg.norm(position - ((1 - t) * points[left] + t * points[right])) <= 0.1:
+            return True
+    return False
+
+
+def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modality: str | None = "") -> SeriesVolumeCompatibility:
+    if any(not instance.sop_instance_uid for instance in instances):
+        return SeriesVolumeCompatibility(False, "missing-sop-instance-uid", MISSING_SOP_VOLUME_REASON)
+    if any(item.has_unclassified_slice for item in instances):
+        return SeriesVolumeCompatibility(False, "unclassified-slice",
+            "A matching position between these slices has no Modality. Verify the source or use the native 2D view.")
     mr_error = next((item.mr_image_error for item in instances if item.mr_image_error), None)
     if mr_error:
         return SeriesVolumeCompatibility(False, "unsupported-mr-pixels", mr_error)
@@ -79,6 +131,13 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modal
             blocked_code="multiframe-unsupported",
             blocked_reason="Enhanced or multi-frame DICOM is not supported yet.",
         )
+    calibrations = {item.scalar_calibration for item in instances if item.scalar_calibration is not None}
+    if any(not calibration.valid for calibration in calibrations):
+        return SeriesVolumeCompatibility(False, "invalid-scalar-calibration",
+            "Pixel calibration is incomplete or invalid. Use the 2D view to inspect stored values.")
+    if len(calibrations) > 1:
+        return SeriesVolumeCompatibility(False, "mixed-scalar-units",
+            "The slices have different or missing intensity units. Use the 2D view to inspect individual images.")
     if any(item.ct_hu_supported is False for item in instances):
         return SeriesVolumeCompatibility(False, "non-hu-ct",
             "CT reconstruction requires every slice to contain calibrated HU grayscale pixels. Use the 2D view for derived images.")
@@ -158,6 +217,11 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modal
     # millimetres. Compare all in-plane corners in physical coordinates.
     ref_col_extent = reference_row * reference_spacing[1] * (reference.columns - 1)
     ref_row_extent = reference_column * reference_spacing[0] * (reference.rows - 1)
+    # Geometry-only callers omit modality. A registered series with an
+    # explicitly unknown modality must remain readable without assuming CT/PT.
+    if modality is None:
+        return SeriesVolumeCompatibility(False, "missing-modality",
+            "Modality is missing. Use the native 2D stack instead of a volume view.")
     pet = modality.upper() in {"PET", "PT"}
     positions = []
     for instance, pixel_spacing in zip(instances, pixel_spacings):
@@ -247,7 +311,14 @@ def get_instances_volume_compatibility(instances: list[InstanceRecord], *, modal
 
 
 def get_series_volume_compatibility(series: SeriesRecord) -> SeriesVolumeCompatibility:
-    return get_instances_volume_compatibility(series.instances, modality=series.modality)
+    # The desktop registry can retain a mixture of old and newly selected slices.
+    # A placeholder number cannot reconcile conflicting names on those slices.
+    if len(series.registered_names) > 1 and not is_linkable_patient_id(series.patient_id):
+        return SeriesVolumeCompatibility(
+            False, "conflicting-patient-names",
+            "Patient names differ without a usable patient ID. Inspect the individual source images in 2D.",
+        )
+    return get_instances_volume_compatibility(series.instances, modality=series.modality or None)
 
 
 def get_series_volume_block_reason(series: SeriesRecord) -> str | None:
@@ -343,7 +414,29 @@ def build_dicom_compatibility_issues(series: SeriesRecord) -> list[DicomCompatib
             total_count,
         )
 
-    compressed_instances = [instance for instance in instances if instance.transfer_syntax_is_compressed]
+    # A PACS can decompress an instance before sending it. The history flag
+    # survives that change of transfer syntax (DICOM PS3.3 C.7.6.1.1.5).
+    add_issue(
+        "lossy-compression-history",
+        "warning",
+        "Lossy compression recorded",
+        "DICOM (0028,2110) is 01. This history remains even after decompression or lossless recompression.",
+        sum(instance.has_lossy_compression_history for instance in instances),
+    )
+    add_issue(
+        "htj2k-lossy-possible",
+        "warning",
+        "HTJ2K may use lossy compression",
+        "This transfer syntax allows lossless or lossy compression. Check the source compression history.",
+        sum(
+            instance.transfer_syntax_uid == HTJ2K and not instance.has_lossy_compression_history
+            for instance in instances
+        ),
+    )
+    compressed_instances = [
+        instance for instance in instances
+        if instance.transfer_syntax_is_compressed and instance.transfer_syntax_uid != HTJ2K
+    ]
     if compressed_instances:
         transfer_names = sorted(
             {

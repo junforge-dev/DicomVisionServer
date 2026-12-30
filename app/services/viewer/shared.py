@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from importlib import import_module
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any, Callable
 from uuid import uuid4
@@ -271,6 +272,77 @@ FUSION_DEFAULT_SUV_WINDOW_MIN = 0.0
 FUSION_DEFAULT_SUV_WINDOW_MAX = 1.0
 
 
+def _pet_positive_ranks(
+    source: np.ndarray, source_bounds: tuple[float, float],
+) -> tuple[np.ndarray, float] | None:
+    """Find the two raw samples bracketing the positive 99.5th percentile."""
+    raw = np.asarray(source, dtype=np.float32)
+    if np.fmin.reduce(raw, axis=None, initial=0.) < 0:
+        return None
+    positive = raw[raw > 0]
+    # NaN fails the comparison; infinity must use the general finite filter.
+    if not positive.size:
+        return None
+    maximum = positive.max()
+    if not np.isfinite(maximum):
+        return None
+    rank = .995 * (positive.size - 1)
+    left = int(rank)
+    right = min(left + 1, positive.size - 1)
+    positive.partition((left, right))
+    fraction = rank - left
+    samples = np.array([positive.min(), positive[left], positive[right], maximum])
+    if (0., float(np.quantile(samples[1:3], fraction))) != source_bounds:
+        return None
+    return samples, fraction
+
+
+def _pet_unit_ranges(
+    source: np.ndarray, context: PetQuantificationContext,
+) -> dict[str, tuple[float, float]]:
+    mappings = context.mappings
+    raw = mappings.get(PET_UNIT_SOURCE)
+    ranges: dict[str, tuple[float, float]] = {}
+    ranks = None
+    if raw is not None and raw.scale == 1. and raw.offset == 0. and len(mappings) >= 3:
+        ranges[PET_UNIT_SOURCE] = derive_pet_auto_range(source, PET_UNIT_SOURCE)
+        ranks = _pet_positive_ranks(source, ranges[PET_UNIT_SOURCE])
+    for unit, mapping in mappings.items():
+        if unit in ranges:
+            continue
+        if ranks is not None and mapping.scale > 0 and mapping.offset == 0:
+            # A positive scale preserves ranks unless float32 conversion
+            # drops a positive or overflows. Round each endpoint before
+            # interpolation, exactly as for the full mapped grid.
+            samples, fraction = ranks
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                mapped = apply_pet_mapping(samples, mapping)
+            if mapped[0] >= np.finfo(np.float32).tiny and np.isfinite(mapped[-1]):
+                ranges[unit] = (0., float(np.quantile(mapped[1:3], fraction)))
+                continue
+        ranges[unit] = derive_pet_auto_range(apply_pet_mapping(source, mapping), unit)
+    return ranges
+
+
+class PetAutoWindows:
+    """Keep only the per-unit scalar ranges for one registered sampling grid."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._ranges: dict[str, tuple[float, float]] | None = None
+
+    def resolve(
+        self, source: np.ndarray, context: PetQuantificationContext,
+    ) -> dict[str, tuple[float, float]]:
+        with self._lock:
+            if self._ranges is None:
+                # Each unit has its own float32 rounding and set of positive
+                # samples. Offsets can change which samples enter a percentile.
+                # Release each temporary mapping before computing the next one.
+                self._ranges = _pet_unit_ranges(source, context)
+            return self._ranges
+
+
 @dataclass(frozen=True)
 class FusionPetDisplayVolume:
     volume: np.ndarray
@@ -280,9 +352,12 @@ class FusionPetDisplayVolume:
     scale: float = 1.0
     offset: float = 0.0
     context: PetQuantificationContext | None = None
+    unit_ranges: dict[str, tuple[float, float]] = field(default_factory=dict, repr=False, compare=False)
 
     @cached_property
     def auto_range(self) -> tuple[float, float]:
+        if self.unit in self.unit_ranges:
+            return self.unit_ranges[self.unit]
         return derive_pet_auto_range(self.volume, self.unit)
 
 
@@ -345,6 +420,7 @@ MPR_FAST_PREVIEW_MIN_SIDE = 96
 VOLUME_FAST_PREVIEW_MAX_DIMENSION = 720
 MPR_PLANE_CACHE_MAX_ITEMS = 48
 FAST_BASE_PIXELS_CACHE_MAX_ITEMS = 64
+FAST_BASE_PIXELS_CACHE_MAX_BYTES = 64 * 1024 * 1024
 FUSION_REGISTRATION_PET_LAYER_CACHE_MAX_ITEMS = 32
 MPR_CROSSHAIR_MODE_ORTHOGONAL = "orthogonal"
 MPR_CROSSHAIR_MODE_DOUBLE_OBLIQUE = "double-oblique"
@@ -365,6 +441,11 @@ class _LazyRendererProxy:
             module = import_module(self._module_name)
             self._target = getattr(module, self._renderer_name)
         return self._target
+
+    def drop_session(self, view_id: str) -> None:
+        # Closing an unrendered view must not import or start a renderer.
+        if self._target is not None:
+            self._target.drop_session(view_id)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._resolve(), name)
@@ -401,6 +482,15 @@ class RenderedImageResult:
     extra_image_bytes: dict[str, bytes] = field(default_factory=dict)
     performance_timings: dict[str, float | str] = field(default_factory=dict)
     raw_image: Image.Image | None = None
+    # Internal only. Rechecked after waiting for the socket writer.
+    source_revision: int | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Optional base of this exact still, before the MPR display fallback.
+    # Never send it as a separate image layer or cache it in addition to the export.
+    mpr_export_base: bytes | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    @property
+    def export_image_bytes(self) -> bytes:
+        return self.image_bytes if self.mpr_export_base is None else self.mpr_export_base
 
 
 @dataclass(frozen=True)
@@ -436,6 +526,8 @@ class ExportedFileResult:
 
 @dataclass(frozen=True)
 class FusionRegistrationExportContext:
+    view: ViewRecord
+    registered_group: ViewGroupRecord
     group: ViewGroupRecord
     ct_series: SeriesRecord
     pet_series: SeriesRecord

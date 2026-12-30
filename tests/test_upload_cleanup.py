@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -271,7 +272,7 @@ def test_cleanup_does_not_follow_session_symlinks(tmp_path: Path) -> None:
     (outside / "1.dcm").write_bytes(b"original")
     _age(outside)
     try:
-        (root / "linked").symlink_to(outside, target_is_directory=True)
+        (root / f"viewer-{uuid4().hex}").symlink_to(outside, target_is_directory=True)
     except OSError:
         pytest.skip("Directory symlinks unavailable")
     service = DicomUploadService(upload_root=root, max_age_seconds=60)
@@ -279,14 +280,17 @@ def test_cleanup_does_not_follow_session_symlinks(tmp_path: Path) -> None:
     assert (outside / "1.dcm").read_bytes() == b"original"
 
 
-def test_upload_cleanup_deletes_stale_session_dirs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["", "default-", "Viewer_1.case-a-"])
+def test_upload_cleanup_deletes_stale_session_dirs(tmp_path: Path, prefix: str) -> None:
     service = DicomUploadService(
         upload_root=tmp_path,
         max_age_seconds=60,
         cleanup_interval_seconds=60,
     )
-    stale_session = tmp_path / "stale-session"
-    fresh_session = tmp_path / "fresh-session"
+    # Legacy uploads had a UUID4 name, later a workspace prefix, before
+    # the lease file became part of every new upload.
+    stale_session = tmp_path / (prefix + uuid4().hex)
+    fresh_session = tmp_path / (prefix + uuid4().hex)
     stale_session.mkdir()
     fresh_session.mkdir()
     (stale_session / "image.dcm").write_bytes(b"old")
@@ -300,8 +304,50 @@ def test_upload_cleanup_deletes_stale_session_dirs(tmp_path: Path) -> None:
     assert fresh_session.exists()
 
 
+@pytest.mark.parametrize("name", [
+    "stale-session", "saved-workspaces", "viewer-" + "a" * 32, "not a workspace-1111111111114111a111111111111111",
+])
+def test_upload_cleanup_preserves_unrecognized_directories(tmp_path: Path, name: str) -> None:
+    original = tmp_path / name
+    original.mkdir()
+    saved = original / "image.dcm"
+    saved.write_bytes(b"original")
+    _age(original)
+    service = DicomUploadService(upload_root=tmp_path, max_age_seconds=60)
+    removed = service.cleanup_uploads()
+    assert saved.read_bytes() == b"original"
+    assert list(original.iterdir()) == [saved]
+    assert removed == 0
+
+
+def test_upload_cleanup_skips_a_linked_root(tmp_path: Path) -> None:
+    original = tmp_path / "originals"
+    folder = original / ("viewer-" + uuid4().hex)
+    folder.mkdir(parents=True)
+    saved = folder / "image.dcm"
+    saved.write_bytes(b"original")
+    _age(folder)
+    root = tmp_path / "uploads"
+    try:
+        root.symlink_to(original, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    service = DicomUploadService(upload_root=root, max_age_seconds=60)
+    removed = service.cleanup_uploads()
+    assert saved.read_bytes() == b"original"
+    assert removed == 0
+
+
 def test_api_docs_are_hidden_by_default_in_production() -> None:
     assert Settings(APP_ENV="production").api_docs_enabled is False
+
+
+def test_web_production_defaults_do_not_expose_api_docs(monkeypatch) -> None:
+    for name in ("APP_ENV", "EXPOSE_API_DOCS"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=Path(__file__).resolve().parents[1] / ".env.web.production")
+    assert settings.app_env == "production"
+    assert not settings.api_docs_enabled
 
 
 def test_api_docs_can_be_enabled_explicitly() -> None:

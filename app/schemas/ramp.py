@@ -49,6 +49,7 @@ class RampSourceRequest(BaseModel):
 class RampSourceResponse(BaseModel):
     source_slice: QaStackSliceIdentity = Field(alias="sourceSlice")
     fingerprint: str | None
+    legacy_fingerprint: str | None = Field(default=None, alias="legacyFingerprint")
     width: int
     height: int
     spacing_xy_mm: tuple[float, float] = Field(alias="spacingXyMm")

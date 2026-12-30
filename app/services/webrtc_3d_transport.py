@@ -18,19 +18,23 @@ from app.core.config import get_settings
 
 logger = get_logger(__name__)
 
-try:
-    from aiortc import (
-        RTCConfiguration,
-        RTCIceServer,
-        RTCPeerConnection,
-        RTCSessionDescription,
-        RTCRtpSender,
-        VideoStreamTrack,
-    )
-    from av import VideoFrame
-except ImportError:  # pragma: no cover - reported through signaling in incomplete installs.
-    RTCConfiguration = RTCIceServer = RTCPeerConnection = RTCSessionDescription = None  # type: ignore[assignment]
-    RTCRtpSender = VideoStreamTrack = VideoFrame = None  # type: ignore[assignment]
+# WebP-only desktop sessions never need the video stack for signaling.
+RTCConfiguration = RTCIceServer = RTCPeerConnection = RTCSessionDescription = None
+RTCRtpSender = VideoStreamTrack = VideoFrame = None
+if not get_settings()._frozen_reader or get_settings().normalized_three_d_transport == "webrtc":
+    try:
+        from aiortc import (
+            RTCConfiguration,
+            RTCIceServer,
+            RTCPeerConnection,
+            RTCSessionDescription,
+            RTCRtpSender,
+            VideoStreamTrack,
+        )
+        from av import VideoFrame
+    except ImportError:  # pragma: no cover - reported through signaling in incomplete installs.
+        RTCConfiguration = RTCIceServer = RTCPeerConnection = RTCSessionDescription = None
+        RTCRtpSender = VideoStreamTrack = VideoFrame = None
 
 _VideoStreamTrackBase = VideoStreamTrack if VideoStreamTrack is not None else object
 
@@ -76,11 +80,12 @@ def _load_ice_server_payloads() -> list[dict[str, object]]:
 
 def get_webrtc_3d_client_config() -> dict[str, object]:
     settings = _transport_settings()
+    transport = settings.normalized_three_d_transport
     codec = settings.normalized_webrtc_video_codec
     return {
         "ok": True,
-        "transport": settings.normalized_three_d_transport,
-        "iceServers": _load_ice_server_payloads(),
+        "transport": transport,
+        "iceServers": _load_ice_server_payloads() if transport == "webrtc" else [],
         "videoCodecs": [codec.upper()],
         "videoCodec": codec,
         "videoBitrateBps": settings.normalized_webrtc_video_bitrate_bps,
@@ -253,7 +258,6 @@ class WebRtc3DTransportManager:
         if RTCPeerConnection is None or RTCSessionDescription is None:
             return {"ok": False, "message": "WebRTC support is unavailable on this server"}
 
-        await self.close(sid, view_id)
         peer = RTCPeerConnection(configuration=_build_rtc_configuration())
         settings = _transport_settings()
         track = LatestFrameVideoTrack(
@@ -274,8 +278,8 @@ class WebRtc3DTransportManager:
             preferred = [codec for codec in capabilities.codecs if codec.mimeType.lower() == preferred_mime]
             if preferred:
                 transceiver.setCodecPreferences(preferred)
-        except Exception:
-            logger.debug("failed to set WebRTC 3D codec preferences", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to set WebRTC 3D codec preferences error_type=%s", type(exc).__name__)
 
         session = WebRtc3DSession(
             sid=sid,
@@ -284,8 +288,13 @@ class WebRtc3DTransportManager:
             track=track,
             sender=transceiver.sender,
         )
+        # Reserve the replacement before closing the previous peer. Otherwise
+        # a disconnect or a newer offer can pass through an empty slot and
+        # the older request can reattach after its close finally completes.
+        key = self._key(sid, view_id)
         async with self._lock:
-            self._sessions[self._key(sid, view_id)] = session
+            previous = self._sessions.get(key)
+            self._sessions[key] = session
 
         @peer.on("connectionstatechange")
         async def on_connection_state_change() -> None:
@@ -307,10 +316,21 @@ class WebRtc3DTransportManager:
                 peer.iceConnectionState,
             )
 
+        retired = {"ok": False, "message": "WebRTC session was closed or replaced"}
         try:
+            if previous is not None:
+                await self._stop_session(previous)
+                if self._sessions.get(key) is not session:
+                    return retired
             await peer.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=description_type))
+            if self._sessions.get(key) is not session:
+                return retired
             answer = await peer.createAnswer()
+            if self._sessions.get(key) is not session:
+                return retired
             await peer.setLocalDescription(answer)
+            if self._sessions.get(key) is not session:
+                return retired
             local_description = peer.localDescription
             if local_description is None:
                 raise RuntimeError("WebRTC answer was not created")
@@ -320,7 +340,7 @@ class WebRtc3DTransportManager:
                 "sdp": local_description.sdp,
                 "type": local_description.type,
             }
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             await self.close(sid, view_id, expected_peer=peer)
             raise
 
@@ -364,13 +384,8 @@ class WebRtc3DTransportManager:
             return False
         try:
             request_sender_keyframe()
-        except Exception:
-            logger.debug(
-                "3d webrtc keyframe request failed sid=%s view_id=%s",
-                sid,
-                view_id,
-                exc_info=True,
-            )
+        except Exception as exc:
+            logger.debug("3d webrtc keyframe request failed error_type=%s", type(exc).__name__)
             return False
         return True
 
@@ -389,6 +404,10 @@ class WebRtc3DTransportManager:
             if session is None or (expected_peer is not None and session.peer is not expected_peer):
                 return
             self._sessions.pop(key, None)
+        await self._stop_session(session)
+
+    @staticmethod
+    async def _stop_session(session: WebRtc3DSession) -> None:
         session.track.stop()
         await session.peer.close()
 

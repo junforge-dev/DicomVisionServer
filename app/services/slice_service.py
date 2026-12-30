@@ -6,7 +6,7 @@ import hashlib
 import json
 import struct
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -18,12 +18,15 @@ from app.services.dicom_geometry import stack_patient_axes
 from app.services.mpr import reslice_plane
 from app.services.mr_display import active_voi_function, scalar_unit, without_padding as _without_padding
 from app.services.mpr.planes import plane_image_point_to_world
+from app.services.pet_sampling import sampling_bounds
 from app.services.series_registry import series_registry
-from app.services.series_references import current_presentation_states
+from app.services.series_references import current_presentation_states, has_image_reference, has_volume_reference
+from app.services.view_reanchor import require_current_snapshot
 from app.services.viewer_fusion import (
     FUSION_PANE_CT_AXIAL, FUSION_PANE_PET_AXIAL, FUSION_PANE_OVERLAY_AXIAL,
     FUSION_PANE_PET_CORONAL_MIP, build_fusion_axial_display_plane,
     transform_pet_sampling_plane, _mip_source_projection,
+    _map_plane_center_to_volume_axis_index, pet_reference_label,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +38,8 @@ if TYPE_CHECKING:
 class NumericSlice:
     header: SliceFrameHeader
     pixels: bytes
+    # HTTP encoding may outlive the sampled source. Not part of the serialized header.
+    source_revision: int | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def http_bytes(self) -> bytes:
         metadata = self.header.model_dump_json(by_alias=True).encode("utf-8")
@@ -107,18 +112,23 @@ def _geometry_from_plane(plane, dataset, source_transform=None) -> SliceGeometry
     )
 
 
-def _base_metadata(service, view, series, dataset, current, total, *, geometry=None, viewport_label=None, projection=False):
+def _base_metadata(
+    service, view, series, dataset, current, total, *,
+    geometry=None, viewport_label=None, projection=False, reference=None, image_index_label=None,
+):
+    reference = dataset if reference is None else reference
     matrix = np.asarray(geometry.pixel_to_patient, dtype=np.float64) if geometry is not None and geometry.pixel_to_patient is not None else None
     corner = service._build_slice_corner_info_overlay(
-        view, series, dataset, current_index=current, total_slices=total,
+        view, series, reference, current_index=current, total_slices=total,
         viewport_label=viewport_label or str(view.view_type),
         physical_position=(matrix @ [(geometry.width - 1) / 2, (geometry.height - 1) / 2, 0, 1])[:3] if matrix is not None else None,
         physical_normal=np.cross(matrix[:3, 0], matrix[:3, 1]) if matrix is not None else None,
         show_physical_location=not projection and (geometry is None or matrix is not None),
         show_image_index=not projection,
+        image_index_label=image_index_label,
         resampled=geometry is not None,
     )
-    return {
+    metadata = {
         "viewId": view.view_id,
         "seriesId": view.series_id,
         "studyInstanceUid": str(getattr(dataset, "StudyInstanceUID", "")) or None,
@@ -132,10 +142,14 @@ def _base_metadata(service, view, series, dataset, current, total, *, geometry=N
         "cornerInfo": service._serialize_corner_info_overlay(corner).model_dump(by_alias=True),
         "sourceSopInstanceUid": (str(getattr(dataset, "SOPInstanceUID", "")) or None) if geometry is None else None,
         "sourceFrameNumber": 1 if geometry is None else None,
-        "referenceSopInstanceUid": (str(getattr(dataset, "SOPInstanceUID", "")) or None) if geometry is not None else None,
-        "modality": str(getattr(series, "modality", "")),
+        "referenceSopInstanceUid": (str(getattr(reference, "SOPInstanceUID", "")) or None) if geometry is not None else None,
+        "modality": str(getattr(series, "modality", "") or ""),
         "windowFunction": active_voi_function(dataset, view.window_width, view.window_center),
     }
+    if (view.view_type == "Stack" or service._is_mpr_view_type(view.view_type)) and not service._is_pet_series(series):
+        from app.services.mr_display import source_window_metadata
+        metadata.update(source_window_metadata(dataset, view.scalar_window.source_window))
+    return metadata
 
 
 def _pet_metadata(service, series, volume, view, *, native=False):
@@ -144,9 +158,13 @@ def _pet_metadata(service, series, volume, view, *, native=False):
     display = service._build_fusion_pet_display_volume(
         series, volume, "source", source_kind="native" if native else "standardized",
     )
+    mpr = service._is_mpr_view_type(view.view_type)
+    standalone = mpr or service._is_pet_view_type(view.view_type)
+    control = view.view_group.pet_control_window_max if mpr and view.view_group else view.pet_control_window_max
     info = service._build_pet_info(
         series, display, window_width=view.window_width, window_center=view.window_center,
-        pseudocolor_preset=view.pseudocolor_preset, control_window_max=view.pet_control_window_max,
+        pseudocolor_preset=view.pseudocolor_preset, control_window_max=control,
+        standalone_view_type=view.view_type if standalone else None,
     ).model_dump(by_alias=True)
     info["petUnit"] = view.pet_unit
     option = next((item for item in info["unitOptions"] if item["unit"] == view.pet_unit), None)
@@ -155,14 +173,14 @@ def _pet_metadata(service, series, volume, view, *, native=False):
         info["autoWindowMin"] = option["autoWindowMin"]
         info["autoWindowMax"] = option["autoWindowMax"]
         info["mappingProvenance"] = option["provenance"]
-        if view.pet_control_window_max is None:
+        if control is None:
             info["controlWindowMax"] = max(
                 float(option["controlWindowMax"] or 1e-6),
                 float(info["petWindowMax"] or 1e-6),
             )
-        info["rangeIsAutoSuggestion"] = (
-            info["petWindowMax"] is not None and option["autoWindowMax"] is not None
-            and abs(info["petWindowMax"] - option["autoWindowMax"]) <= 1e-6
+        info["rangeIsAutoSuggestion"] = service._pet_matches_auto_range(
+            info["petWindowMin"], info["petWindowMax"], option["autoWindowMin"], option["autoWindowMax"],
+            standardized=not native,
         )
     info["baseUnit"] = "source"
     return info
@@ -237,6 +255,10 @@ def _sample_mpr(service, view, series):
         canonical_plane["imageToCanvasMatrix"] = None
     metadata["mprMipConfig"] = service._serialize_mpr_mip_config(view.mpr_mip).model_dump(by_alias=True)
     metadata["projection"] = {"algorithm": mip.algorithm if mip.enabled else "slice", "thickness": mip.thickness if mip.enabled else 0}
+    metadata["supportsSourceGeometryExport"] = (
+        not mip.enabled and geometry.pixel_to_patient is not None
+        and has_volume_reference(series, geometry.frame_of_reference_uid)
+    )
     if service._is_pet_series(series):
         metadata["petInfo"] = _pet_metadata(service, series, volume, view)
         mapping, _, _, _ = service._resolve_pet_display_mapping(series, view.pet_unit)
@@ -292,14 +314,29 @@ def _sample_fusion(service, view):
             layers.append(("pet", reslice_plane(pet_volume, pet_geometry, pet_plane, None, boundary_mode="constant", boundary_cval=np.nan), pet_cached.dataset))
         current, total = index, ct_volume.shape[0]
     corner_series = pet_series if role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_PET_CORONAL_MIP} else ct_series
+    # The dataset used for volume-level display settings is not necessarily
+    # the reference instance for this reconstructed plane.
+    reference = None
+    label = None
+    if role != FUSION_PANE_PET_CORONAL_MIP:
+        ref_index = index
+        if role == FUSION_PANE_PET_AXIAL:
+            ref_index = _map_plane_center_to_volume_axis_index(pet_plane, pet_geometry, pet_volume.shape)
+            label = pet_reference_label(ref_index, pet_volume.shape[0])
+        _, cached = service._get_indexed_instance_and_cache(corner_series, ref_index)
+        reference = cached.dataset
     if service._get_series_patient_transform(corner_series) is None:
         geometry.pixel_to_patient = geometry.patient_to_pixel = None
         geometry.spacing = geometry.frame_of_reference_uid = None
     metadata = _base_metadata(
         service, view, corner_series, dataset, current, total, geometry=geometry,
         viewport_label=service._build_fusion_corner_viewport_label(role),
-        projection=role == FUSION_PANE_PET_CORONAL_MIP,
+        projection=role == FUSION_PANE_PET_CORONAL_MIP, reference=reference, image_index_label=label,
     )
+    if role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_OVERLAY_AXIAL} and ct_geometry.patient_referenced:
+        bounds = sampling_bounds(pet_plane, pet_geometry, pet_volume.shape)
+        if bounds is not None:
+            metadata["petSamplingBounds"] = bounds.model_dump(mode="json", by_alias=True)
     pet_view = deepcopy(view)
     pet_view.pet_unit = group.fusion_pet_unit
     pet_view.pet_control_window_max = group.fusion_pet_control_window_max
@@ -310,8 +347,18 @@ def _sample_fusion(service, view):
         group.fusion_mip_pseudocolor_preset if role == FUSION_PANE_PET_CORONAL_MIP else group.fusion_pet_pseudocolor_preset
     )
     metadata["petInfo"] = _pet_metadata(service, pet_series, pet_volume, pet_view)
+    metadata["supportsSourceGeometryExport"] = (
+        role in {FUSION_PANE_CT_AXIAL, FUSION_PANE_PET_AXIAL}
+        and geometry.pixel_to_patient is not None
+        and has_volume_reference(corner_series, geometry.frame_of_reference_uid)
+    )
     metadata["fusionSourceUids"] = {"ct": ct_series.series_instance_uid, "pet": pet_series.series_instance_uid}
     metadata["fusionInfo"] = {
+        "supportsRegistrationGeometryCheck": True,
+        "supportsRegistrationDisplayCheck": True,
+        "supportsLocalRegistrationDisplay": True,
+        "supportsRegistrationCheck": True,
+        "supportsRegistrationSaveCheck": True,
         "paneRole": role, "ctSeriesId": ct_series.series_id, "petSeriesId": pet_series.series_id,
         "alpha": group.fusion_alpha, "petUnit": group.fusion_pet_unit,
         "petWindowMin": group.fusion_pet_window.window_center - group.fusion_pet_window.window_width / 2,
@@ -353,10 +400,17 @@ def _presentation_path(measurement: PresentationMeasurementRecord) -> list[tuple
 
 def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest | None = None) -> NumericSlice:
     from app.services.segmentation.sampling import mask_sampling
+    require_current_snapshot(view)
     if service._is_3d_view_type(view.view_type):
         raise HTTPException(422, "3D views use the existing image/video transport")
     if request and request.expected_mpr_revision is not None:
-        if request.expected_mpr_revision != service._get_mpr_revision(view.view_group):
+        # A numeric fusion frame carries its registration revision in mprRevision.
+        revision = (
+            service._get_fusion_revision(view.view_group)
+            if service._is_fusion_view_type(view.view_type)
+            else service._get_mpr_revision(view.view_group)
+        )
+        if request.expected_mpr_revision != revision:
             raise HTTPException(409, "Sampling geometry has changed")
     if request and request.slice_index is not None:
         if service._is_mpr_view_type(view.view_type):
@@ -372,11 +426,15 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
     elif service._is_fusion_view_type(view.view_type):
         geometry, layers, metadata = _sample_fusion(service, view)
         _, ct_series, pet_series = service._resolve_fusion_group_series(view)
-        version += ":" + service._build_series_volume_cache_key(ct_series) + ":" + service._build_series_volume_cache_key(pet_series)
+        ct_version = service._build_series_volume_cache_key(ct_series)
+        pet_version = service._build_series_volume_cache_key(pet_series)
+        metadata["sourceDataVersions"] = {ct_series.series_id: ct_version, pet_series.series_id: pet_version}
+        version += ":" + ct_version + ":" + pet_version
     else:
         if not 0 <= view.current_index < len(series.instances):
             raise HTTPException(422, "Slice index is outside this series")
-        _, cached = service._get_indexed_instance_and_cache(series, view.current_index)
+        instance, cached = service._get_indexed_instance_and_cache(series, view.current_index)
+        service._ensure_stack_window_domain(view, instance, cached)
         dataset = cached.dataset
         pixels = cached.source_pixels
         if pixels.ndim == 2:
@@ -384,6 +442,15 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
         geometry = stack_geometry(dataset, pixels.shape)
         layers = [("image", pixels, dataset)]
         metadata = _base_metadata(service, view, series, dataset, view.current_index, len(series.instances))
+        if view.view_type == "Stack":
+            metadata["windowDomain"] = series.window_domain_id(instance)
+            # A caller can open a PT series as a generic Stack. Its window
+            # still follows PET range semantics, not the Stack domain guard.
+            if not service._is_pet_series(series):
+                metadata["supportsWindowCheck"] = True
+                if instance.window_unit is not None:
+                    metadata["windowUnit"] = instance.window_unit
+        metadata["supportsSourceGeometryExport"] = has_image_reference(series, instance)
         lut = getattr(cached, "voi_lut", None)
         if lut is not None and view.prefer_voi_lut:
             metadata["windowFunction"] = "LUT"
@@ -439,7 +506,8 @@ def sample_view(service: ViewerService, view: ViewRecord, request: SliceRequest 
     header = SliceFrameHeader(viewId=view.view_id, requestId=request.request_id if request else "",
         generation=request.generation if request else 0, frameId=frame_id, dataVersion=version,
         geometry=frame_geometry(geometry, frame_id), layers=descriptors, metadata=metadata)
-    return NumericSlice(header=header, pixels=bytes(binary))
+    require_current_snapshot(view)
+    return NumericSlice(header=header, pixels=bytes(binary), source_revision=getattr(view, "source_revision", None))
 
 
 def request_slice(service: ViewerService, request: SliceRequest, workspace_id: str) -> NumericSlice:
@@ -457,5 +525,14 @@ def apply_numeric_slice_context(service, view, context):
     frame = sample_view(service, snapshot, SliceRequest(viewId=view.view_id, sliceIndex=context.slice_index))
     if frame.header.frame_id != context.frame_id or frame.header.data_version != context.data_version:
         raise HTTPException(409, "Operation source has changed; wait for the current slice")
+    if view.stack_window_domain != snapshot.stack_window_domain:
+        # sample_view operated on a snapshot. Adopt the window only for the
+        # accepted source, never for a prefetch or rejected navigation.
+        view.stack_window_domain = snapshot.stack_window_domain
+        view.window_width, view.window_center = snapshot.window_width, snapshot.window_center
+        view.prefer_voi_lut = snapshot.prefer_voi_lut
+        view.scalar_window.explicit_width = None
+        view.drag_origin_window_width = view.drag_origin_window_center = None
+    view.scalar_window.source_window = snapshot.scalar_window.source_window
     view.current_index = context.slice_index
     view.numeric_navigation_generation = context.navigation_generation

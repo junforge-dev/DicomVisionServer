@@ -2,10 +2,19 @@ from __future__ import annotations
 
 """3D volume and surface preprocessing and rendering."""
 
+from app.core.config import get_settings
+from app.services.display_content import pixel_content_token
+from app.services.volume_rendering.contracts import CLIP_PROJECTION
+from app.services.volume_calibration import calibrated_hu_ct, require_bed_removal
+from app.services.volume_render_config import registered_volume_stats, relative_render_range, uses_relative_intensities
 from app.services.viewer.shared import *  # noqa: F403
 
 
 class ViewerVolumeMixin:
+    @staticmethod
+    def _volume_display_token(source: str, pet: FusionPetDisplayVolume | None) -> str:
+        return source if pet is None else f"{source}:pet:{pet.unit}:{pet.scale:.12g}:{pet.offset:.12g}"
+
     @staticmethod
     def _apply_pet_volume_display_config(
         config: dict[str, object],
@@ -107,6 +116,7 @@ class ViewerVolumeMixin:
             fast_preview=fast_preview,
             volume_token=volume_token,
             is_pet=is_pet,
+            relative_intensity_range=view.relative_intensity_range,
             model_to_patient=model_to_patient,
         )
 
@@ -164,12 +174,19 @@ class ViewerVolumeMixin:
         spacing_xyz: tuple[float, float, float],
         volume_token: str | None,
         progress_callback: ViewRenderProgressCallback | None = None,
+        *,
+        transverse_axis: int | None = None,
     ) -> tuple[np.ndarray, str | None]:
+        if view.volume_remove_bed:
+            # A restored flag must not bypass verification through a cache hit.
+            require_bed_removal(series)
         options_token = self._build_volume_render_options_token(view)
+        if view.volume_remove_bed and transverse_axis is not None:
+            options_token += f":transverse-axis={transverse_axis}"
         if options_token == "default":
             return volume, volume_token
 
-        base_identity = volume_token or series.volume_cache_key or series.series_id or id(volume)
+        base_identity = volume_token or pixel_content_token(volume)
         cache_key = (
             str(base_identity),
             tuple(int(size) for size in volume.shape),
@@ -186,23 +203,26 @@ class ViewerVolumeMixin:
                 view.volume_clip_mode,
                 options_token,
             )
-            return cached, self._build_preprocessed_volume_token(volume_token, options_token)
+            return cached, self._build_preprocessed_volume_token(base_identity, options_token)
 
         preprocess_started_at = perf_counter()
-        prepared = np.asarray(volume).copy()
+        prepared = volume
         if bool(view.volume_remove_bed):
             self._emit_render_progress(progress_callback, "preprocess", progress_percent=74, message="正在过滤床板...")
-            prepared = self._remove_bed_from_render_volume(prepared)
+            prepared = self._remove_bed_from_render_volume(prepared, transverse_axis=transverse_axis)
         if view.volume_clip_mode in {"inside", "outside"} and len(view.volume_clip_points) >= 3:
             self._emit_render_progress(progress_callback, "preprocess", progress_percent=78, message="正在应用 3D 裁剪...")
             prepared = self._apply_3d_volume_clip(
                 prepared,
-                spacing_xyz=spacing_xyz,
                 mode=str(view.volume_clip_mode),
-                points=tuple(view.volume_clip_points),
-                rotation_quaternion=tuple(float(value) for value in view.volume_clip_rotation_quaternion),
+                points=view.volume_clip_points,
+                projection=view.transform.volume_clip_projection,
             )
 
+        # A no-op filter may return its input. Do not retain an alias to a
+        # mutable acquisition buffer under an old cache key.
+        if np.shares_memory(prepared, volume):
+            prepared = np.asarray(prepared).copy()
         self._volume_render_preprocess_cache[cache_key] = prepared
         self._volume_render_preprocess_cache.move_to_end(cache_key)
         while len(self._volume_render_preprocess_cache) > 4:
@@ -216,7 +236,7 @@ class ViewerVolumeMixin:
             (perf_counter() - preprocess_started_at) * 1000.0,
             tuple(int(value) for value in prepared.shape),
         )
-        return prepared, self._build_preprocessed_volume_token(volume_token, options_token)
+        return prepared, self._build_preprocessed_volume_token(base_identity, options_token)
 
     @staticmethod
     def _build_preprocessed_volume_token(volume_token: str | None, options_token: str) -> str:
@@ -230,11 +250,8 @@ class ViewerVolumeMixin:
         if view.volume_clip_mode in {"inside", "outside"} and len(view.volume_clip_points) >= 3:
             clip_payload = {
                 "mode": view.volume_clip_mode,
-                "points": [
-                    [round(float(point[0]), 5), round(float(point[1]), 5)]
-                    for point in view.volume_clip_points
-                ],
-                "rotation": [round(float(value), 6) for value in view.volume_clip_rotation_quaternion],
+                "points": view.volume_clip_points,
+                "projection": view.transform.volume_clip_projection,
             }
         if not bool(view.volume_remove_bed) and clip_payload is None:
             return "default"
@@ -249,232 +266,62 @@ class ViewerVolumeMixin:
 
     @staticmethod
     def _render_air_value(volume: np.ndarray) -> float:
-        finite = np.asarray(volume)[np.isfinite(volume)]
-        if finite.size == 0:
+        # Do not materialise a finite mask and compact copy of an entire CT.
+        source_min, source_max = float("inf"), float("-inf")
+        for chunk in np.nditer(
+            np.asarray(volume), flags=["external_loop", "buffered", "zerosize_ok"], buffersize=1 << 20,
+        ):
+            finite = np.isfinite(chunk)
+            if not finite.any():
+                continue
+            values = chunk if finite.all() else chunk[finite]
+            source_min = min(source_min, float(np.min(values)))
+            source_max = max(source_max, float(np.max(values)))
+        if source_min > source_max:
             return 0.0
-        source_min = float(np.min(finite))
-        source_max = float(np.max(finite))
         if source_min <= -300.0:
             return min(source_min, -1000.0)
-        span = max(source_max - source_min, 1.0)
-        return source_min - span * 0.05
+        return source_min - max(source_max - source_min, 1.0) * 0.05
 
-    def _remove_bed_from_render_volume(self, volume: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _remove_bed_from_render_volume(
+        volume: np.ndarray, *, transverse_axis: int | None = None,
+    ) -> np.ndarray:
+        """Hide positively identified table material on a private display grid."""
+        from isotome_core.volume_edit import ct_table_regions
+
         array = np.asarray(volume)
         if array.ndim != 3 or array.size == 0:
             return volume
-
-        finite = np.isfinite(array)
-        if not np.any(finite):
-            return volume
-
-        seed_upper, candidate_upper = self._resolve_bed_hu_thresholds(array, finite)
-        seed_mask = finite & (array >= -520.0) & (array <= seed_upper)
-        candidate_mask = finite & (array >= -520.0) & (array <= candidate_upper)
-        high_density = finite & (array >= 350.0)
-        protected_foreground = self._build_protected_foreground_mask(
-            array,
-            finite,
-            seed_upper=seed_upper,
-            candidate_upper=candidate_upper,
-            high_density=high_density,
-        )
-
-        remove_mask = self._build_connected_bed_removal_mask(seed_mask, candidate_mask, high_density)
-        remove_mask |= self._build_axis_bed_slab_mask(candidate_mask, high_density)
-        candidate_count = int(np.count_nonzero(remove_mask))
-        remove_mask &= candidate_mask & ~high_density & ~protected_foreground
-
-        if not np.any(remove_mask):
-            return volume
-
-        filtered = np.asarray(volume).copy()
-        filtered[remove_mask] = self._render_air_value(filtered)
-        logger.info(
-            "3d remove bed candidate_voxels=%s protected_voxels=%s filtered_voxels=%s fraction=%.6f shape=%s",
-            candidate_count,
-            int(np.count_nonzero(protected_foreground)),
-            int(np.count_nonzero(remove_mask)),
-            float(np.count_nonzero(remove_mask) / max(1, remove_mask.size)),
-            tuple(int(value) for value in filtered.shape),
-        )
-        return filtered
-
-    @staticmethod
-    def _resolve_bed_hu_thresholds(volume: np.ndarray, finite: np.ndarray) -> tuple[float, float]:
-        foreground = np.asarray(volume[finite & (volume > -700.0)], dtype=np.float32)
-        if foreground.size < 32:
-            foreground = np.asarray(volume[finite], dtype=np.float32)
-        if foreground.size == 0:
-            return 130.0, 180.0
-        p25, p50, p75 = (float(value) for value in np.percentile(foreground, [25.0, 50.0, 75.0]))
-        seed_upper = max(80.0, min(180.0, max(p25 + 28.0, p50 + 12.0)))
-        candidate_upper = max(seed_upper + 24.0, min(230.0, max(p75 + 10.0, seed_upper + 36.0)))
-        return seed_upper, candidate_upper
-
-    def _build_protected_foreground_mask(
-        self,
-        volume: np.ndarray,
-        finite: np.ndarray,
-        *,
-        seed_upper: float,
-        candidate_upper: float,
-        high_density: np.ndarray,
-    ) -> np.ndarray:
-        foreground_floor = max(88.0, min(125.0, seed_upper - 15.0))
-        foreground_ceiling = max(candidate_upper + 45.0, seed_upper + 58.0)
-        protected_seed = finite & (volume >= foreground_floor) & (volume <= foreground_ceiling)
-        if not np.any(protected_seed):
-            return high_density.copy()
-
-        structure = ndimage.generate_binary_structure(3, 1)
-        clean_seed = ndimage.binary_closing(protected_seed, structure=structure, iterations=1)
-        clean_seed = ndimage.binary_opening(clean_seed, structure=structure, iterations=1)
-        labeled, component_count = ndimage.label(clean_seed, structure=structure)
-        if component_count <= 0:
-            return high_density.copy()
-
-        keep_labels: list[int] = []
-        objects = ndimage.find_objects(labeled)
-        shape = tuple(int(value) for value in volume.shape)
-        min_component_voxels = max(64, int(round(volume.size * 0.00005)))
-        for label_index, component_slice in enumerate(objects, start=1):
-            if component_slice is None:
-                continue
-            component = labeled[component_slice] == label_index
-            component_voxels = int(np.count_nonzero(component))
-            if component_voxels < min_component_voxels:
-                continue
-
-            starts = [int(item.start or 0) for item in component_slice]
-            stops = [int(item.stop or shape[axis]) for axis, item in enumerate(component_slice)]
-            lengths = [max(1, stop - start) for start, stop in zip(starts, stops, strict=True)]
-            span_fractions = [length / max(1, shape[axis]) for axis, length in enumerate(lengths)]
-            bbox_volume = max(1, int(np.prod(lengths)))
-            fill_fraction = component_voxels / bbox_volume
-            sorted_spans = sorted(span_fractions)
-            centroid = [
-                (start + stop) / 2.0 / max(1, shape[axis])
-                for axis, (start, stop) in enumerate(zip(starts, stops, strict=True))
-            ]
-            touches_boundary = any(
-                start <= 1 or stop >= shape[axis] - 1
-                for axis, (start, stop) in enumerate(zip(starts, stops, strict=True))
-            )
-            centered = sum(0.12 <= value <= 0.88 for value in centroid) >= 2
-            thick_body = sorted_spans[1] >= 0.16 and sorted_spans[0] >= 0.055 and fill_fraction >= 0.08
-            compact_body = sorted_spans[1] >= 0.12 and fill_fraction >= 0.16 and centered
-            if (not touches_boundary and (thick_body or compact_body)) or (centered and thick_body and fill_fraction >= 0.12):
-                keep_labels.append(label_index)
-
-        if not keep_labels:
-            return high_density.copy()
-
-        keep_mask = np.isin(labeled, np.asarray(keep_labels, dtype=labeled.dtype))
-        protected = ndimage.binary_dilation(keep_mask, structure=structure, iterations=2)
-        return protected | high_density
-
-    def _build_connected_bed_removal_mask(
-        self,
-        seed_mask: np.ndarray,
-        candidate_mask: np.ndarray,
-        high_density: np.ndarray,
-    ) -> np.ndarray:
-        if not np.any(seed_mask):
-            return np.zeros(seed_mask.shape, dtype=bool)
-
-        structure = ndimage.generate_binary_structure(3, 1)
-        smoothed_seed = ndimage.binary_closing(seed_mask, structure=structure, iterations=1)
-        labeled, component_count = ndimage.label(smoothed_seed, structure=structure)
-        if component_count <= 0:
-            return np.zeros(seed_mask.shape, dtype=bool)
-
-        objects = ndimage.find_objects(labeled)
-        keep_labels: list[int] = []
-        shape = tuple(int(value) for value in seed_mask.shape)
-        min_component_voxels = max(48, int(round(seed_mask.size * 0.00003)))
-        for label_index, component_slice in enumerate(objects, start=1):
-            if component_slice is None:
-                continue
-            component = labeled[component_slice] == label_index
-            component_voxels = int(np.count_nonzero(component))
-            if component_voxels < min_component_voxels:
-                continue
-
-            starts = [int(item.start or 0) for item in component_slice]
-            stops = [int(item.stop or shape[axis]) for axis, item in enumerate(component_slice)]
-            lengths = [max(1, stop - start) for start, stop in zip(starts, stops, strict=True)]
-            span_fractions = [length / max(1, shape[axis]) for axis, length in enumerate(lengths)]
-            bbox_volume = max(1, int(np.prod(lengths)))
-            fill_fraction = component_voxels / bbox_volume
-            max_span = max(span_fractions)
-            min_span = min(span_fractions)
-            sorted_spans = sorted(span_fractions)
-            touches_boundary = any(start <= 1 or stop >= shape[axis] - 1 for axis, (start, stop) in enumerate(zip(starts, stops, strict=True)))
-            near_shell = any(min(start, shape[axis] - stop) / max(1, shape[axis]) <= 0.08 for axis, (start, stop) in enumerate(zip(starts, stops, strict=True)))
-            plane_like = max_span >= 0.48 and min_span <= 0.18 and fill_fraction <= 0.68
-            rail_like = max_span >= 0.40 and sorted_spans[1] <= 0.24 and fill_fraction <= 0.58
-            broad_edge_support = touches_boundary and max_span >= 0.55 and fill_fraction <= 0.44
-            if (touches_boundary and (plane_like or rail_like or broad_edge_support)) or (near_shell and (plane_like or rail_like)):
-                keep_labels.append(label_index)
-
-        if not keep_labels:
-            return np.zeros(seed_mask.shape, dtype=bool)
-
-        keep_mask = np.isin(labeled, np.asarray(keep_labels, dtype=labeled.dtype))
-        grown = ndimage.binary_dilation(keep_mask, structure=structure, iterations=1)
-        return grown & candidate_mask & ~high_density
-
-    def _build_axis_bed_slab_mask(self, candidate_mask: np.ndarray, high_density: np.ndarray) -> np.ndarray:
-        remove_mask = np.zeros(candidate_mask.shape, dtype=bool)
-        for axis in range(3):
-            other_axes = tuple(index for index in range(3) if index != axis)
-            plane_candidate_fraction = np.mean(candidate_mask, axis=other_axes)
-            plane_high_fraction = np.mean(high_density, axis=other_axes)
-            axis_length = int(candidate_mask.shape[axis])
-            if axis_length < 8 or plane_candidate_fraction.size != axis_length:
-                continue
-
-            dynamic_threshold = max(0.07, float(np.nanpercentile(plane_candidate_fraction, 84.0)) * 0.78)
-            candidates = (
-                (plane_candidate_fraction >= dynamic_threshold)
-                & (plane_high_fraction <= 0.018)
-            )
-            max_thickness = max(2, int(round(axis_length * 0.12)))
-            for start, end in self._boolean_runs(candidates):
-                if end - start > max_thickness:
-                    continue
-                edge_distance = min(start, axis_length - end) / max(1, axis_length)
-                if edge_distance > 0.28:
-                    continue
-                selector: list[slice | np.ndarray] = [slice(None), slice(None), slice(None)]
-                selector[axis] = slice(start, end)
-                slab_selector = tuple(selector)
-                remove_mask[slab_selector] |= candidate_mask[slab_selector]
-        return remove_mask & ~high_density
-
-    @staticmethod
-    def _boolean_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-        runs: list[tuple[int, int]] = []
-        start: int | None = None
-        for index, value in enumerate(np.asarray(mask, dtype=bool).tolist()):
-            if value and start is None:
-                start = index
-            elif not value and start is not None:
-                runs.append((start, index))
-                start = None
-        if start is not None:
-            runs.append((start, int(mask.size)))
-        return runs
+        # Use the axis closest to patient superior when geometry is known.
+        # With no orientation, prefer the acquisition plane and stop at the
+        # first supported orientation instead of unioning conflicting masks.
+        axes = (transverse_axis,) if transverse_axis is not None else (0, 1, 2)
+        for axis in axes:
+            filtered = None
+            count = 0
+            for section, remove in ct_table_regions(np.moveaxis(array, axis, 0)):
+                if filtered is None:
+                    air = ViewerVolumeMixin._render_air_value(array)
+                    filtered = array.copy()
+                    output = np.moveaxis(filtered, axis, 0)
+                output[section][remove] = air
+                count += int(np.count_nonzero(remove))
+            if filtered is not None:
+                logger.info(
+                    "3d remove bed axis=%s filtered_voxels=%s fraction=%.6f shape=%s",
+                    axis, count, count / array.size, array.shape,
+                )
+                return filtered
+        return volume
 
     def _apply_3d_volume_clip(
         self,
         volume: np.ndarray,
         *,
-        spacing_xyz: tuple[float, float, float],
         mode: str,
         points: tuple[tuple[float, float], ...],
-        rotation_quaternion: tuple[float, float, float, float],
+        projection: tuple[float, ...] | None,
     ) -> np.ndarray:
         array = np.asarray(volume)
         if array.ndim != 3 or len(points) < 3:
@@ -493,17 +340,13 @@ class ViewerVolumeMixin:
         polygon_min_y = float(np.min(polygon[:, 1]))
         polygon_max_y = float(np.max(polygon[:, 1]))
 
+        if projection is None or len(projection) != 12 or not np.isfinite(projection).all():
+            raise ValueError("Volume clip requires a captured projection")
+        matrix = np.asarray(projection, dtype=np.float64).reshape(3, 4)
         depth, height, width = array.shape
-        sx, sy, sz = (max(abs(float(value)), 1e-6) for value in spacing_xyz)
-        col_coords = (np.arange(width, dtype=np.float64) - (width - 1.0) / 2.0) * sx
-        row_coords = (np.arange(height, dtype=np.float64) - (height - 1.0) / 2.0) * sy
-        slice_coords = (np.arange(depth, dtype=np.float64) - (depth - 1.0) / 2.0) * sz
-        rotation = quaternion_to_rotation_matrix(rotation_quaternion)
-        screen_bounds = self._build_3d_clip_screen_bounds(col_coords, row_coords, slice_coords, rotation)
-        min_screen_x, max_screen_x, min_screen_up, max_screen_up = screen_bounds
-        screen_width = max(max_screen_x - min_screen_x, 1e-6)
-        screen_height = max(max_screen_up - min_screen_up, 1e-6)
-
+        # Project voxel centres without materializing a 3D point cloud.
+        y, x = np.ogrid[:height, :width]
+        planes = [row[0] * x + row[1] * y + row[3] for row in matrix]
         clipped = array.copy()
         air_value = self._render_air_value(clipped)
         keep_inside = str(mode).strip().lower() == "inside"
@@ -513,16 +356,15 @@ class ViewerVolumeMixin:
         modified_voxels = 0
         for start in range(0, depth, chunk_depth):
             end = min(depth, start + chunk_depth)
-            z = slice_coords[start:end][:, None, None]
-            y = row_coords[None, :, None]
-            x = col_coords[None, None, :]
-            screen_x = rotation[0, 0] * x + rotation[0, 1] * y + rotation[0, 2] * z
-            screen_up = rotation[2, 0] * x + rotation[2, 1] * y + rotation[2, 2] * z
-            norm_x = (screen_x - min_screen_x) / screen_width
-            norm_y = 1.0 - (screen_up - min_screen_up) / screen_height
+            z = np.arange(start, end, dtype=np.float64)[:, None, None]
+            norm_x, norm_y, w = (plane + row[2] * z for plane, row in zip(planes, matrix))
+            in_front = w > 0
+            np.divide(norm_x, w, out=norm_x, where=in_front)
+            np.divide(norm_y, w, out=norm_y, where=in_front)
             chunk = clipped[start:end]
             candidate = (
-                (norm_x >= polygon_min_x)
+                in_front
+                & (norm_x >= polygon_min_x)
                 & (norm_x <= polygon_max_x)
                 & (norm_y >= polygon_min_y)
                 & (norm_y <= polygon_max_y)
@@ -533,10 +375,9 @@ class ViewerVolumeMixin:
                     chunk[...] = air_value
                 continue
 
-            candidate_shape = candidate.shape
             candidate_voxels += int(np.count_nonzero(candidate))
-            candidate_x = np.broadcast_to(norm_x, candidate_shape)[candidate]
-            candidate_y = np.broadcast_to(norm_y, candidate_shape)[candidate]
+            candidate_x = norm_x[candidate]
+            candidate_y = norm_y[candidate]
             candidate_inside = self._points_inside_polygon(candidate_x, candidate_y, polygon)
             if keep_inside:
                 keep_mask = np.zeros(chunk.shape, dtype=bool)
@@ -562,30 +403,6 @@ class ViewerVolumeMixin:
         return clipped
 
     @staticmethod
-    def _build_3d_clip_screen_bounds(
-        col_coords: np.ndarray,
-        row_coords: np.ndarray,
-        slice_coords: np.ndarray,
-        rotation: np.ndarray,
-    ) -> tuple[float, float, float, float]:
-        corners = np.asarray(
-            [
-                (x, y, z)
-                for x in (float(col_coords[0]), float(col_coords[-1]))
-                for y in (float(row_coords[0]), float(row_coords[-1]))
-                for z in (float(slice_coords[0]), float(slice_coords[-1]))
-            ],
-            dtype=np.float64,
-        )
-        rotated = corners @ rotation.T
-        return (
-            float(np.min(rotated[:, 0])),
-            float(np.max(rotated[:, 0])),
-            float(np.min(rotated[:, 2])),
-            float(np.max(rotated[:, 2])),
-        )
-
-    @staticmethod
     def _points_inside_polygon(x: np.ndarray, y: np.ndarray, polygon: np.ndarray) -> np.ndarray:
         inside = np.zeros(np.broadcast_shapes(x.shape, y.shape), dtype=bool)
         x_values = np.broadcast_to(x, inside.shape)
@@ -602,6 +419,34 @@ class ViewerVolumeMixin:
             inside ^= crosses & (x_values < x_intersection)
             j = i
         return inside
+
+    @staticmethod
+    def _volume_clip_token(view: ViewRecord, frame_id: str, projection: tuple[float, ...]) -> str:
+        # A logical frame ID describes the requested pose. The actual VTK
+        # projection can additionally depend on camera fitting and actor bounds.
+        pose = (view.view_id, view.source_revision, frame_id, projection)
+        return hashlib.sha256(json.dumps(pose, separators=(",", ":")).encode()).hexdigest()
+
+    def _remember_volume_camera(
+        self,
+        view: ViewRecord,
+        series: SeriesRecord,
+        frame_id: str,
+        projection: tuple[float, ...],
+    ) -> None:
+        # A late snapshot cannot overwrite a newer camera or revive a closed view.
+        with compat.series_registry.publication_guard(), compat.view_registry.publication_guard():
+            try:
+                live = compat.view_registry.get(view.view_id, workspace_id=view.workspace_id)
+                current = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+            except HTTPException:
+                return
+            if (
+                current is series
+                and live.source_revision == view.source_revision
+                and self._build_remote_frame_identity(live, current)[0] == frame_id
+            ):
+                live.volume_camera = (frame_id, projection)
 
     def _render_3d_view(
         self,
@@ -636,12 +481,20 @@ class ViewerVolumeMixin:
             if self._is_pet_series(series):
                 pet_display = self._build_fusion_pet_display_volume(series, source_volume, view.pet_unit)
                 volume = pet_display.volume
-        if pet_display is not None:
-            volume_token = f"{volume_token}:pet:{pet_display.unit}:{pet_display.scale:.12g}:{pet_display.offset:.12g}"
+        volume_token = self._volume_display_token(volume_token, pet_display)
 
+        # PET transfer functions and adaptive presets are resolved on this private
+        # render snapshot. Bind its original controls to the live export request.
+        frame_id, data_version = self._build_remote_frame_identity(view, series)
         spacing_xyz = self._get_3d_spacing_xyz(series)
         transform = self._get_series_patient_transform(series)
         model_to_patient = transform.vtk_model_to_patient(spacing_xyz) if transform is not None else None
+        transverse_axis = None
+        if view.volume_remove_bed and transform is not None:
+            vectors = np.asarray(transform.axis_vectors, dtype=np.float64)
+            lengths = np.linalg.norm(vectors, axis=1)
+            if np.all(np.isfinite(lengths)) and np.all(lengths > 0):
+                transverse_axis = int(np.argmax(np.abs(vectors[:, 2]) / lengths))
         render_volume, render_volume_token = self._prepare_3d_render_volume(
             view,
             series,
@@ -649,6 +502,7 @@ class ViewerVolumeMixin:
             spacing_xyz,
             volume_token,
             progress_callback=progress_callback,
+            transverse_axis=transverse_axis,
         )
         render_3d_mode = self._normalize_render_3d_mode(view.render_3d_mode)
         if pet_display is not None and render_3d_mode == "surface":
@@ -657,6 +511,19 @@ class ViewerVolumeMixin:
             view.surface_render_config = None
             view.volume_remove_bed = False
         image_started_at = perf_counter()
+        gpu = None
+        settings = get_settings()
+        if settings.defer_desktop_vtk:
+            # Socket renders and exports already run off the event loop. Let
+            # the GPU child own all VTK imports, even on the first frame.
+            if settings.vtk_render_process_enabled:
+                from app.services.volume_rendering.gpu_render_process import get_gpu_render_process_client
+
+                gpu = get_gpu_render_process_client()
+            else:
+                from app.services.volume_rendering.startup import ensure_local_diagnostics
+
+                ensure_local_diagnostics()
         if render_3d_mode == "surface":
             self._resolve_surface_render_config_for_render(
                 view,
@@ -673,10 +540,13 @@ class ViewerVolumeMixin:
                 volume_token=render_volume_token,
                 progress_callback=progress_callback,
             )
-            image = compat._get_vtk_surface_renderer().render(surface_request)
-            vtk_timings = compat._get_vtk_surface_renderer().get_last_timings(view.view_id)
-            if not fast_preview:
-                self._warm_surface_preview_session(surface_request)
+            if gpu is not None:
+                image, vtk_timings = gpu.render_surface(surface_request)
+            else:
+                image = compat._get_vtk_surface_renderer().render(surface_request)
+                vtk_timings = compat._get_vtk_surface_renderer().get_last_timings(view.view_id)
+                if not fast_preview:
+                    self._warm_surface_preview_session(surface_request)
             viewport_label = "3D SR"
             render_width = surface_request.canvas_width
             render_height = surface_request.canvas_height
@@ -705,16 +575,17 @@ class ViewerVolumeMixin:
                 volume_token=render_volume_token,
                 is_pet=pet_display is not None,
             )
-            image = compat._get_vtk_volume_renderer().render(volume_request)
-            vtk_timings = compat._get_vtk_volume_renderer().get_last_timings(view.view_id)
-            viewport_label = (
-                "PET MIP"
-                if pet_display is not None
-                and str(view.volume_render_config.get("blendMode") or "").strip().lower() == "mip"
-                else ("PET VR" if pet_display is not None else "3D VR")
-            )
+            if gpu is not None:
+                image, vtk_timings = gpu.render_volume(volume_request)
+            else:
+                image = compat._get_vtk_volume_renderer().render(volume_request)
+                vtk_timings = compat._get_vtk_volume_renderer().get_last_timings(view.view_id)
+            prefix = "PET" if pet_display is not None else "3D"
+            is_mip = str(view.volume_render_config.get("blendMode") or "").strip().lower() == "mip"
+            viewport_label = f"{prefix} {'MIP' if is_mip else 'VR'}"
             render_width = volume_request.canvas_width
             render_height = volume_request.canvas_height
+        projection = image.info.pop(CLIP_PROJECTION, None)
         image_ms = (perf_counter() - image_started_at) * 1000.0
 
         metadata_started_at = perf_counter()
@@ -767,15 +638,20 @@ class ViewerVolumeMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
-        frame_id, data_version = self._build_remote_frame_identity(view, series)
-        return RenderedImageResult(
+        has_hu = calibrated_hu_ct(series)
+        result = RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=view.current_index, total=max(1, volume.shape[0])),
                 window_info=WindowInfo(ww=view.window_width, wl=view.window_center),
                 imageFormat=image_format,
                 viewId=view.view_id,
+                canvasSize={"width": view.width, "height": view.height},
                 frameId=frame_id,
                 dataVersion=data_version,
+                volumeClipToken=(
+                    self._volume_clip_token(view, frame_id, projection)
+                    if not fast_preview and projection is not None else None
+                ),
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 petInfo=(
                     None
@@ -797,15 +673,21 @@ class ViewerVolumeMixin:
                 orientation=self._build_3d_orientation_overlay(view),
                 transform=self._build_view_transform_payload(view),
                 volumePreset=str(view.volume_preset or "bone"),
+                volumeValueUnit="HU" if has_hu else None,
                 volumeConfig=view.volume_render_config,
                 render3dMode=render_3d_mode,
                 surfaceConfig=view.surface_render_config,
-                volumeRenderOptions=self._build_volume_render_options_response(view),
+                volumeRenderOptions=self._build_volume_render_options_response(
+                    view, supports_remove_bed=has_hu,
+                ),
             ),
             image_bytes=image_bytes,
             performance_timings=performance_timings,
             raw_image=image,
         )
+        if not fast_preview and projection is not None:
+            self._remember_volume_camera(view, series, frame_id, projection)
+        return result
 
     def _resolve_surface_render_config_for_render(
         self,
@@ -834,6 +716,7 @@ class ViewerVolumeMixin:
                 preset,
                 volume,
                 modality=series.modality,
+                stats=registered_volume_stats(series, volume, volume_token),
             )
             view.surface_render_config_source = "preset"
             view.surface_render_config_token = config_token
@@ -844,12 +727,13 @@ class ViewerVolumeMixin:
                 preset,
                 volume,
                 modality=series.modality,
+                stats=registered_volume_stats(series, volume, volume_token),
             )
             view.surface_render_config_source = "preset"
             view.surface_render_config_token = config_token
             return view.surface_render_config
 
-        view.surface_render_config = normalize_surface_render_config(view.surface_render_config, preset)
+        view.surface_render_config = normalize_surface_render_config(view.surface_render_config, preset, source_units=True)
         view.surface_render_config_source = "manual"
         view.surface_render_config_token = None
         return view.surface_render_config
@@ -871,13 +755,32 @@ class ViewerVolumeMixin:
             volume_token=volume_token,
         )
 
+        # Gradient opacity is expressed in source units. Replaying the same
+        # transfer function or editing one layer must not apply HU cutoffs to MR or CBCT.
+        # Measure before clipping and independently of any saved layer preset.
+        stats = None
+        if uses_relative_intensities(series.modality):
+            source_token = self._build_volume_render_config_token(
+                preset="", series=series, volume=volume, volume_token=volume_token,
+            )
+            if view.relative_intensity_source != source_token or view.relative_intensity_range is None:
+                stats = registered_volume_stats(series, volume, volume_token)
+                view.relative_intensity_range = relative_render_range(volume, stats)
+                view.relative_intensity_source = source_token
+        else:
+            view.relative_intensity_range = None
+            view.relative_intensity_source = None
+
         if source == "preset":
             if view.volume_render_config is not None and view.volume_render_config_token == config_token:
                 return view.volume_render_config
+            if stats is None:
+                stats = registered_volume_stats(series, volume, volume_token)
             view.volume_render_config = create_adaptive_volume_render_config(
                 preset,
                 volume,
                 modality=series.modality,
+                stats=stats,
             )
             view.volume_preset = preset
             view.volume_render_config_source = "preset"
@@ -912,5 +815,5 @@ class ViewerVolumeMixin:
     def _warm_surface_preview_session(self, request: SurfaceRenderRequest) -> None:
         try:
             compat._get_vtk_surface_renderer().warm_preview_session(request)
-        except Exception:
-            logger.debug("failed to schedule surface preview warmup view_id=%s", request.view_id, exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to schedule surface preview warmup error_type=%s", type(exc).__name__)

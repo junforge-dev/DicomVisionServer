@@ -9,6 +9,8 @@ from pydantic_core import to_json
 
 from app.schemas.dicom import CornerInfoPayload
 from app.schemas.view import AnnotationOverlayPayload, MeasurementOverlayPayload, ViewExportOverlaysPayload
+from app.schemas.view import MprMipConfig
+from app.services.mpr_projection import SlabCapture, describe_slab
 
 
 class FrameOverlays(BaseModel):
@@ -49,6 +51,7 @@ class ExportFrame:
     image_format: str
     image_bytes: bytes
     overlay_json: bytes
+    slab: SlabCapture | None = None
 
     @property
     def cost(self) -> int:
@@ -66,7 +69,13 @@ class ExportFrame:
         overlays = to_json({"measurements": payload.get("measurements", []),
                             "annotations": payload.get("annotations", []),
                             "cornerInfo": payload.get("cornerInfo")})
-        return cls(view_id, fmt, data, overlays)
+        # The user can export this still after selecting another projection.
+        # Store the server's own pane and slab description with its pixels.
+        plane, config = payload.get("mprPlane"), payload.get("mprMipConfig")
+        slab = None
+        if plane and config and config.get("enabled"):
+            slab = describe_slab(plane.get("viewport", ""), MprMipConfig.model_validate(config))
+        return cls(view_id, fmt, data, overlays, slab)
 
 
 class ExportFrameCache:

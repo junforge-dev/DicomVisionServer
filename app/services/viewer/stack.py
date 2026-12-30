@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.services.viewer.shared import *  # noqa: F403
 from app.schemas.view import MtfPlane
+from app.services.series_references import has_image_reference
 
 
 def _mtf_plane(instance, index, shape, transform, canvas, spacing_xy):
@@ -12,8 +13,15 @@ def _mtf_plane(instance, index, shape, transform, canvas, spacing_xy):
     h, w = shape[:2]
     cw, ch = canvas.width, canvas.height
     m = transform.matrix
-    return MtfPlane(sopInstanceUid=instance.sop_instance_uid, sliceIndex=index, width=w, height=h, spacingXyMm=spacing_xy,
-                    matrix=(m[0,0]*w/cw, m[1,0]*w/ch, m[0,1]*h/cw, m[1,1]*h/ch, m[0,2]/cw, m[1,2]/ch))
+    # The renderer maps sample centers. The source ROI and the displayed bitmap
+    # are both normalized from the outer edge, so translate on both sides of M.
+    tx = m[0, 2] + .5 - .5 * (m[0, 0] + m[0, 1])
+    ty = m[1, 2] + .5 - .5 * (m[1, 0] + m[1, 1])
+    return MtfPlane(
+        sopInstanceUid=instance.sop_instance_uid, sliceIndex=index, width=w, height=h,
+        spacingXyMm=spacing_xy, pixelOrigin="edge",
+        matrix=(m[0, 0] * w / cw, m[1, 0] * w / ch, m[0, 1] * h / cw, m[1, 1] * h / ch, tx / cw, ty / ch),
+    )
 
 
 class ViewerStackMixin:
@@ -100,6 +108,9 @@ class ViewerStackMixin:
             image_transform,
             spacing_xy,
         )
+        fit_zoom = self._fitted_plane_zoom(
+            view, source_pixels.shape[1], source_pixels.shape[0], pixel_aspect_x, pixel_aspect_y, pet_margin=True,
+        )
         slice_corner_info = self._build_slice_corner_info_overlay(
             view,
             series,
@@ -107,6 +118,7 @@ class ViewerStackMixin:
             current_index=view.current_index,
             total_slices=len(series.instances),
             viewport_label="PET",
+            fit_zoom=fit_zoom,
         )
         slice_corner_info = self._with_pet_window_corner_info(
             slice_corner_info,
@@ -118,10 +130,11 @@ class ViewerStackMixin:
             fast_preview
             and metadata_mode in {"stack-preview-lite", "stack-pixel-preview"}
         )
-        visible_measurements = self._build_visible_measurements(view) if include_stack_overlay_payloads else ()
-        visible_annotations = self._build_visible_annotations(view) if include_stack_overlay_payloads else ()
+        visible_measurements = self._build_visible_measurements(view, series) if include_stack_overlay_payloads else ()
+        visible_annotations = self._build_visible_annotations(view, series) if include_stack_overlay_payloads else ()
         context = RenderContext(
             view=render_plan.render_view,
+            is_pet=True,
             source_pixels=source_pixels,
             pixel_min=pixel_min,
             pixel_max=pixel_max,
@@ -185,7 +198,7 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
-        frame_id, data_version = self._build_remote_frame_identity(view, series)
+        frame_id, data_version = self._build_remote_frame_identity(view, series, fast_preview=fast_preview)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 mtfPlane=_mtf_plane(instance, view.current_index, source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
@@ -194,6 +207,8 @@ class ViewerStackMixin:
                 imageFormat=image_format,
                 viewId=view.view_id,
                 frameId=frame_id,
+                supportsFrameCheck=not fast_preview,
+                supportsSourceGeometryExport=not fast_preview and has_image_reference(series, instance),
                 dataVersion=data_version,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 petInfo=self._build_pet_info(
@@ -203,6 +218,7 @@ class ViewerStackMixin:
                     window_center=view.window_center,
                     pseudocolor_preset=view.pseudocolor_preset,
                     control_window_max=view.pet_control_window_max,
+                    standalone_view_type=view.view_type,
                 ),
                 scaleBar=scale_bar,
                 cornerInfo=self._serialize_corner_info_overlay(slice_corner_info),
@@ -218,7 +234,7 @@ class ViewerStackMixin:
                     canvas_width=render_plan.render_view.width or 0,
                     canvas_height=render_plan.render_view.height or 0,
                 ),
-                transform=self._build_view_transform_payload(view),
+                transform=self._build_view_transform_payload(view, fit_zoom=fit_zoom),
                 orientation=self._serialize_orientation_overlay(
                     self._build_stack_orientation_overlay(render_plan.render_view, cached.dataset)
                 ),
@@ -245,6 +261,7 @@ class ViewerStackMixin:
 
         cache_started_at = perf_counter()
         cached = compat.dicom_cache.get_registered(instance)
+        self._ensure_stack_window_domain(view, instance, cached)
         cache_ms = (perf_counter() - cache_started_at) * 1000.0
         metadata_started_at = perf_counter()
         spacing_xy = self._get_stack_spacing_xy(cached.dataset)
@@ -270,6 +287,7 @@ class ViewerStackMixin:
             image_transform,
             spacing_xy,
         )
+        fit_zoom = self._calculate_stack_fit_zoom_for_size(view, series, cached=cached)
         voi_lut = getattr(cached, "voi_lut", None) if view.prefer_voi_lut else None
         slice_corner_info = self._build_slice_corner_info_overlay(
             view,
@@ -278,14 +296,15 @@ class ViewerStackMixin:
             current_index=view.current_index,
             total_slices=len(series.instances),
             viewport_label="Stack",
+            fit_zoom=fit_zoom,
             voi_lut_active=voi_lut is not None,
         )
         include_stack_overlay_payloads = not (
             fast_preview
             and metadata_mode in {"stack-preview-lite", "stack-pixel-preview"}
         )
-        visible_measurements = self._build_visible_measurements(view) if include_stack_overlay_payloads else ()
-        visible_annotations = self._build_visible_annotations(view) if include_stack_overlay_payloads else ()
+        visible_measurements = self._build_visible_measurements(view, series) if include_stack_overlay_payloads else ()
+        visible_annotations = self._build_visible_annotations(view, series) if include_stack_overlay_payloads else ()
         pixels = cached.source_pixels
         if pixels.ndim == 2 and hasattr(cached.dataset, "PixelPaddingValue"):
             pixels = cached.numeric_pixels()
@@ -356,7 +375,8 @@ class ViewerStackMixin:
             (perf_counter() - render_started_at) * 1000.0,
         )
 
-        frame_id, data_version = self._build_remote_frame_identity(view, series)
+        frame_id, data_version = self._build_remote_frame_identity(view, series, fast_preview=fast_preview)
+        checked_stack = view.view_type == "Stack" and not self._is_pet_series(series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=view.current_index, total=len(series.instances)),
@@ -364,7 +384,12 @@ class ViewerStackMixin:
                 imageFormat=image_format,
                 viewId=view.view_id,
                 frameId=frame_id,
+                supportsFrameCheck=not fast_preview,
+                supportsSourceGeometryExport=not fast_preview and has_image_reference(series, instance),
                 dataVersion=data_version,
+                supportsWindowCheck=True if checked_stack else None,
+                windowUnit=instance.window_unit if checked_stack else None,
+                windowDomain=series.window_domain_id(instance) if view.view_type == "Stack" else None,
                 color=ViewColorInfo(pseudocolorPreset=view.pseudocolor_preset),
                 scaleBar=scale_bar,
                 mtfPlane=_mtf_plane(instance, view.current_index, cached.source_pixels.shape, image_transform, render_plan.render_view, spacing_xy),
@@ -381,7 +406,7 @@ class ViewerStackMixin:
                     canvas_width=render_plan.render_view.width or 0,
                     canvas_height=render_plan.render_view.height or 0,
                 ),
-                transform=self._build_view_transform_payload(view),
+                transform=self._build_view_transform_payload(view, fit_zoom=fit_zoom),
                 orientation=self._serialize_orientation_overlay(
                     self._build_stack_orientation_overlay(render_plan.render_view, cached.dataset)
                 ),

@@ -2,7 +2,19 @@ from __future__ import annotations
 
 """PET/CT fusion rendering and registration preview."""
 
+from app.models.measurement import FusionDrawingFrame
+from app.services.pet_sampling import mask_outside_volume, sampling_bounds
+from app.services.viewport_transformer import mask_missing_pet_color
+from app.services.mr_display import scalar_resample_dtype, scalar_unit
+from app.services.viewer_fusion import pet_reference_label
 from app.services.viewer.shared import *  # noqa: F403
+
+
+def _source_center_to_canvas_edge(image_transform: Any) -> np.ndarray:
+    """Fusion markers and rotation pivots are relative to the outer bitmap edge."""
+    matrix = np.array(image_transform.matrix, dtype=np.float64, copy=True)
+    matrix[:2, 2] += 0.5
+    return matrix
 
 
 class ViewerFusionMixin:
@@ -18,7 +30,8 @@ class ViewerFusionMixin:
         if source_projection is None or image_width <= 0 or image_height <= 0:
             return None
         try:
-            image_to_source = np.linalg.inv(np.asarray(image_transform.matrix, dtype=np.float64))
+            image_from_source = _source_center_to_canvas_edge(image_transform)
+            image_to_source = np.linalg.inv(image_from_source)
         except Exception:
             return None
 
@@ -45,7 +58,7 @@ class ViewerFusionMixin:
             ],
             dtype=np.float64,
         )
-        image_from_world = np.asarray(image_transform.matrix, dtype=np.float64) @ source_from_world
+        image_from_world = image_from_source @ source_from_world
         world_to_normalized_x = image_from_world[0] / float(image_width)
         world_to_normalized_y = image_from_world[1] / float(image_height)
         reference_world = np.asarray(source_projection.reference_world, dtype=np.float64)
@@ -221,7 +234,7 @@ class ViewerFusionMixin:
                 / max(float(pet_plane.pixel_spacing_row_mm), 1e-6)
                 + (float(pet_plane.output_shape[0]) - 1.0) / 2.0
             )
-            canvas_point = np.asarray(image_transform.matrix, dtype=np.float64) @ np.asarray(
+            canvas_point = _source_center_to_canvas_edge(image_transform) @ np.asarray(
                 [source_x, source_y, 1.0],
                 dtype=np.float64,
             )
@@ -229,8 +242,8 @@ class ViewerFusionMixin:
             center_y = float(canvas_point[1])
             if np.isfinite(center_x) and np.isfinite(center_y):
                 return center_x, center_y
-        except Exception:
-            logger.debug("failed to project fusion PET geometry center", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to project fusion PET geometry center error_type=%s", type(exc).__name__)
         return None
 
     def _store_fusion_registration_pet_layer_cache(
@@ -287,7 +300,7 @@ class ViewerFusionMixin:
         if source_projection is None or row_world is None or col_world is None:
             return None
         try:
-            image_to_source = np.linalg.inv(np.asarray(image_transform.matrix, dtype=np.float64))
+            image_to_source = np.linalg.inv(_source_center_to_canvas_edge(image_transform))
             source_to_world_origin = np.asarray(source_projection.source_to_world_origin, dtype=np.float64)
             source_to_world_x = np.asarray(source_projection.source_to_world_x, dtype=np.float64)
             source_to_world_y = np.asarray(source_projection.source_to_world_y, dtype=np.float64)
@@ -325,8 +338,8 @@ class ViewerFusionMixin:
                     col_mm_from_canvas=col_coefficients,
                     row_mm_from_canvas=row_coefficients,
                 )
-        except Exception:
-            logger.debug("failed to build fusion registration canvas mapping", exc_info=True)
+        except Exception as exc:
+            logger.debug("failed to build fusion registration canvas mapping error_type=%s", type(exc).__name__)
         return None
 
     @staticmethod
@@ -478,6 +491,69 @@ class ViewerFusionMixin:
             fillcolor=fillcolor,
         )
 
+    def _fusion_drawing_frame(
+        self, view, result, transform, frame_id, data_version, ct_dataset, pet_display, ct_shape, bounds=None,
+    ):
+        role = self._resolve_fusion_pane_role(view)
+        pet = role != FUSION_PANE_CT_AXIAL
+        overlay = role == FUSION_PANE_OVERLAY_AXIAL
+        pixels = result.pet_scalar_pixels if pet else result.ct_scalar_pixels
+        if pixels is None:
+            return None
+        # A CT plane can be a view into a large volume. Retain just one
+        # read-only, independent two-dimensional array per open pane.
+        pixels = np.array(pixels, copy=True)
+        pixels.flags.writeable = False
+        ct_pixels = np.array(result.ct_scalar_pixels, copy=True) if overlay else None
+        if ct_pixels is not None:
+            ct_pixels.flags.writeable = False
+        mip = role == FUSION_PANE_PET_CORONAL_MIP
+        transform = replace(transform, matrix=transform.matrix.copy())
+        transform.matrix.flags.writeable = False
+        group = view.view_group
+        pose = self._fusion_registration_visual_key(group.fusion_registration) if pet and not mip else None
+        grid = (data_version, role, pixels.shape, result.spacing_xy, pose)
+        padding = (0, 0)
+        if not pet and result.row_world is not None and result.col_world is not None:
+            # _center_slice_in_output copies the original CT plane with no resampling.
+            # Only reconcile exact, centered integer padding on the same source axes.
+            dy, dx = pixels.shape[0] - ct_shape[0], pixels.shape[1] - ct_shape[1]
+            if dy >= 0 and dx >= 0 and dy % 2 == 0 and dx % 2 == 0:
+                padding = (dx // 2, dy // 2)
+                axes = (tuple(result.row_world), tuple(result.col_world))
+                grid = (data_version, role, ct_shape, result.spacing_xy, axes)
+        context = MeasurementSliceContext(
+            kind="fusion", slice_index=result.slice_index,
+            fusion_axial_index=None if mip else group.fusion_axial_index,
+            fusion_grid=grid, fusion_ct_padding_xy=padding,
+        )
+        return FusionDrawingFrame(
+            frame_id=frame_id, pixels=pixels, transform=transform, context=context, pet_sampling_bounds=bounds,
+            spacing_xy=result.spacing_xy if result.row_world is not None and result.col_world is not None else None,
+            label="PET MIP" if mip else "PET" if pet else "CT",
+            unit=pet_display.unit_label if pet else scalar_unit(ct_dataset),
+            ct_pixels=ct_pixels, ct_unit=scalar_unit(ct_dataset) if overlay else None,
+        )
+
+    def _remember_fusion_drawing_frame(self, view, frame, ct_series, pet_series):
+        if frame is None:
+            return
+        # A late render must not displace a newer displayed plane.
+        with compat.series_registry.publication_guard(), compat.view_registry.publication_guard():
+            try:
+                live = compat.view_registry.get(view.view_id, workspace_id=view.workspace_id)
+                _, ct, pet = self._resolve_fusion_group_series(live)
+            except HTTPException:
+                return
+            if (ct is ct_series and pet is pet_series
+                    and self._build_remote_frame_identity(live, ct)[0] == frame.frame_id):
+                previous = live.fusion_drawing_frame
+                # Once more than one drawing target has existed, a frame-less
+                # request could belong to any previous target, even after A→B→A.
+                if previous is not None and (previous.requires_frame_id or previous.frame_id != frame.frame_id):
+                    frame = replace(frame, requires_frame_id=True)
+                live.fusion_drawing_frame = frame
+
     def _render_fusion_view(
         self,
         view: ViewRecord,
@@ -511,8 +587,14 @@ class ViewerFusionMixin:
         render_registration = group.fusion_registration
         self._emit_render_progress(progress_callback, "render", progress_percent=82)
 
+        ct_dataset = None
+        if role in {FUSION_PANE_CT_AXIAL, FUSION_PANE_OVERLAY_AXIAL}:
+            _, reference = self._get_reference_instance_and_cache(ct_series)
+            ct_dataset = reference.dataset if reference is not None else None
+
         fusion_result = render_fusion_pixels(
             pane_role=role,
+            ct_dataset=ct_dataset,
             ct_volume=ct_volume,
             ct_geometry=ct_geometry,
             pet_volume=pet_display.volume,
@@ -542,7 +624,14 @@ class ViewerFusionMixin:
             overlay_pet_layer_only=False,
             overlay_plane_override=None,
         )
+        bounds = None
+        if fusion_result.pet_plane_pose is not None and ct_geometry.patient_referenced:
+            bounds = sampling_bounds(fusion_result.pet_plane_pose, pet_geometry, pet_display.volume.shape)
         source_image = image_from_pixels(fusion_result.pixels)
+        fit_zoom = self._calculate_fusion_fit_zoom_for_size(
+            view, ct_volume=ct_volume, ct_geometry=ct_geometry,
+            pet_volume=pet_display.volume, pet_geometry=pet_geometry,
+        )
         pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(fusion_result.spacing_xy)
         render_plan = self._build_render_plan_for_shape(
             view,
@@ -567,27 +656,33 @@ class ViewerFusionMixin:
         fusion_composite: FusionCompositeInfo | None = None
         extra_image_bytes: dict[str, bytes] = {}
         pet_standalone_primary = role in {FUSION_PANE_PET_AXIAL, FUSION_PANE_PET_CORONAL_MIP}
+
+        def window_ct(source: np.ndarray) -> np.ndarray:
+            # The CT-only pane and the CT layer of an overlay must agree.
+            width, center = fusion_result.ct_window_width, fusion_result.ct_window_center
+            transformed = compat.viewport_transformer.apply_affine_array(
+                source, canvas_width, canvas_height, image_transform,
+                order=interpolation_order, cval=np.nan,
+                scalar_dtype=scalar_resample_dtype(source, interpolation_order, width or 1., center or 0.),
+            )
+            return window_to_uint8(transformed, width, center, dataset=ct_dataset)
+
+        def window_pet(source: np.ndarray):
+            width, center = fusion_result.pet_window_width, fusion_result.pet_window_center
+            transformed = compat.viewport_transformer.apply_affine_array(
+                source, canvas_width, canvas_height, image_transform,
+                order=interpolation_order, cval=np.nan, require_nearest=True,
+                scalar_dtype=scalar_resample_dtype(source, interpolation_order, width or 1., center or 0.),
+            )
+            mask_outside_volume(transformed, image_transform, bounds)
+            return transformed, window_to_uint8(transformed, width, center, is_pet=True)
+
         if (
             role == FUSION_PANE_OVERLAY_AXIAL
             and fusion_result.pet_scalar_pixels is not None
             and fusion_result.ct_layer_pixels is not None
         ):
-            pet_low = float(fusion_result.pet_window_center or 0.0) - float(
-                fusion_result.pet_window_width or 1.0
-            ) / 2.0
-            transformed_pet_scalar = compat.viewport_transformer.apply_affine_array(
-                fusion_result.pet_scalar_pixels,
-                canvas_width,
-                canvas_height,
-                image_transform,
-                order=interpolation_order,
-                cval=pet_low,
-            )
-            transformed_pet_uint8 = window_to_uint8(
-                transformed_pet_scalar,
-                fusion_result.pet_window_width,
-                fusion_result.pet_window_center,
-            )
+            _, transformed_pet_uint8 = window_pet(fusion_result.pet_scalar_pixels)
             transformed_pet_rgb = apply_pseudocolor(
                 transformed_pet_uint8,
                 group.fusion_pet_pseudocolor_preset,
@@ -637,22 +732,7 @@ class ViewerFusionMixin:
                 if fusion_result.ct_scalar_pixels is not None
                 else fusion_result.ct_layer_pixels
             )
-            ct_low = float(fusion_result.ct_window_center or 0.0) - float(
-                fusion_result.ct_window_width or 1.0
-            ) / 2.0
-            transformed_ct_scalar = compat.viewport_transformer.apply_affine_array(
-                ct_scalar,
-                canvas_width,
-                canvas_height,
-                image_transform,
-                order=interpolation_order,
-                cval=ct_low,
-            )
-            transformed_ct_uint8 = window_to_uint8(
-                transformed_ct_scalar,
-                fusion_result.ct_window_width,
-                fusion_result.ct_window_center,
-            )
+            transformed_ct_uint8 = window_ct(ct_scalar)
             transformed_ct_rgb = apply_pseudocolor(
                 transformed_ct_uint8,
                 group.fusion_ct_pseudocolor_preset,
@@ -666,50 +746,15 @@ class ViewerFusionMixin:
             image = image_from_pixels(np.clip(fused_pixels, 0.0, 255.0).astype(np.uint8))
         else:
             if pet_standalone_primary and fusion_result.pet_scalar_pixels is not None:
-                pet_low = float(fusion_result.pet_window_center or 0.0) - float(
-                    fusion_result.pet_window_width or 1.0
-                ) / 2.0
-                transformed_pet_scalar = compat.viewport_transformer.apply_affine_array(
-                    fusion_result.pet_scalar_pixels,
-                    canvas_width,
-                    canvas_height,
-                    image_transform,
-                    order=interpolation_order,
-                    cval=pet_low,
-                )
-                transformed_pet_uint8 = window_to_uint8(
-                    transformed_pet_scalar,
-                    fusion_result.pet_window_width,
-                    fusion_result.pet_window_center,
-                )
-                image = image_from_pixels(
-                    apply_pseudocolor(
-                        transformed_pet_uint8,
-                        fusion_result.pseudocolor_preset,
-                    )
-                )
+                source = fusion_result.pet_scalar_pixels
+                scalar, gray = window_pet(source)
+                rgb = apply_pseudocolor(gray, fusion_result.pseudocolor_preset)
+                mask_missing_pet_color(rgb, scalar, image_transform, source.shape)
+                image = image_from_pixels(rgb)
             elif fusion_result.ct_scalar_pixels is not None:
-                ct_low = float(fusion_result.ct_window_center or 0.0) - float(
-                    fusion_result.ct_window_width or 1.0
-                ) / 2.0
-                transformed_ct_scalar = compat.viewport_transformer.apply_affine_array(
-                    fusion_result.ct_scalar_pixels,
-                    canvas_width,
-                    canvas_height,
-                    image_transform,
-                    order=interpolation_order,
-                    cval=ct_low,
-                )
-                image = image_from_pixels(
-                    apply_pseudocolor(
-                        window_to_uint8(
-                            transformed_ct_scalar,
-                            fusion_result.ct_window_width,
-                            fusion_result.ct_window_center,
-                        ),
-                        fusion_result.pseudocolor_preset,
-                    )
-                )
+                image = image_from_pixels(apply_pseudocolor(
+                    window_ct(fusion_result.ct_scalar_pixels), fusion_result.pseudocolor_preset,
+                ))
             else:
                 transformed = compat.viewport_transformer.apply_affine_array(
                     np.asarray(source_image),
@@ -769,12 +814,15 @@ class ViewerFusionMixin:
                 current_index=fusion_result.slice_index,
                 total_slices=fusion_result.slice_total,
                 viewport_label=viewport_label,
+                fit_zoom=fit_zoom,
                 show_physical_location=(
                     role != FUSION_PANE_PET_CORONAL_MIP
                     and fusion_result.plane_pose is not None
                     and fusion_result.source_projection is not None
                 ),
                 show_image_index=role != FUSION_PANE_PET_CORONAL_MIP,
+                image_index_label=pet_reference_label(fusion_result.slice_index, fusion_result.slice_total)
+                if role == FUSION_PANE_PET_AXIAL else None,
                 physical_position=fusion_result.plane_pose.center_world if fusion_result.plane_pose is not None and fusion_result.source_projection is not None else None,
                 physical_normal=fusion_result.plane_pose.normal_world if fusion_result.plane_pose is not None and fusion_result.source_projection is not None else None,
                 resampled=True,
@@ -793,7 +841,18 @@ class ViewerFusionMixin:
             fast_preview
             and metadata_mode in {"mpr-pixel-preview", "stack-pixel-preview", "fusion-registration-layer-preview"}
         )
-        visible_annotations = self._build_visible_annotations(view) if include_fusion_annotation_payloads else ()
+        frame_id, data_version = self._build_remote_frame_identity(view, ct_series, fast_preview=fast_preview)
+        drawing_frame = None
+        visible_annotations = visible_measurements = ()
+        if include_fusion_annotation_payloads and (not fast_preview or view.measurements or view.annotations):
+            drawing_frame = self._fusion_drawing_frame(
+                view, fusion_result, image_transform, frame_id, data_version, ct_dataset, pet_display,
+                ct_volume.shape[1:], bounds,
+            )
+            if drawing_frame is not None:
+                snapshot = replace(view, fusion_drawing_frame=drawing_frame)
+                visible_measurements = self._build_visible_measurements(snapshot)
+                visible_annotations = self._build_visible_annotations(snapshot)
         registration_info = FusionRegistrationInfo(
             translateRowMm=float(group.fusion_registration.translate_row_mm),
             translateColMm=float(group.fusion_registration.translate_col_mm),
@@ -817,7 +876,8 @@ class ViewerFusionMixin:
             render_plan.render_view.height,
             (perf_counter() - render_started_at) * 1000.0,
         )
-        frame_id, data_version = self._build_remote_frame_identity(view, ct_series)
+        if not fast_preview:
+            self._remember_fusion_drawing_frame(view, drawing_frame, ct_series, pet_series)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=fusion_result.slice_index, total=max(1, fusion_result.slice_total)),
@@ -825,11 +885,22 @@ class ViewerFusionMixin:
                 imageFormat=image_format,
                 viewId=view.view_id,
                 frameId=frame_id,
+                supportsFrameCheck=not fast_preview and drawing_frame is not None,
+                measurements=self._serialize_measurements(
+                    visible_measurements,
+                    image_transform=image_transform,
+                    canvas_width=canvas_width,
+                    canvas_height=canvas_height,
+                ),
                 dataVersion=data_version,
+                sourceDataVersions={
+                    ct_series.series_id: self._build_series_volume_cache_key(ct_series),
+                    pet_series.series_id: self._build_series_volume_cache_key(pet_series),
+                },
                 scaleBar=scale_bar,
                 cornerInfo=self._serialize_corner_info_overlay(corner_info) if corner_info is not None else None,
                 orientation=self._serialize_orientation_overlay(orientation_overlay),
-                transform=self._build_view_transform_payload(view),
+                transform=self._build_view_transform_payload(view, fit_zoom=fit_zoom),
                 color=ViewColorInfo(pseudocolorPreset=fusion_result.pseudocolor_preset),
                 annotations=[] if not include_fusion_annotation_payloads else self._serialize_annotations(
                     visible_annotations,
@@ -838,6 +909,7 @@ class ViewerFusionMixin:
                     canvas_height=render_plan.render_view.height or 0,
                 ),
                 fusionProjection=fusion_projection,
+                petSamplingBounds=bounds,
                 fusionInfo=FusionInfo(
                     paneRole=role,
                     ctSeriesId=ct_series.series_id,

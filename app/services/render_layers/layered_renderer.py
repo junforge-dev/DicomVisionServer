@@ -1,4 +1,3 @@
-import numpy as np
 from PIL import Image
 
 from app.services.render_layers.base_image_layer import BaseImageLayer
@@ -23,12 +22,14 @@ class LayeredRenderer:
         if source_pixels.ndim == 2:
             scalar_padding = self._base_layer.scalar_padding(context)
             transformed_scalar = viewport_transformer.apply_affine_array(
-                np.asarray(source_pixels, dtype=np.float32),
+                source_pixels,
                 canvas_width,
                 canvas_height,
                 context.image_transform,
                 order=1,
                 cval=scalar_padding,
+                scalar_dtype=self._base_layer.scalar_dtype(context, 1),
+                require_nearest=context.is_pet,
             )
             transformed_base = self._base_layer.render_pixels(context, transformed_scalar)
         else:

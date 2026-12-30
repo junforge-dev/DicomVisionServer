@@ -33,6 +33,8 @@ def _write_oriented_slice(
     dataset.PatientName = "Geometry^Truth"
     dataset.PatientID = "GEOMETRY-TRUTH"
     dataset.Modality = "CT"
+    dataset.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    dataset.RescaleType = "HU"
     dataset.SeriesDescription = "Physical geometry truth"
     dataset.InstanceNumber = instance_number
     dataset.Rows = 4

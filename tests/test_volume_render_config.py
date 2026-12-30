@@ -344,21 +344,20 @@ def test_volume_clip_inside_outside_uses_current_view_projection() -> None:
     service = ViewerService()
     volume = np.full((6, 8, 10), 100.0, dtype=np.float32)
     polygon = ((0.30, 0.30), (0.70, 0.30), (0.70, 0.70), (0.30, 0.70))
-    identity_quaternion = (0.0, 0.0, 0.0, 1.0)
+    # Orthographic camera looking along +Y, with the first column to the left.
+    projection = (.1, 0, 0, .05, 0, 0, -1/6, 11/12, 0, 0, 0, 1)
 
     inside = service._apply_3d_volume_clip(
         volume,
-        spacing_xyz=(1.0, 1.0, 1.0),
         mode="inside",
         points=polygon,
-        rotation_quaternion=identity_quaternion,
+        projection=projection,
     )
     outside = service._apply_3d_volume_clip(
         volume,
-        spacing_xyz=(1.0, 1.0, 1.0),
         mode="outside",
         points=polygon,
-        rotation_quaternion=identity_quaternion,
+        projection=projection,
     )
 
     assert float(inside[3, 4, 5]) == 100.0
@@ -382,10 +381,9 @@ def test_volume_clip_prefilters_candidates_with_polygon_bbox(monkeypatch) -> Non
 
     clipped = service._apply_3d_volume_clip(
         volume,
-        spacing_xyz=(1.0, 1.0, 1.0),
         mode="outside",
         points=polygon,
-        rotation_quaternion=(0.0, 0.0, 0.0, 1.0),
+        projection=(.02, 0, 0, .01, 0, 0, -1/12, 23/24, 0, 0, 0, 1),
     )
 
     assert int(np.count_nonzero(clipped < 100.0)) > 0

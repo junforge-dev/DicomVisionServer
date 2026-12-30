@@ -1,4 +1,7 @@
 from threading import RLock
+from weakref import ReferenceType
+
+from app.core.config import get_settings
 
 from app.services.viewer.shared import *  # noqa: F403
 from app.services.viewer.export import ViewerExportMixin
@@ -11,6 +14,7 @@ from app.services.viewer.stack import ViewerStackMixin
 from app.services.viewer.state import ViewerStateMixin
 from app.services.viewer.volume import ViewerVolumeMixin
 from app.services.fusion_patient_interaction import PatientFusionDrag
+from app.services.view_reanchor import copy_display_view, refresh_mpr_cursor, require_current_snapshot
 
 
 class ViewerService(
@@ -38,7 +42,10 @@ class ViewerService(
         self._pet_display_volume_cache: OrderedDict[tuple[object, ...], FusionPetDisplayVolume] = OrderedDict()
         self._pet_display_volume_cache_bytes = 0
         self._pet_quantification_context_cache: dict[str, PetQuantificationContext] = {}
-        self._mpr_plane_cache: OrderedDict[tuple[object, ...], tuple[np.ndarray, int, int]] = OrderedDict()
+        self._pet_auto_windows: dict[tuple[str, str], PetAutoWindows] = {}
+        self._mpr_plane_cache: OrderedDict[
+            tuple[object, ...], tuple[ReferenceType[np.ndarray], np.ndarray, int, int]
+        ] = OrderedDict()
         self._fast_base_pixels_cache: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
         self._fusion_registration_pet_layer_cache: OrderedDict[
             tuple[object, ...],
@@ -84,6 +91,7 @@ class ViewerService(
             raise HTTPException(status_code=400, detail="opType must be setSize")
 
         view = view_registry.get(payload.view_id, workspace_id=workspace_id)
+        refresh_mpr_cursor(self, view)
         previous_width = view.width
         previous_height = view.height
         size_changed = previous_width != payload.size.width or previous_height != payload.size.height
@@ -117,16 +125,17 @@ class ViewerService(
                 canvas_height=previous_height,
             )
         )
-        should_refit_stack = (
-            self._is_stack_view_type(view.view_type)
-            and view.is_initialized
-            and size_changed
-            and self._is_stack_view_at_auto_fit_size(
-                view,
-                canvas_width=previous_width,
-                canvas_height=previous_height,
-            )
-        )
+        resized_stack_zoom = None
+        should_refit_stack = False
+        if self._is_stack_view_type(view.view_type) and view.is_initialized and size_changed:
+            if payload.preserve_relative_zoom:
+                resized_stack_zoom = self._resized_stack_zoom(
+                    view, width=payload.size.width, height=payload.size.height,
+                )
+            if resized_stack_zoom is None:
+                should_refit_stack = self._is_stack_view_at_auto_fit_size(
+                    view, canvas_width=previous_width, canvas_height=previous_height,
+                )
         view.width = payload.size.width
         view.height = payload.size.height
         if (
@@ -160,6 +169,9 @@ class ViewerService(
             self._fit_initialized_pet_view_to_source(view)
         elif should_refit_mpr:
             self._fit_initialized_mpr_view_to_source(view)
+        elif resized_stack_zoom is not None:
+            view.zoom = resized_stack_zoom
+            self._reset_drag_state(view)
         elif should_refit_stack:
             self._fit_initialized_stack_view_to_source(view)
 
@@ -196,6 +208,8 @@ class ViewerService(
     ) -> ViewRecord:
         view = view_registry.get(view_id, workspace_id=workspace_id)
         ensure_view_size(view)
+        revision = view.source_revision
+        refresh_mpr_cursor(self, view)
         if not view.is_initialized:
             if self._is_mpr_view_type(view.view_type):
                 self._initialize_mpr_viewport(view)
@@ -208,7 +222,10 @@ class ViewerService(
             else:
                 self._initialize_viewport(view)
             view.is_initialized = True
-        return deepcopy(view)
+        snapshot = copy_display_view(view)
+        if snapshot.source_revision != revision:
+            raise HTTPException(409, "Image source changed during initialization. Retry the current view.")
+        return snapshot
 
     def render_view_snapshot(
         self,
@@ -221,7 +238,8 @@ class ViewerService(
         progress_callback: ViewRenderProgressCallback | None = None,
         raw_3d_output: bool = False,
     ) -> RenderedImageResult:
-        return self._render_by_view_type(
+        require_current_snapshot(view)
+        result = self._render_by_view_type(
             view,
             image_format=image_format,
             fast_preview=fast_preview,
@@ -230,6 +248,8 @@ class ViewerService(
             progress_callback=progress_callback,
             raw_3d_output=raw_3d_output,
         )
+        require_current_snapshot(view)
+        return result
 
     def _snapshot_mpr_view_for_render(self, view: ViewRecord) -> ViewRecord:
         return self.snapshot_view_by_id_for_render(view.view_id, workspace_id=view.workspace_id)
@@ -238,10 +258,16 @@ class ViewerService(
         view = view_registry.delete(view_id, workspace_id=workspace_id)
         if self._is_3d_view_type(view.view_type):
             try:
-                _get_vtk_volume_renderer().drop_session(view.view_id)
-                _get_vtk_surface_renderer().drop_session(view.view_id)
-            except Exception:
-                logger.warning("failed to release 3D render session view_id=%s", view.view_id, exc_info=True)
+                settings = get_settings()
+                if settings.defer_desktop_vtk and settings.vtk_render_process_enabled:
+                    from app.services.volume_rendering.gpu_render_process import drop_gpu_session_if_running
+
+                    drop_gpu_session_if_running(view.view_id)
+                else:
+                    _get_vtk_volume_renderer().drop_session(view.view_id)
+                    _get_vtk_surface_renderer().drop_session(view.view_id)
+            except Exception as exc:
+                logger.warning("failed to release 3D render session error_type=%s", type(exc).__name__)
         group = view.view_group
         if group is not None:
             drag = self._fusion_patient_drags.get(group.group_id)

@@ -3,9 +3,19 @@ from __future__ import annotations
 """View initialization, reset, PET, and shared state handling."""
 
 from app.services.pet_quantification import shared_pet_quantification_context
+from app.services.mpr_intensity import source_intensity
+from app.services.view_reanchor import patient_cursor_in_grid, phase_regions, refresh_mpr_cursor
+from app.services.volume_render_config import registered_volume_stats
+from app.services.volume_rendering.camera_math import DEFAULT_ROTATION_QUATERNION
+from contextlib import contextmanager
+from dataclasses import replace
+from app.schemas.view import ExpectedFusionRegistration
+from app.services.series_references import fusion_source_fingerprint, require_compatible_fusion_sources
 from app.services.viewer.shared import *  # noqa: F403
 from app.services.mr_display import finite_pixel_range
-from app.services.four_d_service import PHASE_GEOMETRY_REQUIRED, compatible_phase_geometry
+from app.services.four_d_service import (
+    PHASE_GEOMETRY_REQUIRED, compatible_phase_geometry, require_phase_source, same_phase_owner,
+)
 
 
 class ViewerStateMixin:
@@ -27,7 +37,8 @@ class ViewerStateMixin:
         progress_callback: ViewRenderProgressCallback | None = None,
         raw_3d_output: bool = False,
     ) -> RenderedImageResult:
-        return render_by_view_type(
+        revision = getattr(view, "source_revision", None)
+        result = render_by_view_type(
             self,
             view,
             image_format=image_format,
@@ -37,6 +48,7 @@ class ViewerStateMixin:
             progress_callback=progress_callback,
             raw_3d_output=raw_3d_output,
         )
+        return replace(result, source_revision=revision) if revision is not None else result
 
     def _emit_render_progress(
         self,
@@ -63,13 +75,38 @@ class ViewerStateMixin:
 
         try:
             progress_callback(payload)
-        except Exception:
-            logger.debug("render progress callback failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("render progress callback failed error_type=%s", type(exc).__name__)
+
+    def _cached_source_window(self, cached: CachedDicom) -> tuple[float, float]:
+        width = getattr(cached, "window_width", None) or self._derive_default_window_width(cached)
+        center = getattr(cached, "window_center", None)
+        return width, center if center is not None else self._derive_default_window_center(cached)
+
+    def _ensure_stack_window_domain(self, view: ViewRecord, instance: InstanceRecord, cached=None) -> None:
+        """Keep a manual window within its unit, including across different slopes."""
+        if view.view_type != "Stack":
+            return
+        domain = instance.window_domain
+        if view.stack_window_domain is not None and domain != view.stack_window_domain:
+            if cached is None:
+                cached = compat.dicom_cache.get_registered(instance)
+            view.scalar_window.reset_source(*self._cached_source_window(cached))
+            view.prefer_voi_lut = True
+            view.drag_origin_window_width = view.drag_origin_window_center = None
+        else:
+            # A same-domain scroll carries the display but changes the source.
+            # Defer reading the slice until render or an actual window gesture.
+            view.scalar_window.source_window = self._cached_source_window(cached) if cached is not None else None
+        view.stack_window_domain = domain
 
     def _handle_scroll(self, view: ViewRecord, series: SeriesRecord, scroll: int) -> None:
         if not self._is_mpr_view_type(view.view_type):
-            next_index = view.current_index + scroll
-            view.current_index = max(0, min(next_index, len(series.instances) - 1))
+            next_index = max(0, min(view.current_index + scroll, len(series.instances) - 1))
+            if not series.instances or not series.instances[next_index].sop_instance_uid:
+                raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
+            self._ensure_stack_window_domain(view, series.instances[next_index])
+            view.current_index = next_index
             return
 
         volume = self._get_series_volume(series)
@@ -95,11 +132,16 @@ class ViewerStateMixin:
                 view.mpr_axial_index = max(0, min(view.mpr_axial_index + scroll, depth - 1))
         view.is_initialized = True
 
-    def _initialize_viewport(self, view: ViewRecord) -> None:
+    def _initialize_viewport(self, view: ViewRecord, *, keep_slice: bool = False) -> None:
         ensure_view_size(view)
 
         series = compat.series_registry.get(view.series_id)
-        view.current_index = self._resolve_representative_stack_index(series)
+        # First open chooses a representative plane. Display reset is not a
+        # navigation operation and must use the actual selected SOP's VOI.
+        view.current_index = (
+            max(0, min(view.current_index, len(series.instances) - 1))
+            if keep_slice else self._resolve_representative_stack_index(series)
+        )
         instance = series.instances[view.current_index]
         if not instance.sop_instance_uid:
             raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
@@ -110,10 +152,11 @@ class ViewerStateMixin:
         view.offset_x = 0.0
         view.offset_y = 0.0
         view.rotation_degrees = 0
-        view.pseudocolor_preset = DEFAULT_PSEUDOCOLOR_PRESET
+        # A Stack starts in grayscale, but a palette operation may already
+        # have been acknowledged while the pane was waiting for its size.
         view.prefer_voi_lut = True
-        view.window_width = cached.window_width or self._derive_default_window_width(cached)
-        view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
+        view.stack_window_domain = instance.window_domain
+        view.scalar_window.reset_source(*self._cached_source_window(cached))
         self._reset_drag_state(view)
         logger.info(
             "viewport initialized view_id=%s image_width=%s image_height=%s zoom=%.4f ww=%s wl=%s",
@@ -124,6 +167,32 @@ class ViewerStateMixin:
             view.window_width,
             view.window_center,
         )
+
+    def _fitted_plane_zoom(
+        self,
+        view: ViewRecord,
+        width: int,
+        height: int,
+        aspect_x: float,
+        aspect_y: float,
+        *,
+        pet_margin: bool = False,
+        canvas_width: int | None = None,
+        canvas_height: int | None = None,
+    ) -> float:
+        """Absolute canvas scale at fit, independent of preview subsampling and device scale."""
+        contain = compat.viewport_transformer.calculate_contain_zoom(
+            image_width=width,
+            image_height=height,
+            canvas_width=canvas_width or view.width or width,
+            canvas_height=canvas_height or view.height or height,
+            pixel_aspect_x=aspect_x,
+            pixel_aspect_y=aspect_y,
+            clamp_to_interaction_range=not pet_margin,
+        )
+        if pet_margin:
+            return compat.viewport_transformer.clamp_zoom(contain * self._PET_AUTO_FIT_MARGIN)
+        return contain
 
     def _calculate_stack_fit_zoom_for_size(
         self,
@@ -147,14 +216,29 @@ class ViewerStateMixin:
         pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(
             self._get_stack_spacing_xy(cached.dataset)
         )
-        return compat.viewport_transformer.calculate_contain_zoom(
-            image_width=image_width,
-            image_height=image_height,
-            canvas_width=canvas_width or view.width or image_width,
-            canvas_height=canvas_height or view.height or image_height,
-            pixel_aspect_x=pixel_aspect_x,
-            pixel_aspect_y=pixel_aspect_y,
+        return self._fitted_plane_zoom(
+            view, image_width, image_height, pixel_aspect_x, pixel_aspect_y,
+            canvas_width=canvas_width, canvas_height=canvas_height,
         )
+
+    def _resized_stack_zoom(self, view: ViewRecord, *, width: int, height: int) -> float | None:
+        """Scale an independent stack relative to its unrotated physical fit.
+
+        The image centre keeps its pan displacement in CSS pixels. Read the
+        current slice once so both fits use exactly the same pixel spacing.
+        """
+        if view.view_group is not None or view.uses_four_d_source or not view.width or not view.height:
+            return None
+        series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+        if not series.instances or self._is_pet_series(series):
+            return None
+        index = max(0, min(int(view.current_index or 0), len(series.instances) - 1))
+        cached = compat.dicom_cache.get_registered(series.instances[index])
+        old_fit = self._calculate_stack_fit_zoom_for_size(view, series, cached=cached)
+        new_fit = self._calculate_stack_fit_zoom_for_size(
+            view, series, cached=cached, canvas_width=width, canvas_height=height,
+        )
+        return compat.viewport_transformer.clamp_zoom(float(view.zoom) / old_fit * new_fit)
 
     def _is_stack_view_at_auto_fit_size(
         self,
@@ -260,7 +344,7 @@ class ViewerStateMixin:
             windowInfo=WindowInfo(ww=window_width, wl=window_center),
         )
 
-    def _initialize_pet_viewport(self, view: ViewRecord) -> None:
+    def _initialize_pet_viewport(self, view: ViewRecord, *, keep_slice: bool = False) -> None:
         ensure_view_size(view)
 
         series = compat.series_registry.get(view.series_id)
@@ -278,7 +362,8 @@ class ViewerStateMixin:
         )
         view.pet_unit = pet_display.unit
         view.pet_unit_label = pet_display.unit_label
-        view.current_index = max(0, min(self._resolve_representative_stack_index(series), pet_display.volume.shape[0] - 1))
+        index = view.current_index if keep_slice else self._resolve_representative_stack_index(series)
+        view.current_index = max(0, min(index, pet_display.volume.shape[0] - 1))
         view.zoom = self._calculate_pet_fit_zoom_for_size(view, series, pet_display)
         view.offset_x = 0.0
         view.offset_y = 0.0
@@ -347,16 +432,10 @@ class ViewerStateMixin:
             pet_display,
             current_index,
         )
-        contain_zoom = compat.viewport_transformer.calculate_contain_zoom(
-            image_width=image_width,
-            image_height=image_height,
-            canvas_width=canvas_width or view.width or image_width,
-            canvas_height=canvas_height or view.height or image_height,
-            pixel_aspect_x=pixel_aspect_x,
-            pixel_aspect_y=pixel_aspect_y,
-            clamp_to_interaction_range=False,
+        return self._fitted_plane_zoom(
+            view, image_width, image_height, pixel_aspect_x, pixel_aspect_y,
+            pet_margin=True, canvas_width=canvas_width, canvas_height=canvas_height,
         )
-        return compat.viewport_transformer.clamp_zoom(contain_zoom * self._PET_AUTO_FIT_MARGIN)
 
     def _initialize_mpr_viewport(self, view: ViewRecord) -> None:
         ensure_view_size(view)
@@ -386,7 +465,12 @@ class ViewerStateMixin:
             view.mpr_axial_index = depth // 2
             view.mpr_coronal_index = height // 2
             view.mpr_sagittal_index = width // 2
-        self._reset_mpr_view_display_state(view)
+        # First rendering a late pane initializes its camera, not its peers'
+        # display or a drag that is already under way on another axis.
+        shared_scalar = view.view_group is not None and pet_display is None
+        self._reset_mpr_view_display_state(
+            view, preserve_window_drag=shared_scalar and view.scalar_window.source_window is not None,
+        )
         if pet_display is not None:
             view.pseudocolor_preset = (
                 view.view_group.pet_pseudocolor_preset
@@ -398,10 +482,21 @@ class ViewerStateMixin:
             if pet_display is not None and view.window_width is not None and view.window_center is not None
             else None
         )
-        if existing_pet_window is None:
-            self._reset_mpr_view_window(view, series, volume)
-        else:
+        if existing_pet_window is not None:
             view.window_width, view.window_center = existing_pet_window
+        elif pet_display is not None:
+            view.window_width, view.window_center = self._derive_default_pet_window_for_display_volume(pet_display)
+        elif shared_scalar:
+            window = view.scalar_window
+            if window.source_window is None:
+                window.source_window = self._scalar_mpr_source_window(series, volume)
+            # A preset can have arrived before the group's first frame.
+            if window.window_width is None:
+                window.window_width = window.source_window[0]
+            if window.window_center is None:
+                window.window_center = window.source_window[1]
+        else:
+            self._reset_mpr_view_window(view, series, volume)
         if pet_display is not None and view.view_group is not None:
             _auto_low, auto_high = pet_display.auto_range
             if view.view_group.pet_control_window_max is None:
@@ -450,10 +545,10 @@ class ViewerStateMixin:
             else compat.series_registry.get(target_view.series_id, workspace_id=workspace_id)
         )
         cross_series = source_series.series_id != target_series.series_id
+        if cross_series:
+            require_phase_source(source_series, target_series)
         if cross_series and (
-            not source_series.study_instance_uid or source_series.study_instance_uid != target_series.study_instance_uid
-            or source_series.patient_id != target_series.patient_id
-            or source_series.patient_id_issuer != target_series.patient_id_issuer
+            not same_phase_owner((source_series, target_series))
             or not compatible_phase_geometry((source_series.instances, target_series.instances))
         ):
             raise HTTPException(status_code=422, detail=PHASE_GEOMETRY_REQUIRED)
@@ -464,6 +559,7 @@ class ViewerStateMixin:
             target_view.view_id,
             target_view.series_id,
         )
+        refresh_mpr_cursor(self, source_view, source_series)
         source_volume = self._get_series_volume(source_series)
         target_volume = self._get_series_volume(target_series)
         source_context = self._build_mpr_pose_context(source_view, source_volume.shape, series=source_series)
@@ -473,14 +569,13 @@ class ViewerStateMixin:
                 transform = self._get_series_patient_transform(series)
                 if transform is None or transform.shape != volume.shape:
                     raise HTTPException(status_code=422, detail=PHASE_GEOMETRY_REQUIRED)
-            # The cursor is in displayed world space; bounds apply to the sampled patient point.
-            center = source_context.cursor.center_world
-            rotation, pivot = self._resolve_mpr_measurement_model_transform(source_view, fallback_pivot_world=center)
-            target_ijk = world_to_ijk_point(target_geometry, pivot + rotation.T @ (center - pivot))
-            if not np.all((target_ijk >= -1e-6) & (target_ijk <= np.asarray(target_volume.shape) - 1 + 1e-6)):
+            if not patient_cursor_in_grid(
+                self, source_view, source_context.cursor.center_world, target_geometry, target_volume.shape,
+            ):
                 raise HTTPException(status_code=422, detail="The source patient point lies outside the target phase.")
         source_group = source_view.view_group
         target_group = target_view.view_group
+        segmentation = phase_regions(self, target_view, target_series, source_group, target_geometry)
 
         target_group.active_viewport = source_group.active_viewport
         target_group.crosshair_drag_active = False
@@ -491,13 +586,13 @@ class ViewerStateMixin:
         target_group.mpr_crosshair_mode = self._normalize_mpr_crosshair_mode(source_group.mpr_crosshair_mode)
         target_group.mpr_independent_plane_normals = deepcopy(source_group.mpr_independent_plane_normals)
         target_group.mpr_mip = deepcopy(source_group.mpr_mip)
-        target_group.mpr_segmentation = deepcopy(source_group.mpr_segmentation)
+        target_group.mpr_segmentation = segmentation
         target_group.mpr_use_display_basis_for_cursor_offsets = bool(source_group.mpr_use_display_basis_for_cursor_offsets)
         target_group.mpr_model_rotation_world = deepcopy(source_group.mpr_model_rotation_world)
         target_group.mpr_model_rotation_pivot_world = deepcopy(source_group.mpr_model_rotation_pivot_world)
         self._sync_group_from_mpr_cursor(target_group, source_context.cursor, target_geometry, target_volume.shape)
-        if target_view.width and target_view.height:
-            target_view.is_initialized = True
+        # Copying the pose does not initialize a new phase's window and fit.
+        # Its first frame will reuse this cursor and resolve its own defaults.
         return True
 
     def _initialize_3d_viewport(self, view: ViewRecord) -> None:
@@ -530,13 +625,14 @@ class ViewerStateMixin:
         view.zoom = 1.0
         view.offset_x = 0.0
         view.offset_y = 0.0
-        view.rotation_quaternion = compat._get_vtk_volume_renderer().get_default_rotation_quaternion()
+        view.rotation_quaternion = DEFAULT_ROTATION_QUATERNION
         view.pseudocolor_preset = (
             PET_STANDALONE_PSEUDOCOLOR_PRESET
             if pet_display is not None
             else DEFAULT_PSEUDOCOLOR_PRESET
         )
-        stats = build_volume_intensity_stats(volume, modality=series.modality)
+        token = self._volume_display_token(self._build_series_volume_cache_key(series), pet_display)
+        stats = registered_volume_stats(series, volume, token)
         default_volume_preset = select_default_volume_preset(series, volume, stats=stats)
         view.volume_preset = default_volume_preset
         view.volume_render_config = create_adaptive_volume_render_config(
@@ -557,9 +653,8 @@ class ViewerStateMixin:
         view.surface_render_config_source = "preset"
         view.surface_render_config_token = None
         view.volume_remove_bed = False
-        view.volume_clip_mode = None
-        view.volume_clip_points = ()
-        view.volume_clip_rotation_quaternion = compat._get_vtk_volume_renderer().get_default_rotation_quaternion()
+        view.volume_camera = None
+        view.clear_volume_clip()
         self._reset_drag_state(view)
         logger.info(
             "3d viewport initialized view_id=%s volume=%s preset=%s zoom=%.4f ww=%s wl=%s",
@@ -579,9 +674,55 @@ class ViewerStateMixin:
         pet_series_id = group.fusion_pet_series_id or view.secondary_series_id
         if not pet_series_id:
             raise HTTPException(status_code=400, detail="Fusion view is missing PET series")
-        ct_series = compat.series_registry.get(ct_series_id, workspace_id=view.workspace_id)
-        pet_series = compat.series_registry.get(pet_series_id, workspace_id=view.workspace_id)
+        try:
+            ct_series = compat.series_registry.get(ct_series_id, workspace_id=view.workspace_id)
+            pet_series = compat.series_registry.get(pet_series_id, workspace_id=view.workspace_id)
+        except HTTPException:
+            compat.view_group_registry.require_live_fusion(group)
+            raise
+        require_compatible_fusion_sources(ct_series, pet_series)
+        compat.view_group_registry.require_live_fusion(group)
         return group, ct_series, pet_series
+
+    @staticmethod
+    def _require_registration_pose(group: ViewGroupRecord, expected: ExpectedFusionRegistration | None) -> None:
+        if expected is None:
+            return
+        pose = group.fusion_registration
+        if not all(abs(actual - requested) <= 1e-7 for actual, requested in (
+            (pose.translate_row_mm, expected.translate_row_mm),
+            (pose.translate_col_mm, expected.translate_col_mm),
+            (pose.rotation_degrees, expected.rotation_degrees),
+        )):
+            raise HTTPException(409, "Fusion registration changed. Reopen the fusion view and review registration.")
+
+    @staticmethod
+    def _registration_snapshot(group: ViewGroupRecord) -> ViewGroupRecord:
+        return replace(group, fusion_registration=replace(group.fusion_registration),
+                       fusion_pet_window=replace(group.fusion_pet_window))
+
+    @contextmanager
+    def _commit_fusion_registration(
+        self, view: ViewRecord, snapshot: ViewGroupRecord, ct: SeriesRecord, pet: SeriesRecord,
+    ):
+        # File IO must not hold publication locks. Check the captured records again
+        # inside the short commit, including same-ID reloads during encoding.
+        fusion_source_fingerprint(ct)
+        fusion_source_fingerprint(pet)
+        with compat.series_registry.publication_guard(), compat.view_registry.publication_guard():
+            try:
+                current = compat.view_registry.get(view.view_id, workspace_id=view.workspace_id)
+                group, current_ct, current_pet = self._resolve_fusion_group_series(current)
+            except HTTPException:
+                raise HTTPException(409, "Fusion source changed. Reopen the fusion view.") from None
+            if (current is not view or group is not view.view_group or group.group_id != snapshot.group_id
+                    or current_ct is not ct or current_pet is not pet
+                    or group.fusion_revision != snapshot.fusion_revision
+                    or replace(group.fusion_registration, saved=False) != replace(snapshot.fusion_registration, saved=False)
+                    or group.fusion_pet_unit != snapshot.fusion_pet_unit
+                    or group.fusion_pet_window != snapshot.fusion_pet_window):
+                raise HTTPException(409, "Fusion sources or settings changed. Review registration and retry.")
+            yield group
 
     @staticmethod
     def _normalize_fusion_pet_unit(value: str | None) -> str:
@@ -715,11 +856,31 @@ class ViewerStateMixin:
             mapping.scale,
             mapping.offset,
         )
+        grid_key = (volume_cache_key, source_kind)
         with self._cache_index_lock:
             display = self._pet_display_volume_cache.get(display_cache_key)
             if display is not None:
                 self._pet_display_volume_cache.move_to_end(display_cache_key)
                 return display
+            windows = self._pet_auto_windows.setdefault(grid_key, PetAutoWindows())
+
+        # Let other grids proceed while the three panes share the same ranges.
+        ranges = windows.resolve(pet_volume, context)
+        with self._cache_index_lock:
+            current = self._pet_auto_windows.get(grid_key) is windows
+            if current:
+                display = self._pet_display_volume_cache.get(display_cache_key)
+                if display is not None:
+                    self._pet_display_volume_cache.move_to_end(display_cache_key)
+                    return display
+                # The source mapping aliases the raw grid. Retain at most one
+                # additional converted volume per grid when switching units.
+                if actual_unit != PET_UNIT_SOURCE:
+                    for key in tuple(self._pet_display_volume_cache):
+                        if key[:2] == grid_key and key[2] != PET_UNIT_SOURCE:
+                            self._pet_display_volume_cache_bytes -= int(
+                                self._pet_display_volume_cache.pop(key).volume.nbytes
+                            )
             source_units = str(getattr(cached.dataset, "Units", "") or "").strip() if cached is not None else None
             display = FusionPetDisplayVolume(
                 volume=apply_pet_mapping(pet_volume, mapping),
@@ -729,9 +890,10 @@ class ViewerStateMixin:
                 scale=float(mapping.scale),
                 offset=float(mapping.offset),
                 context=context,
+                unit_ranges=ranges,
             )
             display_bytes = int(display.volume.nbytes)
-            if display_bytes <= PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
+            if current and display_bytes <= PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
                 self._pet_display_volume_cache[display_cache_key] = display
                 self._pet_display_volume_cache_bytes += display_bytes
                 while self._pet_display_volume_cache_bytes > PET_DISPLAY_VOLUME_CACHE_MAX_BYTES:
@@ -810,6 +972,20 @@ class ViewerStateMixin:
         # display range. Keep the PET saturation point exact.
         return (max(1e-6, high - low), (high + low) / 2.0)
 
+    @staticmethod
+    def _pet_matches_auto_range(
+        low: float | None, high: float | None, auto_low: float | None, auto_high: float | None, *, standardized: bool,
+    ) -> bool:
+        if None in (low, high, auto_low, auto_high):
+            return False
+        if standardized and auto_high - auto_low < 1e-6:
+            center = (auto_low + auto_high) / 2.
+            auto_low, auto_high = center - 5e-7, center + 5e-7
+        # Allow only center/width round-trip noise. A change below 1e-6 can
+        # still be meaningful on a low-activity acquisition.
+        tolerance = 8 * np.finfo(float).eps * max(abs(auto_low), abs(auto_high), 1e-6)
+        return bool(abs(low - auto_low) <= tolerance and abs(high - auto_high) <= tolerance)
+
     def _build_pet_info(
         self,
         series: SeriesRecord,
@@ -819,6 +995,7 @@ class ViewerStateMixin:
         window_center: float | None,
         pseudocolor_preset: str,
         control_window_max: float | None = None,
+        standalone_view_type: str | None = None,
         pet_pane_pseudocolor_preset: str | None = None,
         fusion_overlay_pseudocolor_preset: str | None = None,
     ) -> PetInfo:
@@ -835,22 +1012,17 @@ class ViewerStateMixin:
             else "valid"
         )
         lut = pseudocolor_definition(pseudocolor_preset)
+        current_low = self._resolve_window_min(window_width, window_center)
         current_high = self._resolve_window_max(window_width, window_center)
         unit_options: list[PetUnitAvailability] = []
-        display_scale = float(display.scale)
-        display_offset = float(display.offset)
         for option in context.unit_options:
             mapping = context.mapping_for(option.unit)
             option_auto_low: float | None = None
             option_auto_high: float | None = None
             option_control_high: float | None = None
-            if mapping is not None and abs(display_scale) > 1e-12:
-                source_auto_low = (float(auto_low) - display_offset) / display_scale
-                source_auto_high = (float(auto_high) - display_offset) / display_scale
-                option_auto_low = source_auto_low * float(mapping.scale) + float(mapping.offset)
-                option_auto_high = source_auto_high * float(mapping.scale) + float(mapping.offset)
-                if option_auto_high < option_auto_low:
-                    option_auto_low, option_auto_high = option_auto_high, option_auto_low
+            bounds = (auto_low, auto_high) if option.unit == display.unit else display.unit_ranges.get(option.unit)
+            if mapping is not None and bounds is not None:
+                option_auto_low, option_auto_high = bounds
                 option_control_high = derive_pet_control_range_max(option_auto_high, option.unit)
             unit_options.append(
                 PetUnitAvailability(
@@ -868,6 +1040,7 @@ class ViewerStateMixin:
             )
         return PetInfo(
             seriesId=series.series_id,
+            supportsPetWindowCheck=True if standalone_view_type else None,
             sourceUnit=context.source_units,
             sourceUnitLabel=context.source_unit_label,
             petUnit=display.unit,
@@ -886,8 +1059,8 @@ class ViewerStateMixin:
             supportReason=context.support_reason,
             photometricInterpretation=context.photometric_interpretation,
             warnings=list(context.warnings),
-            petWindowMin=self._resolve_window_min(window_width, window_center),
-            petWindowMax=self._resolve_window_max(window_width, window_center),
+            petWindowMin=current_low,
+            petWindowMax=current_high,
             autoWindowMin=auto_low,
             autoWindowMax=auto_high,
             controlWindowMax=(
@@ -898,8 +1071,9 @@ class ViewerStateMixin:
                     float(current_high or auto_high),
                 )
             ),
-            rangeIsAutoSuggestion=(
-                current_high is not None and abs(float(current_high) - float(auto_high)) <= 1e-6
+            rangeIsAutoSuggestion=self._pet_matches_auto_range(
+                current_low, current_high, auto_low, auto_high,
+                standardized=standalone_view_type not in {"PET", "Stack"},
             ),
             pseudocolorPreset=pseudocolor_preset,
             lutId=lut.key,
@@ -1071,13 +1245,9 @@ class ViewerStateMixin:
             pet_geometry=pet_geometry,
         )
         pixel_aspect_x, pixel_aspect_y = self._get_display_aspect_xy_from_spacing(spacing_xy)
-        return compat.viewport_transformer.calculate_contain_zoom(
-            image_width=image_width,
-            image_height=image_height,
-            canvas_width=canvas_width or view.width or image_width,
-            canvas_height=canvas_height or view.height or image_height,
-            pixel_aspect_x=pixel_aspect_x,
-            pixel_aspect_y=pixel_aspect_y,
+        return self._fitted_plane_zoom(
+            view, image_width, image_height, pixel_aspect_x, pixel_aspect_y,
+            canvas_width=canvas_width, canvas_height=canvas_height,
         )
 
     def _is_fusion_view_at_auto_fit_size(
@@ -1247,11 +1417,8 @@ class ViewerStateMixin:
         )
         if not group.fusion_frame_of_reference_matched:
             logger.warning(
-                "PET/CT Frame of Reference mismatch; rendering fusion for manual registration "
-                "group_id=%s ct_frame_uid=%s pet_frame_uid=%s",
+                "PET/CT Frame of Reference mismatch, manual registration needed group_id=%s",
                 group.group_id,
-                ct_frame_uid,
-                pet_frame_uid,
             )
         ct_volume = self._get_series_volume(ct_series)
         pet_volume = self._get_series_volume(pet_series)
@@ -1411,12 +1578,13 @@ class ViewerStateMixin:
         elif self._is_fusion_view_type(view.view_type):
             self._reset_fusion_view_group(view)
         elif self._is_pet_view_type(view.view_type):
-            self._initialize_pet_viewport(view)
+            self._initialize_pet_viewport(view, keep_slice=view.is_initialized)
         else:
             view.rotation_degrees = 0
             view.hor_flip = False
             view.ver_flip = False
-            self._initialize_viewport(view)
+            view.pseudocolor_preset = DEFAULT_PSEUDOCOLOR_PRESET
+            self._initialize_viewport(view, keep_slice=view.is_initialized)
 
         view.is_initialized = True
 
@@ -1475,6 +1643,7 @@ class ViewerStateMixin:
     def _reset_mpr_view_group(self, view: ViewRecord) -> None:
         group_views = self._get_mpr_group_views(view)
         group = view.view_group
+        pet_window = None
         if group is not None:
             active_viewport = self._normalize_mpr_active_viewport(group.active_viewport)
             series = compat.series_registry.get(view.series_id)
@@ -1484,6 +1653,8 @@ class ViewerStateMixin:
                 group.pet_unit = pet_display.unit
                 group.pet_unit_label = pet_display.unit_label
                 group.pet_pseudocolor_preset = PET_STANDALONE_PSEUDOCOLOR_PRESET
+                group.pet_control_window_max = derive_pet_control_range_max(pet_display.auto_range[1], pet_display.unit)
+                pet_window = self._derive_default_pet_window_for_display_volume(pet_display)
                 volume = pet_display.volume
             else:
                 volume = source_volume
@@ -1495,11 +1666,13 @@ class ViewerStateMixin:
         for group_view in group_views:
             if group is not None and series is not None and volume is not None:
                 self._reset_mpr_view_display_state(group_view)
-                if self._is_pet_series(series):
+                if pet_window is not None:
                     group_view.pet_unit = group.pet_unit
                     group_view.pet_unit_label = group.pet_unit_label
                     group_view.pseudocolor_preset = group.pet_pseudocolor_preset
-                self._reset_mpr_view_window(group_view, series, volume)
+                    group_view.window_width, group_view.window_center = pet_window
+                else:
+                    self._reset_mpr_view_window(group_view, series, volume)
                 self._fit_mpr_view_to_plane(group_view, series, volume)
             else:
                 self._initialize_mpr_viewport(group_view)
@@ -1554,7 +1727,7 @@ class ViewerStateMixin:
 
         if not self._is_3d_view_type(view.view_type):
             return False
-        view.rotation_quaternion = compat._get_vtk_volume_renderer().get_default_rotation_quaternion()
+        view.rotation_quaternion = DEFAULT_ROTATION_QUATERNION
         self._reset_drag_state(view)
         view.is_initialized = True
         return True
@@ -1565,6 +1738,7 @@ class ViewerStateMixin:
         volume_shape: tuple[int, int, int],
         *,
         series: SeriesRecord | None = None,
+        geometry: VolumeGeometry | None = None,
         active_viewport: str | None = None,
     ) -> None:
         group.active_viewport = self._normalize_mpr_active_viewport(active_viewport)
@@ -1577,11 +1751,14 @@ class ViewerStateMixin:
         group.mpr_independent_plane_normals.clear()
         group.mpr_mip = self._create_default_mpr_mip_state()
         group.mpr_segmentation = self._create_default_mpr_segmentation_state()
+        if series is not None:
+            group.mpr_segmentation.intensity_context = source_intensity(self, series, group.pet_unit)
         group.mpr_use_display_basis_for_cursor_offsets = False
         self._set_mpr_model_rotation_matrix(group, np.eye(3, dtype=np.float64))
         group.mpr_model_rotation_pivot_world = None
         default_frame = self._build_default_mpr_frame_state(volume_shape)
-        geometry = self._get_series_volume_geometry(series, volume_shape) if series is not None else build_identity_geometry(volume_shape)
+        if geometry is None:
+            geometry = self._get_series_volume_geometry(series, volume_shape) if series is not None else build_identity_geometry(volume_shape)
         default_cursor = legacy_frame_to_cursor(default_frame, geometry, reference_center=default_frame.center)
         self._sync_group_from_mpr_cursor(group, default_cursor, geometry, volume_shape)
         self._reset_mpr_rotation_state(group)
@@ -1592,7 +1769,7 @@ class ViewerStateMixin:
             return str(value)
         return MPR_VIEWPORT_AXIAL
 
-    def _reset_mpr_view_display_state(self, view: ViewRecord) -> None:
+    def _reset_mpr_view_display_state(self, view: ViewRecord, *, preserve_window_drag: bool = False) -> None:
         view.current_index = view.mpr_axial_index
         view.offset_x = 0.0
         view.offset_y = 0.0
@@ -1601,15 +1778,17 @@ class ViewerStateMixin:
         view.hor_flip = False
         view.ver_flip = False
         view.pseudocolor_preset = DEFAULT_PSEUDOCOLOR_PRESET
-        self._reset_drag_state(view)
+        self._reset_drag_state(view, preserve_window_drag=preserve_window_drag)
 
-    def _reset_mpr_view_window(self, view: ViewRecord, series: SeriesRecord, volume: np.ndarray) -> None:
+    def _scalar_mpr_source_window(self, series: SeriesRecord, volume: np.ndarray) -> tuple[float, float]:
         if str(getattr(series, "modality", None) or "").upper() == "MR":
             from app.services.mr_display import automatic_mr_window
 
             # The standardized MR grid already excludes stored padding via NaN.
-            view.window_width, view.window_center = automatic_mr_window(volume)
-            return
+            return automatic_mr_window(volume)
+        return self._derive_default_window_for_volume(series, volume)
+
+    def _reset_mpr_view_window(self, view: ViewRecord, series: SeriesRecord, volume: np.ndarray) -> None:
         if self._is_pet_series(series):
             unit = view.view_group.pet_unit if view.view_group is not None else view.pet_unit
             low, high = derive_pet_auto_range(volume, unit)
@@ -1621,15 +1800,7 @@ class ViewerStateMixin:
             view.window_width = max(1e-6, high - low)
             view.window_center = (high + low) / 2.0
             return
-        first_instance = next((instance for instance in series.instances if instance.sop_instance_uid), None)
-        if first_instance is not None and first_instance.sop_instance_uid:
-            cached = compat.dicom_cache.get_registered(first_instance)
-            view.window_width = cached.window_width or self._derive_default_window_width(cached)
-            view.window_center = cached.window_center if cached.window_center is not None else self._derive_default_window_center(cached)
-            return
-        pixel_min, pixel_max = finite_pixel_range(volume)
-        view.window_width = max(WINDOW_WIDTH_MIN, pixel_max - pixel_min)
-        view.window_center = (pixel_max + pixel_min) / 2.0
+        view.scalar_window.reset_source(*self._scalar_mpr_source_window(series, volume))
 
     def _calculate_mpr_fit_zoom_for_size(
         self,
@@ -1640,25 +1811,20 @@ class ViewerStateMixin:
         canvas_width: int | None = None,
         canvas_height: int | None = None,
     ) -> float:
-        plane_pixels, _, _ = self._extract_mpr_plane(view, volume)
         target_viewport = self._resolve_mpr_viewport(view)
         pose_context = self._build_mpr_pose_context(view, volume.shape, series=series)
-        pixel_aspect_x, pixel_aspect_y = self._get_mpr_display_aspect_xy_from_pose(
-            pose_context.poses[target_viewport]
-        )
-        contain_zoom = compat.viewport_transformer.calculate_contain_zoom(
-            image_width=plane_pixels.shape[1],
-            image_height=plane_pixels.shape[0],
-            canvas_width=canvas_width or view.width or plane_pixels.shape[1],
-            canvas_height=canvas_height or view.height or plane_pixels.shape[0],
-            pixel_aspect_x=pixel_aspect_x,
-            pixel_aspect_y=pixel_aspect_y,
-            clamp_to_interaction_range=not self._is_pet_series(series),
-        )
-        return (
-            compat.viewport_transformer.clamp_zoom(contain_zoom * self._PET_AUTO_FIT_MARGIN)
-            if self._is_pet_series(series)
-            else contain_zoom
+        # Fitting only needs the full plane geometry. Do not evaluate an
+        # entire slab (or populate the image cache) while handling a resize.
+        pose = pose_context.poses[target_viewport]
+        height, width = pose.output_shape
+        pixel_aspect_x, pixel_aspect_y = self._get_mpr_display_aspect_xy_from_pose(pose)
+        if target_viewport == MPR_VIEWPORT_AXIAL:
+            view.current_index, _ = self._get_mpr_viewport_index_info(
+                view, volume.shape, target_viewport, cursor=pose_context.cursor, geometry=pose_context.geometry,
+            )
+        return self._fitted_plane_zoom(
+            view, width, height, pixel_aspect_x, pixel_aspect_y,
+            pet_margin=self._is_pet_series(series), canvas_width=canvas_width, canvas_height=canvas_height,
         )
 
     def _fit_mpr_view_to_plane(self, view: ViewRecord, series: SeriesRecord, volume: np.ndarray) -> None:

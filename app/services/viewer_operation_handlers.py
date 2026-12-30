@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Callable, Literal
 from fastapi import HTTPException
 
 from app.core import (
-    DRAG_ACTION_END,
     DRAG_ACTION_MOVE,
     DRAG_ACTION_START,
     FUSION_PANE_OVERLAY_AXIAL,
@@ -42,9 +41,13 @@ from app.core import (
 )
 from app.models.viewer import SeriesRecord, ViewRecord
 from app.schemas.view import ImageFormat, ViewOperationRequest
+from app.services.displayed_frame import DisplayedFrameChanged, check_legacy_drawing_target, checked_drawing
+from app.services.mpr_intensity import SegmentationIntensityMismatch, require_segmentation_source
 from app.services.series_registry import series_registry
 from app.services.viewport_transformer import viewport_transformer
 from app.services.view_registry import view_registry
+from app.services.view_reanchor import refresh_mpr_cursor
+from app.services.window_target import WindowSourceChanged, check_window_target, commit_window
 
 if TYPE_CHECKING:
     from app.services.viewer_service import RenderedImageResult, ViewerService
@@ -110,6 +113,17 @@ def handle_view_operation(
         if workspace_id is None
         else series_registry.get(view.series_id, workspace_id=workspace_id)
     )
+    if payload.expected_window_domain is not None and (
+        view.view_type != "Stack" or service._is_pet_series(series)
+    ):
+        raise WindowSourceChanged()
+    if payload.expected_pet_unit is not None:
+        check_window_target(view, series, payload, version=series.volume_cache_key)
+    if payload.expected_segmentation_data_version is not None:
+        # Re-resolve after queueing, before reanchoring, changing focus or
+        # interpreting a legacy canvas selection in the replacement grid.
+        require_segmentation_source(view, series, payload.expected_segmentation_data_version)
+    refresh_mpr_cursor(service, view, series)
     if payload.op_type == VIEW_OP_TYPE_MPR_STATE_SYNC and payload.source_view_id:
         if workspace_id is None:
             view_registry.get(payload.source_view_id)
@@ -117,6 +131,9 @@ def handle_view_operation(
             view_registry.get(payload.source_view_id, workspace_id=workspace_id)
     is_mpr_view = service._is_mpr_view_type(view.view_type)
     is_fusion_view = service._is_fusion_view_type(view.view_type)
+    if is_fusion_view:
+        # Deferred operations can mutate a stale pair without rendering a frame.
+        service._resolve_fusion_group_series(view)
 
     from app.services.segmentation.sampling import mask_sampling
     # Mark the mutation interval, but hold no sampling/ownership lock while handlers run.
@@ -128,13 +145,46 @@ def handle_view_operation(
             apply_numeric_slice_context(service, view, payload.numeric_slice_context)
 
         is_crosshair = payload.op_type == VIEW_OP_TYPE_CROSSHAIR
-        # State sync copies the source focus itself, after checking the target geometry.
-        active_viewport_changed = (
-            _sync_mpr_active_viewport(service, view)
-            if is_mpr_view and not is_crosshair and payload.op_type != VIEW_OP_TYPE_MPR_STATE_SYNC else False
-        )
         operation_handler = _get_operation_handler(payload)
-        render_decision = operation_handler(service, view, series, payload, is_mpr_view)
+        if (is_fusion_view and payload.op_type in {VIEW_OP_TYPE_ANNOTATION, VIEW_OP_TYPE_MEASUREMENT}
+                and payload.expected_frame_id is None):
+            # Legacy clients may send the CT index even in PET and MIP. Only
+            # the first unambiguous target can be inferred from this view.
+            drawing = service._require_fusion_drawing_frame(view)
+            if drawing.requires_frame_id:
+                raise DisplayedFrameChanged(
+                    "This fusion view has changed. Update the client to send expectedFrameId before drawing."
+                )
+            payload = payload.model_copy(update={"expected_frame_id": drawing.frame_id, "slice_index": None})
+        if payload.expected_data_version is not None and payload.op_type == VIEW_OP_TYPE_WINDOW:
+            # A same-domain scroll may have deferred reading this instance.
+            # Resolve the source before taking the registry publication locks.
+            index = view.current_index
+            source = _pending_drag_source(service, view, series, payload)
+            with commit_window(view, series, payload):
+                if source is not None:
+                    if view.current_index != index:
+                        raise WindowSourceChanged()
+                    view.scalar_window.source_window = source
+                render_decision = operation_handler(service, view, series, payload, is_mpr_view)
+            active_viewport_changed = False
+        elif payload.expected_pet_unit is not None:
+            # A unit switch prepares calibrated voxels and segmentation statistics
+            # off-lock, then checks the target again when publishing the result.
+            render_decision = operation_handler(service, view, series, payload, is_mpr_view)
+            active_viewport_changed = False
+        elif payload.expected_frame_id is not None:
+            render_decision = checked_drawing(service, view, payload, operation_handler, is_mpr_view)
+            active_viewport_changed = is_mpr_view and _sync_mpr_active_viewport(service, view)
+        else:
+            if payload.op_type in {VIEW_OP_TYPE_ANNOTATION, VIEW_OP_TYPE_MEASUREMENT}:
+                check_legacy_drawing_target(service, view, series, payload)
+            # State sync copies the source focus itself, after checking the target geometry.
+            active_viewport_changed = (
+                _sync_mpr_active_viewport(service, view)
+                if is_mpr_view and not is_crosshair and payload.op_type != VIEW_OP_TYPE_MPR_STATE_SYNC else False
+            )
+            render_decision = operation_handler(service, view, series, payload, is_mpr_view)
         # A rejected crosshair gesture must not steal another viewport's focus.
         if is_mpr_view and is_crosshair:
             active_viewport_changed = _sync_mpr_active_viewport(service, view)
@@ -461,6 +511,17 @@ def _handle_zoom_operation(
     )
 
 
+def _pending_drag_source(
+    service: ViewerService, view: ViewRecord, series: SeriesRecord, payload: ViewOperationRequest,
+) -> tuple[float, float] | None:
+    if (payload.action_type is not None and view.view_type == "Stack"
+            and view.scalar_window.source_window is None and 0 <= view.current_index < len(series.instances)):
+        _, cached = service._get_indexed_instance_and_cache(series, view.current_index)
+        if cached is not None:
+            return service._cached_source_window(cached)
+    return None
+
+
 def _handle_window_operation(
     service: ViewerService,
     view: ViewRecord,
@@ -494,20 +555,31 @@ def _handle_window_operation(
         view.prefer_voi_lut = payload.sub_op_type == "restoreSourceWindow"
         if payload.ww is not None:
             view.window_width = float(payload.ww)
+            view.scalar_window.explicit_width = None if view.prefer_voi_lut else view.window_width
         if payload.wl is not None:
             view.window_center = float(payload.wl)
-        view.is_initialized = True
+        if not is_mpr_view:
+            view.is_initialized = True
         return _render_broadcast() if is_mpr_view else _render_single()
 
     if payload.action_type is None:
         return _handle_generic_operation(service, view, series, payload, is_mpr_view)
+    if is_mpr_view and not view.is_initialized and view.width and view.height:
+        # A gesture can win the race with the first deferred MPR render.
+        # Take its origin from the actual phase rather than empty window state.
+        service._initialize_mpr_viewport(view)
+        view.is_initialized = True
+    if payload.expected_data_version is None:
+        source = _pending_drag_source(service, view, series, payload)
+        if source is not None:
+            view.scalar_window.source_window = source
     service._handle_drag_window(view, payload, modality=getattr(series, "modality", None))
+    if payload.action_type == DRAG_ACTION_START:
+        return _render_none()
     if is_mpr_view:
         if payload.action_type == DRAG_ACTION_MOVE:
             return _render_full_resolution_preview_broadcast(metadata_mode="mpr-pixel-preview")
         return _render_broadcast()
-    if payload.action_type == DRAG_ACTION_START:
-        return _render_none()
     if payload.action_type == DRAG_ACTION_MOVE:
         return _render_full_resolution_preview_single(metadata_mode="stack-pixel-preview")
     return _render_single()
@@ -854,9 +926,13 @@ def _handle_mpr_segmentation_operation(
     payload: ViewOperationRequest,
     is_mpr_view: bool,
 ) -> RenderDecision:
+    config = payload.mpr_segmentation_config
+    mr = str(getattr(series, "modality", "") or "").upper() == "MR"
+    if config is not None and config.has_hu_interval and (not is_mpr_view or view.view_group is None or mr):
+        raise SegmentationIntensityMismatch()
     if not is_mpr_view:
         return _render_none()
-    if str(getattr(series, "modality", "") or "").upper() == "MR":
+    if mr:
         raise HTTPException(status_code=422, detail="CT/PET threshold segmentation is not supported for MR intensities.")
     refresh_stats = payload.action_type != DRAG_ACTION_MOVE
     if not service._handle_mpr_segmentation_config(view, payload, series=series, refresh_stats=refresh_stats):
@@ -964,10 +1040,8 @@ def _handle_fusion_registration_operation(
             metadata_mode="fusion-registration-layer-preview",
             viewports=(FUSION_PANE_OVERLAY_AXIAL, FUSION_PANE_PET_AXIAL),
         )
-    if payload.action_type == DRAG_ACTION_END:
-        return _render_broadcast(
-            viewports=(FUSION_PANE_OVERLAY_AXIAL, FUSION_PANE_PET_AXIAL),
-        )
+    # The final pose can resize the shared CT/PET grid. Every connected pane,
+    # including the unchanged MIP pixels, also needs the new drawing revision.
     return _render_broadcast()
 
 
@@ -980,7 +1054,7 @@ def _handle_pet_config_operation(
 ) -> RenderDecision:
     if not service._is_pet_view_type(view.view_type) and not service._is_pet_series(series):
         return _render_none()
-    if not service._handle_pet_config(view, payload):
+    if not service._handle_pet_config(view, payload, series=series):
         return _render_none()
     if not view.width or not view.height:
         return _render_none()

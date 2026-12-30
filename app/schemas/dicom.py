@@ -1,6 +1,7 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 
 class FourDPhaseItem(BaseModel):
@@ -51,9 +52,19 @@ class SeriesViewCapability(BaseModel):
 
 class SeriesSummary(BaseModel):
     series_id: str = Field(alias="seriesId")
+    data_version: str | SkipJsonSchema[None] = Field(
+        default=None, alias="dataVersion", exclude_if=lambda value: value is None,
+        description="Ordered registration version when every source digest is known.",
+    )
     series_instance_uid: str | None = Field(default=None, alias="seriesInstanceUid")
     study_instance_uid: str | None = Field(default=None, alias="studyInstanceUid")
     patient_id: str | None = Field(default=None, alias="patientId")
+    patient_group_id: str | None = Field(
+        default=None,
+        alias="patientGroupId",
+        description="Opaque sidebar grouping key within this server session and workspace. "
+                    "Null keeps this series separate. Never use for authorisation or clinical source matching.",
+    )
     patient_name: str | None = Field(default=None, alias="patientName")
     study_date: str | None = Field(default=None, alias="studyDate")
     study_description: str | None = Field(default=None, alias="studyDescription")
@@ -84,15 +95,28 @@ class LoadFolderRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class RegistrationRecovery(BaseModel):
+    active_series_ids: list[str] = Field(alias="activeSeriesIds",
+        description="All currently visible series IDs, including virtual phases. Missing IDs have retired.")
+    series_list: list[SeriesSummary] = Field(alias="seriesList",
+        description="Updated summaries outside the requested selection. Refresh only previously known entries.")
+
+    model_config = {"populate_by_name": True}
+
+
 class LoadFolderResponse(BaseModel):
     series_id: str | None = Field(default=None, alias="seriesId")
     series_list: list[SeriesSummary] = Field(default_factory=list, alias="seriesList")
     changed_series_ids: list[str] = Field(default_factory=list, alias="changedSeriesIds",
-        description="Existing series whose registered content or presentation changed during this import.")
+        description="Series whose content or presentation changed during this import or a missed registration.")
     removed_series_ids: list[str] = Field(default_factory=list, alias="removedSeriesIds",
         description="Previously available series removed or fully attached as presentation states during this import.")
     retired_mask_series_ids: list[str] = Field(default_factory=list, alias="retiredMaskSeriesIds",
-        description="Source and virtual phase IDs whose mask registrations and edit history retired during this import.")
+        description="Source and phase IDs whose masks retired during this import or a missed registration.")
+    registration_revision: str | None = Field(default=None, alias="registrationRevision", exclude_if=lambda v: v is None,
+        description="Opaque workspace revision to acknowledge after applying this response.")
+    registration_recovery: RegistrationRecovery | None = Field(default=None, alias="registrationRecovery",
+        exclude_if=lambda v: v is None, description="Included only when the client missed earlier registrations.")
 
     model_config = {"populate_by_name": True}
 
@@ -138,6 +162,7 @@ class FourDPhasesResponse(BaseModel):
 
 class FourDPlaybackStartRequest(BaseModel):
     tab_key: str = Field(alias="tabKey")
+    source_series_id: str | None = Field(default=None, alias="sourceSeriesId")
     phase_index: int = Field(alias="phaseIndex")
     phase_count: int = Field(alias="phaseCount")
     fps: int
@@ -168,6 +193,7 @@ class FourDPlaybackPhaseEvent(BaseModel):
 class FourDPlaybackStateEvent(BaseModel):
     tab_key: str = Field(alias="tabKey")
     is_playing: bool = Field(alias="isPlaying")
+    code: Literal["phase-source-conflict"] | None = None
     fps: int | None = None
     phase_index: int | None = Field(default=None, alias="phaseIndex")
 
@@ -196,9 +222,41 @@ class CornerInfoResponse(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+def _validate_source_version(value: str | None) -> str:
+    if not value or not value.strip():
+        raise ValueError("expectedDataVersion must be nonempty when supplied")
+    return value
+
+
+_ExpectedSourceVersion = Annotated[
+    Annotated[str, Field(min_length=1, max_length=256)] | SkipJsonSchema[None],
+    AfterValidator(_validate_source_version),
+    Field(alias="expectedDataVersion", exclude_if=lambda value: value is None,
+          description="Single-series dataVersion of the selected source. Stale versions are rejected."),
+]
+
+
 class DicomTagsRequest(BaseModel):
     series_id: str = Field(alias="seriesId", description="Registered series ID.")
+    expected_data_version: _ExpectedSourceVersion = None
     index: int = Field(default=0, description="Zero-based instance index inside the series.")
+
+    model_config = {"populate_by_name": True}
+
+
+class SliceIdentityRequest(DicomTagsRequest):
+    expected_data_version: str = Field(alias="expectedDataVersion", pattern=r"^volume::[0-9a-f]{64}$")
+    index: int = Field(strict=True, ge=0, description="Zero-based index in the displayed version.")
+
+    model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class SliceIdentityResponse(BaseModel):
+    series_id: str = Field(alias="seriesId")
+    data_version: str = Field(alias="dataVersion")
+    index: int
+    total: int
+    sop_instance_uid: str = Field(alias="sopInstanceUid")
 
     model_config = {"populate_by_name": True}
 
@@ -217,6 +275,9 @@ class DicomTagItem(BaseModel):
 
 class DicomTagsResponse(BaseModel):
     series_id: str = Field(alias="seriesId")
+    data_version: str | SkipJsonSchema[None] = Field(
+        default=None, alias="dataVersion", exclude_if=lambda value: value is None,
+    )
     index: int
     total: int
     instance_number: int | None = Field(default=None, alias="instanceNumber")
@@ -227,9 +288,7 @@ class DicomTagsResponse(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class DicomTagModifyRequest(BaseModel):
-    series_id: str = Field(alias="seriesId", description="Registered series ID.")
-    index: int = Field(default=0, description="Zero-based instance index inside the series.")
+class DicomTagModifyRequest(DicomTagsRequest):
     tag_path: list[str] = Field(alias="tagPath", description="Path returned by the DICOM tag API for the target tag.")
     value: str = Field(description="New DICOM tag value, using backslash separators for multi-value fields.")
     scope: Literal["current", "series"] = Field(
@@ -255,6 +314,7 @@ DicomDeidentifyFieldKey = Literal[
 
 class DicomDeidentifyRequest(BaseModel):
     series_id: str = Field(alias="seriesId", description="Registered series ID.")
+    expected_data_version: _ExpectedSourceVersion = None
     field_keys: list[DicomDeidentifyFieldKey] = Field(
         default_factory=list,
         alias="fieldKeys",
@@ -274,6 +334,10 @@ DicomTagModifyJobState = Literal["pending", "running", "succeeded", "failed"]
 
 class DicomTagModifyJobStatusResponse(BaseModel):
     job_id: str = Field(alias="jobId")
+    data_version: str | SkipJsonSchema[None] = Field(
+        default=None, alias="dataVersion", exclude_if=lambda value: value is None,
+        description="Single-series version captured before the job was queued.",
+    )
     status: DicomTagModifyJobState
     status_url: str = Field(alias="statusUrl")
     artifact_url: str | None = Field(default=None, alias="artifactUrl")

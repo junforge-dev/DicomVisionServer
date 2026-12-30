@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+from math import isfinite
 from pathlib import Path
 from threading import RLock
 
@@ -9,17 +10,17 @@ import pydicom
 from fastapi import HTTPException
 from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
-from pydicom.pixels import apply_modality_lut
 from isotome_core.color_image import color_pixels, is_color
 from isotome_core.ct import ct_uses_stored_values
 from isotome_core.dicom_loader import source_voi_lut
+from isotome_core.pixel_calibration import apply_modality_transform, invalid_scalar_rescale
 from isotome_core.model.dicom_types import VoiLut
 from app.services.pixel_codecs import ENHANCED_SCALAR_CLASSES, decode_pixels
 
 from app.core.source_file import FileStamp
 from app.core.logging import get_logger
 from app.models.viewer import InstanceRecord
-from app.services.mr_display import automatic_mr_window, finite_pixel_range, is_mr, mr_image_error, stored_padding_mask, without_padding
+from app.services.mr_display import automatic_mr_window, is_mr, mr_image_error, stored_padding_mask, without_padding
 
 
 logger = get_logger(__name__)
@@ -37,7 +38,7 @@ class CachedDicom:
     pixel_min: float
     pixel_max: float
     byte_size: int
-    ramp_source_fingerprint: str | None = None
+    ramp_source_proofs: tuple[str | None, str | None] | None = None
     source_instance_content_key: str | None = None
     padding_mask: np.ndarray | None = None
     pet_stored_range: tuple[float, float] | None = None
@@ -63,15 +64,21 @@ class DicomCache:
             cached = self._cache.get(cache_key)
             if cached is not None:
                 self._cache.move_to_end(cache_key)
-                logger.debug("dicom cache hit key=%s", cache_key)
+                logger.debug("dicom cache hit entries=%d bytes=%d", len(self._cache), cached.byte_size)
                 return cached
+            entries = len(self._cache)
 
-        logger.info("dicom cache miss key=%s path=%s", cache_key, path)
-        dataset = pydicom.dcmread(str(path), force=True)
-        if self._build_cache_key(instance_uid, path) != cache_key:
-            raise HTTPException(409, "DICOM source changed during reading; reload the series.")
-        stored = self._decode_source_pixels(dataset)
-        source_pixels = self._convert_source_pixels(dataset, stored)
+        # Cache keys may contain an SOP UID, file digest, or an absolute path.
+        logger.info("dicom cache miss entries=%d", entries)
+        try:
+            dataset = pydicom.dcmread(str(path), force=True)
+            if self._build_cache_key(instance_uid, path) != cache_key:
+                raise HTTPException(409, "DICOM source changed during reading; reload the series.")
+            stored = self._decode_source_pixels(dataset)
+            source_pixels = self._convert_source_pixels(dataset, stored)
+        except Exception as exc:
+            logger.warning("dicom cache read failed error_type=%s", type(exc.__cause__ or exc).__name__)
+            raise
         padding_mask = stored_padding_mask(stored, dataset) if source_pixels.ndim == 2 else None
         pet_stored_range = None
         if (str(dataset.get("Modality", "")).upper() in {"PT", "PET"}
@@ -81,10 +88,17 @@ class DicomCache:
                 pet_stored_range = (float(valid.min()), float(valid.max()))
         window_width = self._get_first_number(getattr(dataset, "WindowWidth", None))
         window_center = self._get_first_number(getattr(dataset, "WindowCenter", None))
+        if ct_uses_stored_values(dataset) or invalid_scalar_rescale(dataset):
+            # A window for physical values does not apply to unscaled samples.
+            window_width = window_center = None
         if is_mr(dataset) and (window_width is None or window_width <= 0 or window_center is None):
             window_width, window_center = automatic_mr_window(without_padding(source_pixels, dataset, stored_mask=padding_mask))
         valid_pixels = source_pixels if padding_mask is None else source_pixels[~padding_mask]
-        pixel_min, pixel_max = finite_pixel_range(valid_pixels)
+        # Only explicit padding can be excluded. A NaN/inf in the actual
+        # image cannot be silently treated as a gap in a numeric volume.
+        pixel_min, pixel_max = (float(valid_pixels.min()), float(valid_pixels.max())) if valid_pixels.size else (0., 1.)
+        if not isfinite(pixel_min) or not isfinite(pixel_max):
+            raise HTTPException(422, "Invalid pixel calibration produced non-finite values.")
         voi_lut = source_voi_lut(dataset)
         cached = CachedDicom(
             dataset=dataset,
@@ -150,9 +164,9 @@ class DicomCache:
 
     def _evict_if_needed(self) -> None:
         while len(self._cache) > self.max_entries or (self._current_bytes > self.max_bytes and len(self._cache) > 1):
-            evicted_key, evicted = self._cache.popitem(last=False)
+            _, evicted = self._cache.popitem(last=False)
             self._current_bytes = max(0, self._current_bytes - evicted.byte_size)
-            logger.debug("dicom cache evict key=%s bytes=%s", evicted_key, evicted.byte_size)
+            logger.debug("dicom cache evict bytes=%d entries=%d", evicted.byte_size, len(self._cache))
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -204,10 +218,11 @@ class DicomCache:
                 raise HTTPException(422, "Invalid or unsupported DICOM color encoding.") from exc
 
         # Retain calibrated values separately from the stored-domain padding mask.
-        if ct_uses_stored_values(dataset):
+        if ct_uses_stored_values(dataset) or invalid_scalar_rescale(dataset):
             return np.asarray(pixels, dtype=np.float32)
         # Round once after the modality transform, including fractional CT rescale.
-        return np.asarray(apply_modality_lut(pixels, dataset), dtype=np.float32)
+        with np.errstate(invalid="ignore", over="ignore"):
+            return np.asarray(apply_modality_transform(pixels, dataset), dtype=np.float32)
 
     def registered_content_key(
         self, instance_uid: str | None, path: Path, registered_stamp: FileStamp | None,

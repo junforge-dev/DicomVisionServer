@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from pydicom.dataset import Dataset
 from pydicom.uid import CTImageStorage, UID
 
+from app.core.patient_identity import dataset_patient_key
 from app.core.upload_lease import UploadLease
 from app.models.segmentation import SegmentationValidationError, SourceFrame, SourceKey, SourceSnapshot
 from app.models.viewer import InstanceRecord, SeriesRecord
@@ -282,6 +283,10 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
     approvals = {s for token in approvals if len(s := token.strip()) == 64 and all(c in "0123456789abcdef" for c in s)}
     consider_derived = (verification_only or bool(approvals)) and not series.is_virtual and phase_id is None
     planes = [_read_plane(instance, series, consider_derived=consider_derived) for instance in instances]
+    # Resolve the no-ID name fallback once per series, including long stacks.
+    owner = series.source_patient_key
+    if owner is None or any(dataset_patient_key(p.header) != owner for p in planes):
+        raise SegmentationValidationError("inconsistent-reference", "Source patient identification differs from registration.")
     derived = [str(p.header.ImageType[0]).upper() == "DERIVED" for p in planes]
     if (verification_only or any(derived)) and not all(derived):
         raise SegmentationValidationError("unsupported-derived-ct", "Verification requires one uniform derived axial CT series.")
@@ -349,6 +354,8 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
                    for frame in frames],
         "calibration": [plane.calibration for plane in planes],
     }))
+    if series.patient_id_scope:
+        digest.update(_json_bytes(series.qualified_patient_key))
     volume = np.empty((len(planes), *first.shape), dtype=np.float32)
     padding_ranges = []
     stored_padding_planes = {}
@@ -403,9 +410,11 @@ def _capture_source(series: SeriesRecord, *, phase_id: str | None, verification_
         for k, packed in sorted(stored_padding_planes.items()):
             digest.update(k.to_bytes(8, "little"))
             digest.update(packed)
+    fingerprint = digest.hexdigest()
+    digest.update(_json_bytes(["mask-source-v2", owner]))
     return SourceSnapshot(SourceKey(series.workspace_id, series.series_id, phase_id, revision),
-                          digest.hexdigest(), volume, affine, frame_uid, frames, tuple(leases),
-                          tuple(padding_ranges), stored_padding_planes), proof
+                          fingerprint, volume, affine, frame_uid, frames, tuple(leases),
+                          tuple(padding_ranges), stored_padding_planes, archive_fingerprint=digest.hexdigest()), proof
 
 
 def assert_source_current(snapshot: SourceSnapshot, series: SeriesRecord) -> None:

@@ -10,6 +10,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_INDEX_URL=${PYPI_INDEX_URL} \
     PATH="/opt/venv/bin:${PATH}" \
     APP_ENV=production \
+    WEB_SERVER_FOLDERS_ENABLED=false \
+    WEB_PACS_ENABLED=false \
     APP_HOST=0.0.0.0 \
     APP_PORT=8000
 
@@ -58,4 +60,4 @@ RUN python scripts/create_demo.py /app/generated-demo
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws-ping-timeout", "65"]

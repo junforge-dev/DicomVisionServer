@@ -4,6 +4,11 @@ Keep inference imports inside this string: neither the server nor PyInstaller's
 import scanner must load/collect torch, SimpleITK or TotalSegmentator.
 """
 
+import sys
+
+from .cpu_memory import CPU_WORKER_SOURCE
+
+
 OFFLINE_WORKER_SOURCE = r'''
 import datetime
 import importlib.metadata
@@ -147,7 +152,7 @@ def install_tensor_ipc_guard():
 '''
 
 
-BRIDGE_SOURCE = OFFLINE_WORKER_SOURCE + r'''
+BRIDGE_SOURCE = OFFLINE_WORKER_SOURCE + (CPU_WORKER_SOURCE if sys.platform == 'darwin' else '') + r'''
 def configure(root, weights):
     home = root / 'runtime'
     home.mkdir(mode=0o700, exist_ok=True)
@@ -309,8 +314,11 @@ def install_predictor_guard():
             data, undo_padding = prediction.pad_nd_image(
                 input_image, self.configuration_manager.patch_size, 'constant', {'value': 0}, True, None)
             slicers = self._internal_get_sliding_window_slicers(data.shape[1:])
-            logits = self._internal_predict_sliding_window_return_logits(
-                data, slicers, self.perform_everything_on_device)
+            scope = (_cpu_scope(self, data, slicers) if sys.platform == 'darwin' and self.device.type == 'cpu'
+                     else prediction.dummy_context())
+            with scope:
+                logits = self._internal_predict_sliding_window_return_logits(
+                    data, slicers, self.perform_everything_on_device)
             prediction.empty_cache(self.device)
             return logits[(slice(None), *undo_padding[1:])]
 

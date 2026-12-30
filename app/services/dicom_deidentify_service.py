@@ -16,11 +16,13 @@ from isotome_core.deidentify import (
     build_patient_token,
     deidentify_dataset,
 )
+from isotome_core.errors import IsotomeValueError
+from isotome_core.retained_codes import RetainedCodeGuard
 
 from app.schemas.dicom import DicomDeidentifyFieldKey, DicomDeidentifyRequest
 from app.core.source_file import FileStamp
 from app.models.viewer import InstanceRecord
-from app.services.series_registry import series_registry
+from app.services.dicom_source_guard import check_source, resolve_source
 
 
 DicomDeidentifyProgressCallback = Callable[[int, int], None]
@@ -34,6 +36,7 @@ class DicomDeidentifyArtifact:
     modified_count: int
     artifact_kind: str
     series_folder: str
+    data_version: str | None = None
 
 
 class DicomDeidentifyService:
@@ -50,10 +53,7 @@ class DicomDeidentifyService:
         progress_callback: DicomDeidentifyProgressCallback | None = None,
         workspace_id: str | None = None,
     ) -> DicomDeidentifyArtifact:
-        series = series_registry.get(payload.series_id, workspace_id=workspace_id)
-        if not series.instances:
-            raise HTTPException(status_code=404, detail="No instances found for seriesId")
-
+        series, version, _ = resolve_source(payload, workspace_id)
         instances = tuple(series.instances)
         total_count = len(instances)
         if progress_callback is not None:
@@ -64,17 +64,27 @@ class DicomDeidentifyService:
         uid_map = self._build_uid_map(instances) if "uids" in field_keys else {}
         series_folder = "dicom-metadata-copy"
         patient_token = self._build_patient_token(replacement_prefix, series.series_id)
+        # An identifier on a later slice can match a code retained on an earlier one.
+        code_guard = RetainedCodeGuard()
 
         buffer = BytesIO()
         with ZipFile(buffer, mode="w", compression=ZIP_DEFLATED) as archive:
             for index, instance in enumerate(instances, start=1):
                 dataset = self._read_registered_dataset(instance)
-                self._apply_deidentification(dataset, field_keys=field_keys, patient_token=patient_token, uid_map=uid_map)
+                self._apply_deidentification(
+                    dataset,
+                    field_keys=field_keys,
+                    patient_token=patient_token,
+                    uid_map=uid_map,
+                    code_guard=code_guard,
+                )
                 archive.writestr(f"{series_folder}/instance-{index:05d}.dcm", self._serialize_dataset(dataset))
                 if progress_callback is not None:
                     progress_callback(index, total_count)
 
+        check_source(series, version)
         return DicomDeidentifyArtifact(
+            data_version=version,
             content=buffer.getvalue(),
             file_name=f"{series_folder}.zip",
             media_type="application/zip",
@@ -152,13 +162,23 @@ class DicomDeidentifyService:
         field_keys: set[DicomDeidentifyFieldKey],
         patient_token: str,
         uid_map: dict[str, str],
+        code_guard: RetainedCodeGuard,
     ) -> None:
-        deidentify_dataset(
-            dataset,
-            field_keys=field_keys,
-            patient_token=patient_token,
-            uid_map=uid_map,
-        )
+        try:
+            deidentify_dataset(
+                dataset,
+                field_keys=field_keys,
+                patient_token=patient_token,
+                uid_map=uid_map,
+                code_guard=code_guard,
+            )
+        except IsotomeValueError as exc:
+            if exc.code != "export.identifyingCode":
+                raise
+            raise HTTPException(
+                status_code=422,
+                detail="A retained DICOM code may contain selected identifying information",
+            ) from None
 
     @staticmethod
     def _serialize_dataset(dataset: Dataset) -> bytes:

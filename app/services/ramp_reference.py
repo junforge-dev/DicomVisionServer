@@ -4,23 +4,25 @@ from io import BytesIO
 
 import numpy as np
 from PIL import Image
+from isotome_core.dicom_loader import DicomLoader
+from isotome_core.model import WindowLevel
 
 from app.services.pseudocolor import apply_pseudocolor, normalize_pseudocolor_preset
-from app.services.viewer_fusion import window_to_uint8
+from app.services.mr_display import active_voi_function
 
 
-def reference_png(pixels, width, center, monochrome1, preset) -> str:
+def reference_png(pixels, width, center, monochrome1, preset, *, dataset=None, voi_lut=None) -> str:
     valid = np.isfinite(pixels)
     if not valid.any():
         raise ValueError("No valid reference pixels.")
-    low = float(np.min(pixels, where=valid, initial=np.inf)) if pixels.dtype.kind == "f" else float(pixels.min())
     if width is None or width <= 0 or center is None:
+        low = float(np.min(pixels, where=valid, initial=np.inf)) if pixels.dtype.kind == "f" else float(pixels.min())
         high = float(np.max(pixels, where=valid, initial=-np.inf)) if pixels.dtype.kind == "f" else float(pixels.max())
         width, center = high-low or 1., (high+low)/2
-    gray = window_to_uint8(pixels if valid.all() else np.where(valid, pixels, low), width, center)
-    if monochrome1:
-        gray = 255 - gray
-    gray[~valid] = 0
+    gray = DicomLoader.apply_window(
+        pixels, WindowLevel(center, width), monochrome1, minimum_width=width,
+        voi_lut_function=active_voi_function(dataset, width, center), voi_lut=voi_lut,
+    )
     image = Image.fromarray(gray)
     image.thumbnail((512, 512), Image.Resampling.BILINEAR)
     if normalize_pseudocolor_preset(preset) != "bw":

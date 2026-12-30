@@ -5,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.multival import MultiValue
-from pydicom.uid import ExplicitVRLittleEndian, RLELossless
+from pydicom.uid import ExplicitVRLittleEndian, JPEG2000Lossless, JPEGLSLossless, RLELossless
 
 from app.services.dicom_cache import DicomCache
 
@@ -128,6 +128,39 @@ def test_extract_source_pixels_decodes_rle_lossless_before_applying_ct_rescale()
 
     assert dataset.file_meta.TransferSyntaxUID == RLELossless
     np.testing.assert_array_equal(source_pixels, pixels.astype(np.float32) * 1.5 - 1000.0)
+
+
+@pytest.mark.parametrize("syntax", [JPEGLSLossless, JPEG2000Lossless])
+@pytest.mark.parametrize("encoded,declared", [(12, 12), (16, 16), (16, 12)])
+def test_compressed_ct_cache_checks_samples_before_rescaling(tmp_path, syntax, encoded, declared):
+    from pydicom import dcmread
+    from tests.support.dicom_phantoms import write_ct_series
+
+    values = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+    if encoded == 16:
+        values[-1, -1] = 36863
+    path, = write_ct_series(tmp_path, np.zeros((1, 64, 64))).paths
+    image = dcmread(path)
+    image.PixelRepresentation = 0
+    image.PixelData = values.tobytes()
+    image.BitsStored, image.HighBit = encoded, encoded - 1
+    image.compress(syntax, generate_instance_uid=False)
+    image.BitsStored, image.HighBit = declared, declared - 1
+    # The out-of-range word would look like an ordinary CT value after rescaling.
+    image.RescaleSlope, image.RescaleIntercept = 1 / 32, -1024
+    image.save_as(path, enforce_file_format=True)
+
+    cache = DicomCache()
+    if encoded != declared:
+        with pytest.raises(HTTPException) as error:
+            cache.get(image.SOPInstanceUID, path)
+        assert error.value.status_code == 400
+        assert "codec.sampleRange" in error.value.detail
+        assert cache.stats()["entries"] == cache.stats()["current_bytes"] == 0
+    else:
+        first = cache.get(image.SOPInstanceUID, path)
+        np.testing.assert_array_equal(first.numeric_pixels(), values / 32 - 1024)
+        assert cache.get(image.SOPInstanceUID, path) is first
 
 
 def test_extract_source_pixels_rejects_multiframe_grayscale() -> None:

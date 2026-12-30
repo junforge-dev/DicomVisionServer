@@ -57,6 +57,9 @@ class SourceSnapshot:
     padding_hu_ranges: tuple[tuple[float, float] | None, ...] = ()
     # Exact stored-domain padding for planes where float32 HU cannot identify it.
     stored_padding_planes: Mapping[int, bytes] = field(default_factory=dict, repr=False, compare=False)
+    # Portable masks also bind to the registered owner. Existing workspace
+    # references and in-memory masks still use the original source fingerprint.
+    archive_fingerprint: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # A readonly owning ndarray can be made writable again. A bytes buffer cannot.

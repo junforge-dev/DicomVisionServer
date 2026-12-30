@@ -42,18 +42,18 @@ def _profile() -> PacsDicomwebProfile:
     )
 
 
-def _dicom_instance_bytes() -> bytes:
+def _dicom_instance_bytes(*, request_ids: bool = False) -> bytes:
     file_meta = FileMetaDataset()
     file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
-    file_meta.MediaStorageSOPInstanceUID = generate_uid()
+    file_meta.MediaStorageSOPInstanceUID = "1.2.840.1" if request_ids else generate_uid()
     file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
     file_meta.ImplementationClassUID = generate_uid()
 
     dataset = FileDataset("", {}, file_meta=file_meta, preamble=b"\0" * 128)
     dataset.SOPClassUID = SecondaryCaptureImageStorage
     dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
-    dataset.StudyInstanceUID = generate_uid()
-    dataset.SeriesInstanceUID = generate_uid()
+    dataset.StudyInstanceUID = "1.2.3" if request_ids else generate_uid()
+    dataset.SeriesInstanceUID = "4.5.6" if request_ids else generate_uid()
     dataset.Modality = "OT"
     dataset.Rows = 2
     dataset.Columns = 2
@@ -209,11 +209,12 @@ def test_qido_series_maps_dicom_json() -> None:
 
 def test_qido_instances_and_wado_download_use_dicomweb_paths() -> None:
     seen_paths: list[str] = []
+    source = _dicom_instance_bytes(request_ids=True)
     multipart_body = (
         b"--dicom-boundary\r\n"
         b"Content-Type: application/dicom\r\n\r\n"
-        b"DICM-BINARY\r\n"
-        b"--dicom-boundary--\r\n"
+        + source
+        + b"\r\n--dicom-boundary--\r\n"
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -247,7 +248,7 @@ def test_qido_instances_and_wado_download_use_dicomweb_paths() -> None:
         "/dicom-web/studies/1.2.3/series/4.5.6/instances",
         "/dicom-web/studies/1.2.3/series/4.5.6/instances/1.2.840.1",
     ]
-    assert content == b"DICM-BINARY"
+    assert content == source
 
 
 def test_series_preview_summarizes_instances_and_thumbnail() -> None:
@@ -303,7 +304,7 @@ def test_series_preview_summarizes_instances_and_thumbnail() -> None:
 
 def test_series_preview_falls_back_to_local_thumbnail_when_rendered_fails() -> None:
     seen_paths: list[str] = []
-    dicom_bytes = _dicom_instance_bytes()
+    dicom_bytes = _dicom_instance_bytes(request_ids=True)
     multipart_body = (
         b"--dicom-boundary\r\n"
         b"Content-Type: application/dicom\r\n\r\n"
@@ -343,7 +344,7 @@ def test_series_preview_falls_back_to_local_thumbnail_when_rendered_fails() -> N
 
 def test_wado_download_job_registers_downloaded_series(monkeypatch, tmp_path: Path) -> None:
     class FakeDicomwebService:
-        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str) -> list[str]:
+        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str, selection) -> list[str]:
             assert profile.id == "orthanc-local"
             assert study_instance_uid == "1.2.3"
             assert series_instance_uid == "4.5.6"
@@ -359,7 +360,11 @@ def test_wado_download_job_registers_downloaded_series(monkeypatch, tmp_path: Pa
         ) -> bytes:
             return f"DICOM {sop_instance_uid}".encode()
 
-    def fake_load_folder(payload: LoadFolderRequest) -> LoadFolderResponse:
+    def fake_load_folder(payload: LoadFolderRequest, *, workspace_id, registration, validate_header,
+                         validate_batch, source_lease) -> LoadFolderResponse:
+        assert callable(validate_header)
+        assert source_lease is not None
+        assert registration is None
         folder = Path(payload.folder_path)
         assert (folder / "IM_0001.dcm").read_bytes() == b"DICOM 1.2.3.1"
         assert (folder / "IM_0002.dcm").read_bytes() == b"DICOM 1.2.3.2"
@@ -411,7 +416,7 @@ def test_failed_download_removes_partial_cache_before_reporting_failure(
     tmp_path: Path, monkeypatch, transport: str,
 ) -> None:
     class FailingPacs:
-        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str) -> list[str]:
+        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str, selection) -> list[str]:
             return ["1.2.3.1", "1.2.3.2"]
 
         def download_instance(
@@ -475,7 +480,7 @@ def test_wado_download_job_can_be_cancelled(tmp_path: Path) -> None:
     release_download = threading.Event()
 
     class FakeDicomwebService:
-        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str) -> list[str]:
+        def query_instance_uids(self, profile: PacsDicomwebProfile, *, study_instance_uid: str, series_instance_uid: str, selection) -> list[str]:
             return ["1.2.3.1", "1.2.3.2"]
 
         def download_instance(
@@ -609,3 +614,33 @@ def test_wado_multipart_preserves_dicom_file_and_all_pixels():
         )
         assert received == original
         assert dcmread(BytesIO(received)).pixel_array.tolist() == [[0, 1], [2, last]]
+
+
+@pytest.mark.parametrize(
+    ("service_type", "prefix"),
+    [(PacsWadoDownloadJobService, ""), (PacsDimseDownloadJobService, "dimse-")],
+)
+def test_cache_cleanup_only_removes_its_own_job_directories(service_type, prefix, tmp_path):
+    ordinary = tmp_path / (prefix + "unrelated")
+    ordinary.mkdir()
+    note = ordinary / "note.txt"
+    note.write_text("keep")
+    os.utime(ordinary, (1, 1))
+    target = tmp_path / (prefix + "parent")
+    target.mkdir()
+    with_link = target / (prefix + "a" * 32)
+    with_link.mkdir()
+    nested = with_link / "note.txt"
+    nested.write_text("keep")
+    os.utime(with_link, (1, 1))
+    try:
+        (tmp_path / (prefix + "b" * 32)).symlink_to(with_link, target_is_directory=True)
+    except OSError:
+        # Windows may prohibit symlinks. The ordinary directory case still applies.
+        pass
+    service = service_type(cache_root=tmp_path, cache_max_age_seconds=60)
+    try:
+        service.cleanup_cache()
+        assert note.is_file() and nested.is_file()
+    finally:
+        service.shutdown()

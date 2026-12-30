@@ -19,6 +19,7 @@ MIN_ALIGNMENT_REFERENCE_LENGTH_MM = 20.0
 
 @dataclass(frozen=True)
 class _PixelStats:
+    sample_count: int
     mean: float | None
     standard_deviation: float | None
     minimum: float | None
@@ -171,6 +172,7 @@ def _build_rect_metrics(
             standard_deviation=stats.standard_deviation,
             minimum=stats.minimum,
             maximum=stats.maximum,
+            sample_count=stats.sample_count,
         )
         return (
             metrics,
@@ -199,6 +201,7 @@ def _build_rect_metrics(
         standard_deviation=stats.standard_deviation,
         minimum=stats.minimum,
         maximum=stats.maximum,
+        sample_count=stats.sample_count,
     )
     return (
         metrics,
@@ -257,6 +260,7 @@ def _build_ellipse_metrics(
             standard_deviation=stats.standard_deviation,
             minimum=stats.minimum,
             maximum=stats.maximum,
+            sample_count=stats.sample_count,
         )
         return (
             metrics,
@@ -285,6 +289,7 @@ def _build_ellipse_metrics(
         standard_deviation=stats.standard_deviation,
         minimum=stats.minimum,
         maximum=stats.maximum,
+        sample_count=stats.sample_count,
     )
     return (
         metrics,
@@ -366,7 +371,6 @@ def _build_freeform_metrics(
     pixel_width = max(0.0, float(right - left))
     pixel_height = max(0.0, float(bottom - top))
     ox, oy = points[0].x, points[0].y
-    sample_count = int(np.count_nonzero(np.isfinite(masked)))
     sx, sy = spacing_xy if calibrated else (1.0, 1.0)
     following = (*points[1:], points[0])
     pixel_area = abs(math.fsum((a.x-ox)*(b.y-oy) - (b.x-ox)*(a.y-oy)
@@ -380,7 +384,7 @@ def _build_freeform_metrics(
         height=height,
         area=area,
         perimeter=perimeter,
-        sample_count=sample_count,
+        sample_count=stats.sample_count,
         mean=stats.mean,
         standard_deviation=stats.standard_deviation,
         minimum=stats.minimum,
@@ -430,9 +434,10 @@ def _clip_bounds_to_image(
 def _sample_pixel_stats(values: np.ndarray) -> _PixelStats:
     values = values[np.isfinite(values)]
     if not values.size:
-        return _PixelStats(mean=None, standard_deviation=None, minimum=None, maximum=None)
+        return _PixelStats(sample_count=0, mean=None, standard_deviation=None, minimum=None, maximum=None)
 
     return _PixelStats(
+        sample_count=int(values.size),
         mean=float(np.mean(values, dtype=np.float64)),
         standard_deviation=float(np.std(values, dtype=np.float64)),
         minimum=float(np.min(values)),

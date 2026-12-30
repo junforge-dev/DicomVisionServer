@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from app.services.viewer_operation_handlers import OperationRenderOutcome
 from app.sockets import handlers
+from app.sockets.runtime import ViewSocketHub
 
 
 class _SocketServerStub:
@@ -45,9 +46,9 @@ def test_bind_view_uses_requested_image_format(monkeypatch) -> None:
         server = _RegisteredServer()
         render_calls: list[tuple[str, str, tuple[str, ...] | None]] = []
 
+        monkeypatch.setattr(handlers, "view_socket_hub", ViewSocketHub())
         handlers.register_socket_handlers(server)  # type: ignore[arg-type]
-        monkeypatch.setattr(handlers.view_socket_hub, "get_sid_workspace", lambda sid: "workspace-a")
-        monkeypatch.setattr(handlers.view_socket_hub, "bind_view", lambda sid, view_id: None)
+        handlers.view_socket_hub.bind_sid_workspace("sid-1", "workspace-a")
         monkeypatch.setattr(
             handlers.view_registry,
             "get",
@@ -85,8 +86,8 @@ def test_set_view_size_uses_requested_image_format(monkeypatch) -> None:
         server = _SocketServerStub()
         render_calls: list[tuple[str, str, tuple[str, ...] | None]] = []
 
-        monkeypatch.setattr(handlers.view_socket_hub, "get_sid_workspace", lambda sid: "workspace-a")
-        monkeypatch.setattr(handlers.view_socket_hub, "bind_view", lambda sid, view_id: None)
+        monkeypatch.setattr(handlers, "view_socket_hub", ViewSocketHub())
+        handlers.view_socket_hub.bind_sid_workspace("sid-1", "workspace-a")
         monkeypatch.setattr(
             handlers.view_registry,
             "get",
@@ -166,13 +167,35 @@ def test_view_operation_payload_normalizes_image_format(monkeypatch) -> None:
     assert events == []
 
 
+def test_scroll_retirement_is_local_to_the_subscription_and_expires_on_disconnect() -> None:
+    hub = ViewSocketHub()
+    for sid in ("reader", "other"):
+        hub.bind_sid_workspace(sid, "original")
+    hub.bind_view("reader", "first")
+    hub.close_view("first")
+    assert hub.is_retired_view("reader", "original", "first")
+    assert not hub.is_retired_view("other", "original", "first")
+    hub.unbind_sid("reader")
+    hub.bind_sid_workspace("reader", "original")
+    assert not hub.is_retired_view("reader", "original", "first")
+    hub.bind_view("reader", "second")
+    hub.bind_sid_workspace("reader", "new")
+    assert not hub.is_view_bound("reader", "original", "second")
+    assert hub.is_retired_view("reader", "new", "second")
+    hub.bind_sid_workspace("reader", "original")
+    hub.bind_view("reader", "second")
+    assert hub.is_view_bound("reader", "original", "second")
+    assert not hub.is_retired_view("reader", "original", "second")
+
+
 def test_scroll_applies_deltas_and_publishes_frames_in_arrival_order(monkeypatch) -> None:
     async def run():
         server = _SocketServerStub()
         view = SimpleNamespace(view_id="scroll-order", view_type="Stack", current_index=0)
         frames = []
-        monkeypatch.setattr(handlers.view_socket_hub, "get_sid_workspace", lambda sid: "scroll-workspace")
-        monkeypatch.setattr(handlers.view_socket_hub, "bind_view", lambda *args: None)
+        hub = ViewSocketHub()
+        hub.bind_sid_workspace("sid", "scroll-workspace")
+        monkeypatch.setattr(handlers, "view_socket_hub", hub)
         monkeypatch.setattr(handlers.view_registry, "get", lambda *args, **kwargs: view)
 
         async def apply(payload, workspace_id, view_type):
@@ -734,7 +757,11 @@ def test_mpr_pan_queue_uses_authoritative_end_without_replaying_pending_move(mon
             "canvasWidth": 800,
             "canvasHeight": 600,
         }
-        monkeypatch.setattr(handlers.view_socket_hub, "mark_view_interaction", lambda view_id, interaction_id: None)
+        def mark_pan(view_id, interaction_id, *, keep_settled):
+            assert keep_settled is True
+            assert (view_id, interaction_id) == (common["viewId"], common["interactionId"])
+
+        monkeypatch.setattr(handlers.view_socket_hub, "mark_view_interaction", mark_pan)
         assert await handlers._handle_operation(
             server,  # type: ignore[arg-type]
             "sid-1",
@@ -1254,5 +1281,5 @@ def test_background_render_error_is_reported_to_socket(monkeypatch) -> None:
         return server.events
 
     events = asyncio.run(run())
-    assert ("image_error", {"message": "render failed"}, "sid-1") in events
-    assert ("render_error", {"message": "render failed"}, "sid-1") in events
+    assert ("image_error", {"message": "render failed", "viewId": "v-ax"}, "sid-1") in events
+    assert ("render_error", {"message": "render failed", "viewId": "v-ax"}, "sid-1") in events

@@ -38,6 +38,21 @@ _SERVICES = weakref.WeakSet()
 _SERVICES_LOCK = threading.Lock()
 
 
+def has_pending_workspace_job(workspace_id):
+    """An automatic release must not cancel inference or discard an unapplied result."""
+    with _SERVICES_LOCK:
+        services = tuple(_SERVICES)
+    for service in services:
+        with service._lock:
+            if workspace_id in service._preflights.values() or any(
+                e.job.workspace_id == workspace_id and
+                (e.job.state not in TERMINAL or (e.thread is not None and e.thread.is_alive()))
+                for e in service._jobs.values()
+            ):
+                return True
+    return False
+
+
 @contextmanager
 def release_local_ai_workspace(workspace_id):
     """Keep every service closed until the caller's workspace teardown succeeds."""

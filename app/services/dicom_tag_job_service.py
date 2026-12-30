@@ -3,8 +3,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+import os
 from pathlib import Path
-import tempfile
 import threading
 from typing import Literal
 from urllib.parse import quote
@@ -13,11 +13,15 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
+from app.services.workspace_activity import workspace_activity_service
+from app.services.dicom_source_guard import bind_job_source, publish_copy
 from app.schemas.dicom import DicomTagModifyJobStatusResponse, DicomTagModifyRequest
 from app.services.dicom_job_utils import (
     delete_stale_temp_files,
+    detach_jobs,
     format_datetime,
     normalize_progress_counts,
+    prepare_job_spool,
     resolve_progress_percent,
     utc_now,
 )
@@ -38,6 +42,7 @@ class DicomTagModifyJobArtifact:
     tag: str
     keyword: str
     vr: str
+    data_version: str | None = None
 
 
 @dataclass
@@ -46,6 +51,7 @@ class DicomTagModifyJob:
     workspace_id: str
     status: DicomTagModifyJobState
     created_at: datetime
+    data_version: str | None = None
     processed_count: int = 0
     total_count: int = 0
     completed_at: datetime | None = None
@@ -62,8 +68,7 @@ class DicomTagModifyJobService:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dicom-tag-edit")
         self._jobs: dict[str, DicomTagModifyJob] = {}
         self._lock = threading.Lock()
-        self._temp_root = temp_root or Path(tempfile.gettempdir()) / "dicomvision-tag-edit-jobs"
-        self._temp_root.mkdir(parents=True, exist_ok=True)
+        self._temp_root = prepare_job_spool("dicomvision-tag-edit-jobs", temp_root)
         self._delete_stale_temp_files()
 
     def create_job(
@@ -71,19 +76,25 @@ class DicomTagModifyJobService:
         payload: DicomTagModifyRequest,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> DicomTagModifyJobStatusResponse:
+        if self._temp_root is None:
+            raise HTTPException(status_code=503, detail="Private DICOM tag edit storage is unavailable")
         job_id = uuid4().hex
         normalized_workspace_id = normalize_workspace_id(workspace_id)
+        payload = bind_job_source(payload, normalized_workspace_id)
         job = DicomTagModifyJob(
             job_id=job_id,
             workspace_id=normalized_workspace_id,
             status="pending",
             created_at=utc_now(),
+            data_version=payload.expected_data_version,
         )
         with self._lock:
+            workspace_activity_service.require_current_request(normalized_workspace_id)
             self._jobs[job_id] = job
             self._prune_locked()
 
-        self._executor.submit(self._run_job, job_id, payload)
+        future = self._executor.submit(self._run_job, job_id, normalized_workspace_id, payload)
+        workspace_activity_service.protect(normalized_workspace_id, future)
         return self.get_status(job_id, workspace_id=normalized_workspace_id)
 
     def get_status(
@@ -114,15 +125,16 @@ class DicomTagModifyJobService:
             raise HTTPException(status_code=410, detail="DICOM tag edit artifact is no longer available")
         return artifact
 
-    def clear(self) -> None:
+    def clear(self, workspace_id: str | None = None) -> None:
         with self._lock:
-            artifacts = [job.artifact for job in self._jobs.values() if job.artifact is not None]
-            self._jobs.clear()
-        for artifact in artifacts:
-            self._delete_artifact(artifact)
+            jobs = detach_jobs(self._jobs, workspace_id)
+        for job in jobs:
+            if job.artifact is not None:
+                self._delete_artifact(job.artifact)
 
-    def _run_job(self, job_id: str, payload: DicomTagModifyRequest) -> None:
-        self._mark_running(job_id)
+    def _run_job(self, job_id: str, workspace_id: str, payload: DicomTagModifyRequest) -> None:
+        if not self._mark_running(job_id):
+            return
         try:
             artifact = dicom_tag_service.modify_series_tag(
                 payload,
@@ -131,24 +143,29 @@ class DicomTagModifyJobService:
                     processed_count,
                     total_count,
                 ),
-                workspace_id=self._get_job_workspace_id(job_id),
+                workspace_id=workspace_id,
             )
             stored_artifact = self._store_artifact(job_id, artifact)
+            try:
+                with publish_copy(payload, workspace_id, stored_artifact.data_version):
+                    self._mark_succeeded(job_id, stored_artifact)
+            except Exception:
+                self._delete_artifact(stored_artifact)
+                raise
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
             self._mark_failed(job_id, detail)
             return
-        except Exception as exc:
-            self._mark_failed(job_id, str(exc) or "DICOM tag edit job failed")
-            return
+        except Exception:
+            self._mark_failed(job_id, "DICOM tag edit job failed")
 
-        self._mark_succeeded(job_id, stored_artifact)
-
-    def _mark_running(self, job_id: str) -> None:
+    def _mark_running(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                job.status = "running"
+            if job is None:
+                return False
+            job.status = "running"
+            return True
 
     def _update_progress(self, job_id: str, processed_count: int, total_count: int) -> None:
         with self._lock:
@@ -169,18 +186,28 @@ class DicomTagModifyJobService:
     def _mark_succeeded(self, job_id: str, artifact: DicomTagModifyJobArtifact) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                job.status = "succeeded"
-                job.artifact = artifact
-                job.total_count = max(job.total_count, artifact.modified_count)
-                job.processed_count = artifact.modified_count
-                job.completed_at = utc_now()
+            if job is None:
+                self._delete_artifact(artifact)
+                return
+            job.status = "succeeded"
+            job.artifact = artifact
+            job.total_count = max(job.total_count, artifact.modified_count)
+            job.processed_count = artifact.modified_count
+            job.completed_at = utc_now()
             self._prune_locked()
 
     def _store_artifact(self, job_id: str, artifact: DicomTagModifyArtifact) -> DicomTagModifyJobArtifact:
+        if self._temp_root is None:
+            raise RuntimeError("Private DICOM tag edit storage is unavailable")
         suffix = ".zip" if artifact.artifact_kind == "zip" else ".dcm"
         artifact_path = self._temp_root / f"{job_id}{suffix}"
-        artifact_path.write_bytes(artifact.content)
+        fd = os.open(artifact_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(artifact.content)
+        except OSError:
+            artifact_path.unlink(missing_ok=True)
+            raise
         return DicomTagModifyJobArtifact(
             path=artifact_path,
             file_name=artifact.file_name,
@@ -188,6 +215,7 @@ class DicomTagModifyJobService:
             modified_count=artifact.modified_count,
             artifact_kind="zip" if artifact.artifact_kind == "zip" else "dicom",
             series_folder=artifact.series_folder,
+            data_version=artifact.data_version,
             tag=artifact.tag,
             keyword=artifact.keyword,
             vr=artifact.vr,
@@ -202,6 +230,7 @@ class DicomTagModifyJobService:
         )
         return DicomTagModifyJobStatusResponse(
             jobId=job.job_id,
+            dataVersion=job.data_version,
             status=job.status,
             statusUrl=self._status_url(job.job_id, job.workspace_id),
             artifactUrl=artifact_url,
@@ -251,12 +280,10 @@ class DicomTagModifyJobService:
             return None
         if workspace_id is not None and job.workspace_id != normalize_workspace_id(workspace_id):
             return None
+        if job.completed_at and (utc_now() - job.completed_at).total_seconds() > self._ARTIFACT_MAX_AGE_SECONDS:
+            self._remove_job_locked(job)
+            return None
         return job
-
-    def _get_job_workspace_id(self, job_id: str) -> str:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            return job.workspace_id if job is not None else DEFAULT_WORKSPACE_ID
 
     @staticmethod
     def _workspace_query(workspace_id: str) -> str:
@@ -280,6 +307,8 @@ class DicomTagModifyJobService:
             pass
 
     def _delete_stale_temp_files(self) -> None:
+        if self._temp_root is None:
+            return
         delete_stale_temp_files(
             self._temp_root,
             max_age_seconds=self._ARTIFACT_MAX_AGE_SECONDS,

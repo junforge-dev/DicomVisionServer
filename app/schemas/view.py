@@ -1,7 +1,9 @@
+import math
 from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, Field, FiniteFloat, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, FiniteFloat, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticCustomError
 
 from app.schemas.dicom import CornerInfoPayload
 from app.schemas.mtf_sensitivity import MtfSensitivityRow
@@ -97,12 +99,23 @@ class OperationAcceptedResponse(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class ViewSizeAcceptedResponse(OperationAcceptedResponse):
+    supports_conditional_bind: bool = Field(
+        default=True, alias="supportsConditionalBind",
+        description="The socket accepts bind_view with renderIfUnbound for a missing subscription.",
+    )
+
+
 class ViewSize(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
 
 
 class ViewSetSizeRequest(BaseModel):
+    preserve_relative_zoom: bool = Field(
+        default=False, alias="preserveRelativeZoom", strict=True,
+        description="Keep zoom relative to the unrotated physical fit on standalone stack resizes.",
+    )
     op_type: ViewSetSizeOperationType = Field(alias="opType", description="Operation name, always setSize for this endpoint.")
     size: ViewSize = Field(description="Current frontend viewport size in CSS pixels.")
     view_id: str = Field(alias="viewId", description="Server-side view ID returned by /view/create.")
@@ -363,6 +376,11 @@ class ViewExportRequest(BaseModel):
         default=None, alias="exportFrameToken",
         description="Opaque token of a presented legacy lossless still. PNG only; omit for legacy live export.",
     )
+    expected_frame_id: Annotated[str, Field(min_length=1, max_length=128)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedFrameId",
+        description="Require a live image frameId and its source. A mismatch returns 409. "
+                    "Success echoes X-DicomVision-Export-Frame-Id. Omit with a snapshot or frozen PNG token.",
+    )
     view_id: str = Field(alias="viewId", description="Server-side view ID to render for export.")
     export_format: ExportFormat = Field(alias="exportFormat", description="Export container format: png, dicom, dicom-sr, or dicom-gsps.")
     client_snapshot: NumericViewExportSnapshot | None = Field(default=None, alias="clientSnapshot")
@@ -387,6 +405,10 @@ class ViewExportRequest(BaseModel):
             raise ValueError("pngGuides requires a numeric snapshot or a frozen PNG still")
         if self.png_long_edge is not None and self.export_format != "png":
             raise ValueError("pngLongEdge is only valid for PNG export")
+        if "expected_frame_id" in self.model_fields_set and (
+            not self.expected_frame_id or self.export_frame_token is not None or self.client_snapshot is not None
+        ):
+            raise ValueError("expectedFrameId requires a live export without a frozen PNG token or numeric snapshot")
         if "export_frame_token" in self.model_fields_set and (
             not self.export_frame_token or self.export_format != "png" or self.client_snapshot is not None
         ):
@@ -398,7 +420,72 @@ class ViewExportRequest(BaseModel):
         return self
 
 
+class ExpectedFusionRegistration(BaseModel):
+    """The last registration shown to the user, in millimetres and degrees."""
+
+    translate_row_mm: float = Field(alias="translateRowMm", strict=True, allow_inf_nan=False)
+    translate_col_mm: float = Field(alias="translateColMm", strict=True, allow_inf_nan=False)
+    rotation_degrees: float = Field(alias="rotationDegrees", strict=True, allow_inf_nan=False)
+
+    model_config = {"populate_by_name": True}
+
+
+def _require_pose_if_present(value: Any) -> Any:
+    if value is None:
+        raise ValueError("Omit expectedRegistration or provide all three coordinates.")
+    return value
+
+
+_RegistrationCheck = Annotated[
+    ExpectedFusionRegistration | SkipJsonSchema[None],
+    BeforeValidator(_require_pose_if_present),
+    Field(alias="expectedRegistration", exclude_if=lambda value: value is None,
+          description="Require the last displayed pose. HTTP export echoes X-DicomVision-Registration-Checked: 1. "
+                      "Socket.IO fusionRegistration/save confirms registrationChecked: true."),
+]
+
+
+class ExpectedFusionPetDisplay(BaseModel):
+    """PET settings accompanying the pose on the last presented image."""
+
+    pet_unit: str = Field(alias="petUnit", min_length=1, max_length=64)
+    pet_window_min: float = Field(alias="petWindowMin", strict=True, allow_inf_nan=False)
+    pet_window_max: float = Field(alias="petWindowMax", strict=True, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_interval(self):
+        if not self.pet_unit.strip() or self.pet_window_min >= self.pet_window_max:
+            raise ValueError("Use the displayed PET unit and a positive window.")
+        return self
+
+    model_config = {"populate_by_name": True}
+
+
+def _require_pet_display_if_present(value: Any) -> Any:
+    if value is None:
+        raise ValueError("Omit optional PET settings or provide the displayed PET unit and window.")
+    return value
+
+
+_DisplayCheck = Annotated[
+    ExpectedFusionPetDisplay | SkipJsonSchema[None],
+    BeforeValidator(_require_pet_display_if_present),
+    Field(alias="expectedPetDisplay", exclude_if=lambda value: value is None),
+]
+
+
+_LocalPetDisplay = Annotated[
+    ExpectedFusionPetDisplay | SkipJsonSchema[None],
+    BeforeValidator(_require_pet_display_if_present),
+    Field(alias="displayedPetSettings", exclude_if=lambda value: value is None,
+          description="Use a numeric viewport's local PET display for this file only. Requires expectedPetDisplay."),
+]
+
+
 class FusionRegistrationExportRequest(BaseModel):
+    expected_pet_display: _DisplayCheck = None
+    displayed_pet_settings: _LocalPetDisplay = None
+    expected_registration: _RegistrationCheck = None
     view_id: str = Field(alias="viewId", description="Overlay fusion view ID whose registration state should be exported.")
     mode: FusionRegistrationExportMode = Field(description="Registration export mode: new derived DICOM series or .br sidecar.")
     series_description: str | None = Field(default=None, alias="seriesDescription")
@@ -408,6 +495,9 @@ class FusionRegistrationExportRequest(BaseModel):
 
 
 class FusionRegistrationArtifactExportRequest(BaseModel):
+    expected_pet_display: _DisplayCheck = None
+    displayed_pet_settings: _LocalPetDisplay = None
+    expected_registration: _RegistrationCheck = None
     view_id: str = Field(alias="viewId", description="Overlay fusion view ID whose registration state should be exported.")
     mode: FusionRegistrationExportMode = Field(description="Registration export mode: new derived DICOM series zip or .br sidecar.")
     series_description: str | None = Field(default=None, alias="seriesDescription")
@@ -479,7 +569,11 @@ class VolumeRenderConfig(BaseModel):
 
 class SurfaceRenderConfig(BaseModel):
     preset: str = "bone"
-    iso_value: float = Field(default=240.0, ge=-2000.0, le=4000.0, alias="isoValue")
+    # MR and non-HU thresholds are in source units. Manual values beyond
+    # the legacy interval are also checked against the registered source.
+    iso_value: FiniteFloat = Field(
+        default=240.0, ge=-3.4028234663852886e38, le=3.4028234663852886e38, alias="isoValue",
+    )
     smoothing: float = Field(default=0.28, ge=0.0, le=1.0)
     decimation: float = Field(default=0.18, ge=0.0, le=0.9)
     color: str = "#f3eadb"
@@ -503,11 +597,18 @@ class VolumeClipState(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class VolumeRenderOptions(BaseModel):
+class VolumeRenderOptionsInput(BaseModel):
     remove_bed: bool = Field(default=False, alias="removeBed")
     clip: VolumeClipState | None = None
 
     model_config = {"populate_by_name": True}
+
+
+class VolumeRenderOptions(VolumeRenderOptionsInput):
+    supports_remove_bed: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsRemoveBed", exclude_if=lambda value: value is None,
+        description="Bed removal is available for this registered volume. Determined by the server.",
+    )
 
 
 class ViewTransformPayload(BaseModel):
@@ -515,6 +616,8 @@ class ViewTransformPayload(BaseModel):
     hor_flip: bool = Field(default=False, alias="horFlip")
     ver_flip: bool = Field(default=False, alias="verFlip")
     zoom: float = 1.0
+    # The wire zoom remains absolute. UI magnification is zoom / fitZoom.
+    fit_zoom: float | None = Field(default=None, alias="fitZoom", gt=0)
     offset_x: float = Field(default=0.0, alias="offsetX")
     offset_y: float = Field(default=0.0, alias="offsetY")
 
@@ -570,6 +673,10 @@ class MprThresholdRegionStats(BaseModel):
     sample_count: int = Field(default=0, ge=0, alias="sampleCount")
     effective_threshold_hu: float | None = Field(default=None, alias="effectiveThresholdHu")
     effective_threshold_value: float | None = Field(default=None, alias="effectiveThresholdValue")
+    effective_upper_threshold: FiniteFloat | SkipJsonSchema[None] = Field(
+        default=None, alias="effectiveUpperThreshold", exclude_if=lambda value: value is None,
+        description="Inclusive HU upper limit of the confirmed bounded CT selection.",
+    )
     intensity_context: MprIntensityContext = Field(
         default_factory=MprIntensityContext,
         alias="intensityContext",
@@ -596,6 +703,25 @@ class MprThresholdRegionBox(BaseModel):
 
     model_config = {"populate_by_name": True}
 
+    @model_validator(mode="after")
+    def _require_box_axes(self) -> "MprThresholdRegionBox":
+        # Selection bounds use corners, while membership uses dot products.
+        # These describe the same box only for mutually perpendicular axes.
+        # Reject vectors that normalization would replace with a default axis.
+        if not all(math.isfinite(x) for x in (*self.center_world, self.width_mm, self.height_mm, self.depth_mm)):
+            raise PydanticCustomError("invalid-region-geometry", "Require a finite region center and dimensions.")
+        axes: list[tuple[float, ...]] = []
+        for vector in (self.row_world, self.col_world, self.normal_world):
+            norm = math.hypot(*vector)
+            if not math.isfinite(norm * norm) or norm <= 1e-6:
+                raise PydanticCustomError("invalid-region-geometry", "Invalid region axis.")
+            unit = tuple(value / norm for value in vector)
+            for other in axes:
+                if abs(sum(a * b for a, b in zip(unit, other))) > 1e-4:
+                    raise PydanticCustomError("invalid-region-geometry", "Require perpendicular region axes.")
+            axes.append(unit)
+        return self
+
 
 class MprThresholdRegion(BaseModel):
     id: str
@@ -603,6 +729,10 @@ class MprThresholdRegion(BaseModel):
     label: str = ""
     threshold_value: float | None = Field(default=None, alias="thresholdValue")
     threshold_hu: float | None = Field(default=300.0, alias="thresholdHu")
+    upper_threshold: Annotated[float, Field(gt=-1024.0, le=3071.0)] | SkipJsonSchema[None] = Field(
+        default=None, alias="upperThreshold", exclude_if=lambda value: value is None,
+        description="Calibrated CT absolute mode only. Select lower < HU <= upper. Omit for a single threshold.",
+    )
     threshold_mode: str = Field(default="absolute", alias="thresholdMode")
     threshold_percent_max: float | None = Field(default=None, ge=0.0, le=100.0, alias="thresholdPercentMax")
     threshold_percentile: float = Field(default=80.0, ge=0.0, le=100.0, alias="thresholdPercentile")
@@ -615,6 +745,25 @@ class MprThresholdRegion(BaseModel):
     stats: MprThresholdRegionStats | None = None
 
     model_config = {"populate_by_name": True}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_hu_interval(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or not ("upperThreshold" in data or "upper_threshold" in data):
+            return data
+        # Validate the active spelling before coercion. Neither a missing lower
+        # bound nor a JSON null should fall back to the legacy 300 HU threshold.
+        upper = data.get("upperThreshold", data.get("upper_threshold"))
+        mode = str(data.get("thresholdMode", data.get("threshold_mode", "absolute"))).strip().lower()
+        value = data.get("thresholdValue", data.get("threshold_value"))
+        hu = data.get("thresholdHu", data.get("threshold_hu"))
+        lower = hu if value is None or (mode == "hu" and hu is not None) else value
+        if (type(upper) not in (int, float) or not -1024.0 < upper <= 3071.0
+                or (mode in {"hu", "absolute"} and (
+                    type(lower) not in (int, float) or not -1024.0 <= lower < upper
+                ))):
+            raise PydanticCustomError("invalid-threshold-range", "Require -1024 <= lower < upper <= 3071 HU.")
+        return data
 
 
 class MprVoiSphereStats(BaseModel):
@@ -650,6 +799,14 @@ class MprVoiSphere(BaseModel):
 
 class MprSegmentationConfig(BaseModel):
     enabled: bool = False
+    supports_data_version_check: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsDataVersionCheck", exclude_if=lambda value: value is None,
+        description="The server checks expectedSegmentationDataVersion on region edits. Ignored on input.",
+    )
+    supports_upper_threshold: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsUpperThreshold", exclude_if=lambda value: value is None,
+        description="Server capability for the current calibrated CT volume. Ignored on input.",
+    )
     client_revision: int = Field(default=0, ge=0, alias="clientRevision")
     selected_region_id: str | None = Field(default=None, alias="selectedRegionId")
     selected_voi: bool = Field(default=False, alias="selectedVoi")
@@ -670,6 +827,19 @@ class MprSegmentationConfig(BaseModel):
     voi_box: MprSegmentationVoiBox | None = Field(default=None, alias="voiBox")
 
     model_config = {"populate_by_name": True}
+
+    @property
+    def has_hu_interval(self) -> bool:
+        return any(region.upper_threshold is not None for region in self.threshold_regions)
+
+    @model_validator(mode="after")
+    def _check_interval_targets(self) -> "MprSegmentationConfig":
+        if self.has_hu_interval:
+            # Overlays and palette edits are joined to the measurements by ID.
+            identifiers = [region.id.strip() for region in self.threshold_regions]
+            if "" in identifiers or len(set(identifiers)) != len(identifiers):
+                raise PydanticCustomError("invalid-threshold-range", "Require distinct region IDs for HU ranges.")
+        return self
 
 
 class MprSegmentationOverlayRect(BaseModel):
@@ -735,6 +905,11 @@ class FusionRegistrationInfo(BaseModel):
 
 
 class FusionInfo(BaseModel):
+    supports_local_registration_display: bool = Field(default=True, alias="supportsLocalRegistrationDisplay")
+    supports_registration_geometry_check: bool = Field(default=True, alias="supportsRegistrationGeometryCheck")
+    supports_registration_display_check: bool = Field(default=True, alias="supportsRegistrationDisplayCheck")
+    supports_registration_check: bool = Field(default=True, alias="supportsRegistrationCheck")
+    supports_registration_save_check: bool = Field(default=True, alias="supportsRegistrationSaveCheck")
     pane_role: str = Field(alias="paneRole")
     ct_series_id: str = Field(alias="ctSeriesId")
     pet_series_id: str = Field(alias="petSeriesId")
@@ -793,6 +968,10 @@ class PetUnitAvailability(BaseModel):
 
 class PetInfo(BaseModel):
     series_id: str = Field(alias="seriesId")
+    supports_pet_window_check: bool | None = Field(
+        default=None, alias="supportsPetWindowCheck", exclude_if=lambda value: value is None,
+        description="The standalone PET image accepts a displayed unit and data version with window edits.",
+    )
     source_unit: str = Field(default="UNKNOWN", alias="sourceUnit")
     source_unit_label: str = Field(default="stored value", alias="sourceUnitLabel")
     pet_unit: str = Field(default="source", alias="petUnit")
@@ -871,9 +1050,42 @@ class MtfPlane(BaseModel):
     spacing_xy_mm: tuple[float, float] | None = Field(default=None, alias="spacingXyMm")
     # Normalized source image edges to normalized rendered image edges, in Canvas affine order.
     matrix: tuple[float, float, float, float, float, float]
+    pixel_origin: Literal["edge"] | None = Field(
+        default=None, alias="pixelOrigin", exclude_if=lambda value: value is None,
+        description="With 'edge', (0,0) is the outer corner of the first pixel on both surfaces.",
+    )
+
+
+_VoxelRow = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+_Dimension = Annotated[int, Field(gt=0, strict=True)]
+
+
+class PetSamplingBounds(BaseModel):
+    """Map a resampled plane's center indices [x,y,1] to PT volume indices [x,y,z]."""
+
+    pixel_to_voxel: tuple[_VoxelRow, _VoxelRow, _VoxelRow] = Field(alias="pixelToVoxel")
+    shape: tuple[_Dimension, _Dimension, _Dimension]
+
+    model_config = {"frozen": True, "populate_by_name": True}
 
 
 class ViewImageResponse(BaseModel):
+    volume_clip_token: str | SkipJsonSchema[None] = Field(
+        default=None, alias="volumeClipToken", exclude_if=lambda value: value is None,
+        description="Identifies the camera and source of a complete 3D image for a freehand cut.",
+    )
+    canvas_size: ViewSize | SkipJsonSchema[None] = Field(
+        default=None, alias="canvasSize", exclude_if=lambda value: value is None,
+        description="Original setSize viewport for this 3D snapshot, before preview scaling or final supersampling.",
+    )
+    supports_source_geometry_export: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsSourceGeometryExport", exclude_if=lambda value: value is None,
+        description="The server maps structured exports to source geometry. Format and tool restrictions still apply.",
+    )
+    supports_frame_check: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsFrameCheck", exclude_if=lambda value: value is None,
+        description="Remote drawings can be bound to this frameId. Use the gesture's starting frame throughout.",
+    )
     export_frame_token: str | None = Field(default=None, alias="exportFrameToken", exclude_if=lambda v: v is None,
                                          description="Only present on exportable legacy binary still updates.")
     mtf_plane: MtfPlane | None = Field(default=None, alias="mtfPlane")
@@ -883,6 +1095,22 @@ class ViewImageResponse(BaseModel):
     view_id: str = Field(alias="viewId")
     frame_id: str | None = Field(default=None, alias="frameId")
     data_version: str | None = Field(default=None, alias="dataVersion")
+    supports_window_check: bool | SkipJsonSchema[None] = Field(
+        default=None, alias="supportsWindowCheck", exclude_if=lambda value: value is None,
+        description="Stack accepts expectedDataVersion and expectedWindowDomain on window operations.",
+    )
+    window_unit: Literal["HU"] | SkipJsonSchema[None] = Field(
+        default=None, alias="windowUnit", exclude_if=lambda value: value is None,
+        description="Comparable calibrated unit of this original Stack plane. Absent if not established.",
+    )
+    window_domain: str | SkipJsonSchema[None] = Field(
+        default=None, alias="windowDomain", exclude_if=lambda value: value is None,
+        description="Stack window calibration key. Compare only within the same series and dataVersion.",
+    )
+    source_data_versions: dict[str, str] | SkipJsonSchema[None] = Field(
+        default=None, alias="sourceDataVersions", exclude_if=lambda value: value is None,
+        description="Individual CT and PET dataVersions keyed by registered seriesId on fusion views.",
+    )
     mpr_crosshair: MprCrosshairInfo | None = Field(default=None, alias="mpr_crosshair")
     mpr_cursor: MprCursorInfo | None = Field(default=None, alias="mprCursor")
     mpr_frame: MprFrameInfo | None = Field(default=None, alias="mprFrame")
@@ -899,6 +1127,7 @@ class ViewImageResponse(BaseModel):
     color: ViewColorInfo | None = None
     pet_info: PetInfo | None = Field(default=None, alias="petInfo")
     fusion_info: FusionInfo | None = Field(default=None, alias="fusionInfo")
+    pet_sampling_bounds: PetSamplingBounds | None = Field(default=None, alias="petSamplingBounds", exclude_if=lambda v: v is None)
     fusion_composite: FusionCompositeInfo | None = Field(default=None, alias="fusionComposite")
     fusion_projection: FusionProjectionInfo | None = Field(default=None, alias="fusionProjection")
     mpr_mip_config: MprMipConfig | None = Field(default=None, alias="mprMipConfig")
@@ -906,6 +1135,10 @@ class ViewImageResponse(BaseModel):
     mpr_segmentation_overlay: MprSegmentationOverlay | None = Field(default=None, alias="mprSegmentationOverlay")
     mpr_crosshair_mode: MprCrosshairMode = Field(default="orthogonal", alias="mprCrosshairMode")
     volume_preset: str | None = Field(default=None, alias="volumePreset")
+    volume_value_unit: Literal["HU"] | SkipJsonSchema[None] = Field(
+        default=None, alias="volumeValueUnit", exclude_if=lambda value: value is None,
+        description="HU for verified CT volume and surface intensities. Do not infer a unit when absent.",
+    )
     volume_config: VolumeRenderConfig | None = Field(default=None, alias="volumeConfig")
     render_3d_mode: Render3DMode | None = Field(default=None, alias="render3dMode")
     surface_config: SurfaceRenderConfig | None = Field(default=None, alias="surfaceConfig")
@@ -988,6 +1221,119 @@ class NumericSliceContext(BaseModel):
 
 
 class ViewOperationRequest(BaseModel):
+    volume_clip_token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | SkipJsonSchema[None] = Field(
+        default=None, alias="volumeClipToken", exclude_if=lambda value: value is None,
+        description="Echo the formal 3D image's volumeClipToken at stroke start. Omit only for legacy clients or reset.",
+    )
+
+    @model_validator(mode="after")
+    def validate_clip_target(self):
+        if "volume_clip_token" in self.model_fields_set and (
+            not self.volume_clip_token or self.op_type != "volumeClip"
+            or (self.sub_op_type or "").strip().lower() not in {"inside", "outside"}
+            or self.numeric_slice_context is not None or self.coordinate_space != "canvas"
+            or len(self.points or []) < 3
+        ):
+            raise ValueError("A 3D clip requires a displayed camera and a complete canvas stroke.")
+        return self
+
+    expected_registration: _RegistrationCheck = None
+    expected_window_domain: Annotated[str, Field(min_length=1, max_length=64)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedWindowDomain", exclude_if=lambda value: value is None,
+        description="Retain this target Stack's displayed windowDomain throughout a window gesture.",
+    )
+    expected_pet_unit: Annotated[str, Field(min_length=1, max_length=64)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedPetUnit", exclude_if=lambda value: value is None,
+        description="Current displayed petInfo.petUnit before a standalone PET window or petConfig change.",
+    )
+    expected_data_version: Annotated[str, Field(min_length=1, max_length=128)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedDataVersion", exclude_if=lambda value: value is None,
+        description="Displayed data version, paired with exactly one of expectedWindowDomain or expectedPetUnit.",
+    )
+    expected_segmentation_data_version: Annotated[
+        str, Field(pattern=r"^volume::[0-9a-f]{64}$", strict=True)
+    ] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedSegmentationDataVersion", exclude_if=lambda value: value is None,
+        description="For mprSegmentation only. Echo the displayed volume dataVersion at edit start.",
+    )
+
+    @model_validator(mode="after")
+    def validate_segmentation_target(self):
+        if "expected_segmentation_data_version" in self.model_fields_set and (
+            not self.expected_segmentation_data_version or self.op_type != "mprSegmentation"
+            or self.mpr_segmentation_config is None or self.numeric_slice_context is not None
+        ):
+            raise ValueError("A checked segmentation edit requires the displayed volume version.")
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_checked_pet_numbers(cls, data: Any) -> Any:
+        if isinstance(data, dict) and ("expectedPetUnit" in data or "expected_pet_unit" in data):
+            # Pydantic accepts booleans and numeric strings as legacy floats.
+            for name in ("petUnit", "pet_unit"):
+                if name in data and not isinstance(data[name], str):
+                    raise ValueError("Use an explicit PET unit.")
+            for name in ("petWindowMin", "petWindowMax", "petControlWindowMax",
+                         "pet_window_min", "pet_window_max", "pet_control_window_max"):
+                if name in data and type(data[name]) not in (int, float):
+                    raise ValueError("Use numeric PET bounds.")
+        return data
+
+    @model_validator(mode="after")
+    def validate_window_values(self):
+        if self.op_type == "petConfig" and any(
+            v is not None and not math.isfinite(v)
+            for v in (self.pet_window_min, self.pet_window_max, self.pet_control_window_max)
+        ):
+            raise ValueError("PET window values must be finite.")
+        if self.model_fields_set.intersection(("expected_window_domain", "expected_pet_unit", "expected_data_version")):
+            pet = "expected_pet_unit" in self.model_fields_set
+            if (not self.expected_data_version or self.numeric_slice_context is not None
+                    or (pet and ("expected_window_domain" in self.model_fields_set or not self.expected_pet_unit))
+                    or (not pet and not self.expected_window_domain)):
+                raise ValueError("Use one displayed calibration and the matching data version.")
+            if pet and self.op_type == "petConfig":
+                if self.action_type not in (None, "end"):
+                    raise ValueError("Use a discrete PET configuration with explicit values.")
+            elif (self.op_type != "window" or self.action_type not in (None, "start", "move", "end")
+                  or (self.action_type is None and self.ww is None and self.wl is None)):
+                raise ValueError("Check the displayed calibration only on window edits.")
+        if self.op_type == "window":
+            # A manual LINEAR_EXACT interval may be narrower than one intensity unit.
+            if self.ww is not None and self.ww <= 0:
+                raise ValueError("Window width must be positive.")
+            if any(v is not None and not math.isfinite(v) for v in (self.ww, self.wl, self.x, self.y)):
+                raise ValueError("Window values and drag offsets must be finite.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_registration_save(self):
+        if self.expected_registration is not None and (
+            self.op_type != "fusionRegistration" or (self.sub_op_type or "").strip().lower() != "save"
+            or self.action_type not in (None, "end")
+            or self.numeric_slice_context is not None or self.fusion_registration_file is not None
+        ):
+            raise ValueError("Use expectedRegistration only with a separate fusion registration save.")
+        return self
+
+    expected_frame_id: Annotated[str, Field(min_length=1, max_length=128)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedFrameId", exclude_if=lambda value: value is None,
+        description="Remote measurement or annotation only. Retain the first presented frameId through the gesture.",
+    )
+
+    @model_validator(mode="after")
+    def validate_expected_frame(self):
+        if "expected_frame_id" not in self.model_fields_set:
+            return self
+        if (not self.expected_frame_id or self.op_type not in {"measurement", "annotation"}
+                or self.numeric_slice_context is not None or self.coordinate_space != "canvas"
+                or any(value is not None for value in (
+                    self.x, self.y, self.hor_flip, self.ver_flip, self.rotation_degrees
+                ))):
+            raise ValueError("A displayed frame requires a separate remote canvas drawing operation.")
+        return self
+
     freeform_mode: Literal["polygon", "smooth"] | None = Field(default=None, alias="freeformMode")
     view_id: str = Field(alias="viewId", description="Server-side view ID that receives the interaction.")
     op_type: ViewOperationType = Field(alias="opType", description="Interaction type such as scroll, window, crosshair, or measurement.")
@@ -1062,7 +1408,7 @@ class ViewOperationRequest(BaseModel):
     volume_config: VolumeRenderConfig | None = Field(default=None, alias="volumeConfig", description="3D transfer-function and lighting settings.")
     render_3d_mode: Render3DMode | None = Field(default=None, alias="render3dMode", description="3D renderer mode: volume or surface.")
     surface_config: SurfaceRenderConfig | None = Field(default=None, alias="surfaceConfig", description="3D surface extraction and material settings.")
-    volume_render_options: VolumeRenderOptions | None = Field(default=None, alias="volumeRenderOptions", description="3D render-time options such as bed removal and freeform clipping.")
+    volume_render_options: VolumeRenderOptionsInput | None = Field(default=None, alias="volumeRenderOptions", description="3D render-time options such as bed removal and freeform clipping.")
     remove_bed: bool | None = Field(default=None, alias="removeBed", description="Compatibility shortcut for volumeRenderOptions.removeBed.")
 
     @field_validator("image_format", mode="before")
@@ -1124,6 +1470,18 @@ MtfAnalysisMethod = Literal["legacy", "direct_fft", "tukey_fft", "gaussian"]
 
 
 class ViewMtfAnalyzeRequest(BaseModel):
+    expected_frame_id: Annotated[str, Field(min_length=1, max_length=128)] | SkipJsonSchema[None] = Field(
+        default=None, alias="expectedFrameId", exclude_if=lambda value: value is None,
+        description="Optional presented remote frameId captured when drawing began. A stale frame returns 409.",
+    )
+
+    @field_validator("expected_frame_id")
+    @classmethod
+    def require_displayed_frame(cls, value):
+        if value is None:
+            raise ValueError("Omit expectedFrameId for a legacy request.")
+        return value
+
     check_stability: bool = Field(default=False, alias="checkStability")
     analysis_method: MtfAnalysisMethod = Field(default="legacy", alias="analysisMethod")
     source_region: MtfSourceRegion | None = Field(default=None, alias="sourceRegion")
@@ -1141,6 +1499,8 @@ class ViewMtfAnalyzeRequest(BaseModel):
 
 
 class ViewMtfAnalyzeResponse(BaseModel):
+    frame_id: str | SkipJsonSchema[None] = Field(default=None, alias="frameId", exclude_if=lambda value: value is None,
+                                 description="Confirmed remote image when expectedFrameId was supplied.")
     analysis_method: MtfAnalysisMethod = Field(default="legacy", alias="analysisMethod")
     actual_method: MtfAnalysisMethod | None = Field(default=None, alias="actualMethod")
     view_id: str = Field(alias="viewId")

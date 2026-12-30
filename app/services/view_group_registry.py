@@ -1,3 +1,4 @@
+from dataclasses import replace
 from threading import RLock
 from uuid import uuid4
 
@@ -7,12 +8,15 @@ from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.models.viewer import FusionRegistrationState, ViewGroupRecord
 
 
+_FusionKey = tuple[str, str, str, str]
+
+
 class ViewGroupRegistry:
     def __init__(self) -> None:
         self._view_groups_by_id: dict[str, ViewGroupRecord] = {}
         self._mpr_group_id_by_series_id: dict[str, str] = {}
-        self._fusion_group_id_by_pair_key: dict[str, str] = {}
-        self._saved_fusion_registration_by_pair_key: dict[str, FusionRegistrationState] = {}
+        self._fusion_group_id_by_pair_key: dict[_FusionKey, str] = {}
+        self._saved_fusion_registration_by_pair_key: dict[_FusionKey, FusionRegistrationState] = {}
         self._lock = RLock()
 
     def _get_mpr_registry_key(
@@ -61,12 +65,31 @@ class ViewGroupRegistry:
         ct_series_id: str,
         pet_series_id: str,
         view_group_key: str | None = None,
-    ) -> str:
-        workspace_key = normalize_workspace_id(workspace_id)
-        pair_key = f"{ct_series_id}::{pet_series_id}"
-        if view_group_key:
-            return f"{workspace_key}::{pair_key}::{view_group_key}"
-        return f"{workspace_key}::{pair_key}"
+    ) -> _FusionKey:
+        return normalize_workspace_id(workspace_id), ct_series_id, pet_series_id, view_group_key or ""
+
+    def retire_fusion_sources(self, workspace_id: str | None, sources: set[str] | None = None) -> None:
+        """Forget saved poses and detach live groups without preventing their windows from closing."""
+        with self._lock:
+            keys = self._fusion_group_id_by_pair_key.keys() | self._saved_fusion_registration_by_pair_key.keys()
+            for key in keys:
+                owner, ct, pet, _ = key
+                if workspace_id is not None and owner != normalize_workspace_id(workspace_id):
+                    continue
+                if sources is not None and ct not in sources and pet not in sources:
+                    continue
+                self._saved_fusion_registration_by_pair_key.pop(key, None)
+                group_id = self._fusion_group_id_by_pair_key.pop(key, None)
+                if group_id is not None and (group := self._view_groups_by_id.get(group_id)):
+                    group.fusion_sources_retired = True
+                    group.fusion_revision += 1
+
+    def require_live_fusion(self, group: ViewGroupRecord) -> None:
+        with self._lock:
+            # Rendering may be using a detached snapshot taken before the new registration.
+            live = self._view_groups_by_id.get(group.group_id)
+            if group.fusion_sources_retired or (live is not None and live.fusion_sources_retired):
+                raise HTTPException(409, "Fusion source changed. Reopen the fusion view and review registration.")
 
     def get_or_create_fusion_group_for_pair(
         self,
@@ -117,6 +140,7 @@ class ViewGroupRegistry:
         group: ViewGroupRecord,
         *,
         view_group_key: str | None = None,
+        captured: FusionRegistrationState | None = None,
     ) -> None:
         if group.fusion_ct_series_id is None or group.fusion_pet_series_id is None:
             return
@@ -126,13 +150,15 @@ class ViewGroupRegistry:
             group.fusion_pet_series_id,
             view_group_key if view_group_key is not None else group.fusion_view_group_key,
         )
-        group.fusion_registration.saved = True
-        self._saved_fusion_registration_by_pair_key[registry_key] = FusionRegistrationState(
-            translate_row_mm=float(group.fusion_registration.translate_row_mm),
-            translate_col_mm=float(group.fusion_registration.translate_col_mm),
-            rotation_degrees=float(group.fusion_registration.rotation_degrees),
-            saved=True,
-        )
+        with self._lock:
+            self.require_live_fusion(group)
+            # A file publication may release the GIL during the final rename.
+            # Remember exactly the pose written, never a subsequent unsaved drag.
+            live = group.fusion_registration
+            saved = replace(captured if captured is not None else live, saved=True)
+            self._saved_fusion_registration_by_pair_key[registry_key] = saved
+            if replace(live, saved=True) == saved:
+                live.saved = True
 
     def get_view_group(self, group_id: str, workspace_id: str | None = None) -> ViewGroupRecord | None:
         with self._lock:
@@ -163,6 +189,8 @@ class ViewGroupRegistry:
             group = self._view_groups_by_id.pop(group_id, None)
             if group is None:
                 return
+            if group.group_type == "fusion":
+                group.fusion_sources_retired = True
             stale_keys = [
                 registry_key
                 for registry_key, candidate_group_id in self._mpr_group_id_by_series_id.items()
@@ -181,6 +209,7 @@ class ViewGroupRegistry:
     def delete_workspace(self, workspace_id: str) -> None:
         normalized_workspace_id = normalize_workspace_id(workspace_id)
         with self._lock:
+            self.retire_fusion_sources(normalized_workspace_id)
             group_ids = [
                 group_id
                 for group_id, group in self._view_groups_by_id.items()

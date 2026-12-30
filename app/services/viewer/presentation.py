@@ -2,10 +2,14 @@ from __future__ import annotations
 
 """DICOM export, corner overlays, orientation, and formatting."""
 
+from copy import deepcopy
+
 from isotome_core.dicom_grid import standardized_stack_affine
 from isotome_core.pet_grid import plan_pet_grid
 
+from app.core.patient_identity import PATIENT_ID_NAMESPACE, derived_image_reference
 from app.services.dicom_geometry import stack_patient_axes
+from app.services.mpr_projection import SlabCapture, describe_slab
 from app.services.webp_3d_encoder import encode_lossless_3d_webp
 from app.services.viewer.shared import *  # noqa: F403
 
@@ -18,13 +22,19 @@ class ViewerPresentationMixin:
             return cached.dataset if cached is not None else None
 
         if 0 <= view.current_index < len(series.instances):
-            instance = series.instances[view.current_index]
-            if instance.sop_instance_uid:
-                cached = compat.dicom_cache.get_registered(instance)
-                return cached.dataset
+            _, cached = self._get_indexed_instance_and_cache(series, view.current_index)
+            return cached.dataset
+        if view.view_type in {"Stack", "PET"}:
+            raise HTTPException(409, "Export source slice is no longer available.")
 
         _, cached = self._get_reference_instance_and_cache(series)
         return cached.dataset if cached is not None else None
+
+    @staticmethod
+    def _capture_slab(view: ViewRecord) -> SlabCapture | None:
+        if view.view_type not in {"MPR", "AX", "COR", "SAG"}:
+            return None
+        return describe_slab(ViewerPresentationMixin._resolve_mpr_viewport(view), view.mpr_mip)
 
     @staticmethod
     def _build_secondary_capture_dicom_bytes(view: ViewRecord, image: Image.Image, reference_dataset: Dataset | None) -> bytes:
@@ -40,10 +50,12 @@ class ViewerPresentationMixin:
         dataset.is_little_endian = True
         dataset.is_implicit_VR = False
 
+        reference_dataset = derived_image_reference(reference_dataset)
         if reference_dataset is not None:
             for attribute in (
                 "PatientName",
                 "PatientID",
+                *PATIENT_ID_NAMESPACE,
                 "PatientBirthDate",
                 "PatientSex",
                 "StudyInstanceUID",
@@ -57,7 +69,7 @@ class ViewerPresentationMixin:
             ):
                 value = getattr(reference_dataset, attribute, None)
                 if value not in (None, ""):
-                    setattr(dataset, attribute, value)
+                    setattr(dataset, attribute, deepcopy(value))
 
         dataset.SOPClassUID = SecondaryCaptureImageStorage
         dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
@@ -67,7 +79,10 @@ class ViewerPresentationMixin:
         dataset.InstanceNumber = 1
         dataset.ImageType = ["DERIVED", "SECONDARY", "OTHER"]
         dataset.ConversionType = "WSD"
-        dataset.SeriesDescription = f"Exported {view.view_type}"
+        slab = ViewerPresentationMixin._capture_slab(view)
+        dataset.SeriesDescription = slab.title if slab else f"Exported {view.view_type}"
+        if slab:
+            dataset.DerivationDescription = slab.description
         dataset.ContentDate = now.strftime("%Y%m%d")
         dataset.ContentTime = now.strftime("%H%M%S")
         dataset.InstanceCreationDate = dataset.ContentDate
@@ -237,10 +252,11 @@ class ViewerPresentationMixin:
             point = image_transform.matrix @ np.array([image_x, image_y, 1.0], dtype=np.float64)
             return float(point[0]), float(point[1])
 
-        top_left_x, top_left_y = image_to_canvas(0.0, 0.0)
-        top_right_x, top_right_y = image_to_canvas(float(plane_width), 0.0)
-        bottom_left_x, bottom_left_y = image_to_canvas(0.0, float(plane_height))
-        bottom_right_x, bottom_right_y = image_to_canvas(float(plane_width), float(plane_height))
+        # Bounds include the outer half of the first and last samples.
+        top_left_x, top_left_y = image_to_canvas(-0.5, -0.5)
+        top_right_x, top_right_y = image_to_canvas(plane_width - 0.5, -0.5)
+        bottom_left_x, bottom_left_y = image_to_canvas(-0.5, plane_height - 0.5)
+        bottom_right_x, bottom_right_y = image_to_canvas(plane_width - 0.5, plane_height - 0.5)
         image_left = min(top_left_x, top_right_x, bottom_left_x, bottom_right_x)
         image_top = min(top_left_y, top_right_y, bottom_left_y, bottom_right_y)
         image_right = max(top_left_x, top_right_x, bottom_left_x, bottom_right_x)
@@ -251,8 +267,8 @@ class ViewerPresentationMixin:
         horizontal_position = None
         vertical_position = None
         if not plane_pose.is_oblique:
-            _, horizontal_position = image_to_canvas(0.0, center_image_y)
-            vertical_position, _ = image_to_canvas(center_image_x, 0.0)
+            horizontal_position = center_y
+            vertical_position = center_x
 
         def slab_offset_for_line(line: str) -> tuple[float | None, float | None]:
             if not view.mpr_mip.enabled:
@@ -392,7 +408,8 @@ class ViewerPresentationMixin:
         clamped_index = max(0, min(int(index), len(series.instances) - 1))
         instance = series.instances[clamped_index]
         if not instance.sop_instance_uid:
-            return compat.ViewerService._get_reference_instance_and_cache(series)
+            # A sibling may supply volume metadata, never the requested source plane.
+            raise HTTPException(status_code=400, detail="DICOM instance does not contain SOPInstanceUID")
         return instance, compat.dicom_cache.get_registered(instance)
 
     @staticmethod
@@ -616,12 +633,15 @@ class ViewerPresentationMixin:
         cursor: MprCursorState | None = None,
         show_physical_location: bool = True,
         show_image_index: bool = True,
+        image_index_label: str | None = None,
         physical_position: np.ndarray | None = None,
         physical_normal: np.ndarray | None = None,
         resampled: bool = False,
         voi_lut_active: bool = False,
+        fit_zoom: float | None = None,
     ) -> CornerInfoOverlay:
-        zoom = self._format_number(view.zoom, precision=2, suffix="x")
+        relative_zoom = view.zoom / fit_zoom if fit_zoom else view.zoom
+        zoom = self._format_number(relative_zoom, precision=2 if relative_zoom >= .01 else 4, suffix="x")
         physical_location = None
         if show_physical_location and physical_position is not None:
             physical_location = self._format_plane_physical_location(physical_position, physical_normal)
@@ -637,7 +657,9 @@ class ViewerPresentationMixin:
                 cursor=cursor,
             )
         viewport_location = self._join_non_empty("  ", viewport_label, physical_location)
-        image_index = f"Im: {current_index + 1}/{total_slices}" if show_image_index and total_slices > 0 else None
+        image_index = None
+        if show_image_index and total_slices > 0:
+            image_index = image_index_label or f"Im: {current_index + 1}/{total_slices}"
         window_level = "VOI LUT" if voi_lut_active else self._build_window_label(view.window_width, view.window_center)
         slice_location = self._format_number(getattr(dataset, "SliceLocation", None), precision=2, suffix="mm")
         instance_number = self._safe_text(getattr(dataset, "InstanceNumber", None))
@@ -1050,16 +1072,9 @@ class ViewerPresentationMixin:
 
     @staticmethod
     def _project_world_point_to_plane_image(plane_pose: PlanePose, point_world: np.ndarray) -> tuple[float, float]:
-        delta_world = np.asarray(point_world, dtype=np.float64) - np.asarray(plane_pose.center_world, dtype=np.float64)
-        image_y = (
-            float(np.dot(delta_world, plane_pose.row_world)) / max(float(plane_pose.pixel_spacing_row_mm), 1e-6)
-            + float(plane_pose.output_shape[0]) / 2.0
-        )
-        image_x = (
-            float(np.dot(delta_world, plane_pose.col_world)) / max(float(plane_pose.pixel_spacing_col_mm), 1e-6)
-            + float(plane_pose.output_shape[1]) / 2.0
-        )
-        return image_x, image_y
+        # The bitmap transform consumes sample centers, just like the inverse
+        # mapping used by drawing and dragging. Cell boundaries are separate.
+        return world_point_to_plane_image(plane_pose, point_world)
 
     def _sync_group_from_mpr_cursor(
         self,
@@ -1210,12 +1225,13 @@ class ViewerPresentationMixin:
         return x_vector, y_vector
 
     @staticmethod
-    def _build_view_transform_payload(view: ViewRecord) -> ViewTransformPayload:
+    def _build_view_transform_payload(view: ViewRecord, *, fit_zoom: float | None = None) -> ViewTransformPayload:
         return ViewTransformPayload(
             rotationDegrees=compat.viewport_transformer.normalize_rotation_degrees(view.rotation_degrees),
             horFlip=bool(view.hor_flip),
             verFlip=bool(view.ver_flip),
             zoom=float(compat.viewport_transformer.clamp_zoom(view.zoom)),
+            fitZoom=fit_zoom,
             offsetX=float(view.offset_x),
             offsetY=float(view.offset_y),
         )
@@ -1520,8 +1536,24 @@ class ViewerPresentationMixin:
             return None
         low_text = f"{float(low):.2f}"
         high_text = f"{float(high):.2f}"
-        prefix = "SUV" if display.unit in {FUSION_PET_UNIT_SUV_BW, FUSION_PET_UNIT_SUV_BSA, FUSION_PET_UNIT_SUL} else "PET"
+        # Keep both limits readable on narrow ranges without exposing the
+        # insignificant tails introduced by the WW/WL round trip.
+        if low < high and (
+            float(low_text) >= float(high_text)
+            or (low != 0 and float(low_text) == 0)
+            or (high != 0 and float(high_text) == 0)
+        ):
+            low_text = f"{low:.12g}" if low != 0 else low_text
+            high_text = f"{high:.12g}" if high != 0 else high_text
+            if float(low_text) >= float(high_text):
+                low_text, high_text = str(low), str(high)
+        # Existing viewers recognize SUV: and PET: when replacing a window line.
+        # Keep that cue and retain the normalization even when the units coincide.
+        standardized = display.unit in {FUSION_PET_UNIT_SUV_BW, FUSION_PET_UNIT_SUV_BSA, FUSION_PET_UNIT_SUL}
+        prefix = "SUV" if standardized else "PET"
         unit_label = compat.ViewerService._strip_trailing_unit_detail(display.unit_label)
+        if standardized:
+            unit_label = f"{unit_label} ({display.unit})".strip()
         return f"{prefix}:{low_text}--{high_text}{unit_label}".strip()
 
     @staticmethod
@@ -1661,12 +1693,13 @@ class ViewerPresentationMixin:
         return (cached.pixel_max + cached.pixel_min) / 2.0
 
     @staticmethod
-    def _reset_drag_state(view: ViewRecord) -> None:
+    def _reset_drag_state(view: ViewRecord, *, preserve_window_drag: bool = False) -> None:
         view.drag_origin_zoom = None
         view.drag_origin_offset_x = None
         view.drag_origin_offset_y = None
-        view.drag_origin_window_width = None
-        view.drag_origin_window_center = None
+        if not preserve_window_drag:
+            view.drag_origin_window_width = None
+            view.drag_origin_window_center = None
         view.drag_origin_rotation_quaternion = None
         view.drag_origin_arcball_x = None
         view.drag_origin_arcball_y = None

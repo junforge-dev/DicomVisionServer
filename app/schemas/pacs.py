@@ -11,6 +11,24 @@ DimseQueryModel = Literal["study-root", "patient-root"]
 PacsWadoDownloadJobState = Literal["pending", "running", "succeeded", "failed", "cancelled"]
 
 
+class PacsPatientSelection(BaseModel):
+    """Optional study evidence returned by the PACS. Kept separate from search filters."""
+
+    patient_id: str | None = Field(default=None, alias="patientId")
+    patient_name: str | None = Field(default=None, alias="patientName")
+    patient_id_issuer: str | None = Field(default=None, alias="patientIdIssuer")
+    patient_id_scope: dict[str, list[str]] | None = Field(default=None, alias="patientIdScope")
+
+    model_config = {"populate_by_name": True}
+
+
+class PacsSeriesSelection(PacsPatientSelection):
+    study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
+    series_instance_uid: str = Field(alias="seriesInstanceUid", min_length=1)
+    expected_instance_count: int | None = Field(default=None, alias="expectedInstanceCount", gt=0, strict=True,
+        description="NumberOfSeriesRelatedInstances from the selected PACS row, if known. Counts instances, not frames.")
+
+
 class PacsDicomwebProfile(BaseModel):
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
@@ -19,8 +37,8 @@ class PacsDicomwebProfile(BaseModel):
     wado_path: str = Field(default="/dicom-web", alias="wadoPath")
     auth_type: DicomwebAuthType = Field(default="none", alias="authType")
     username: str | None = None
-    password: str | None = None
-    bearer_token: str | None = Field(default=None, alias="bearerToken")
+    password: str | None = Field(default=None, repr=False)
+    bearer_token: str | None = Field(default=None, alias="bearerToken", repr=False)
     timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0, alias="timeoutSeconds")
     preset: DicomwebProfilePreset = "custom"
 
@@ -76,7 +94,7 @@ class PacsDimseStudyQueryRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsDimseSeriesQueryRequest(BaseModel):
+class PacsDimseSeriesQueryRequest(PacsPatientSelection):
     profile: PacsDimseProfile
     study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
     series_instance_uid: str | None = Field(default=None, alias="seriesInstanceUid")
@@ -89,10 +107,8 @@ class PacsDimseSeriesQueryRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsDimseSeriesDownloadRequest(BaseModel):
+class PacsDimseSeriesDownloadRequest(PacsSeriesSelection):
     profile: PacsDimseProfile
-    study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
-    series_instance_uid: str = Field(alias="seriesInstanceUid", min_length=1)
 
     model_config = {"populate_by_name": True}
 
@@ -113,7 +129,7 @@ class PacsQidoStudyQueryRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsQidoSeriesQueryRequest(BaseModel):
+class PacsQidoSeriesQueryRequest(PacsPatientSelection):
     profile: PacsDicomwebProfile
     study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
     series_instance_uid: str | None = Field(default=None, alias="seriesInstanceUid")
@@ -126,10 +142,8 @@ class PacsQidoSeriesQueryRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsStudyItem(BaseModel):
+class PacsStudyItem(PacsPatientSelection):
     study_instance_uid: str = Field(alias="studyInstanceUid")
-    patient_name: str | None = Field(default=None, alias="patientName")
-    patient_id: str | None = Field(default=None, alias="patientId")
     study_date: str | None = Field(default=None, alias="studyDate")
     study_time: str | None = Field(default=None, alias="studyTime")
     accession_number: str | None = Field(default=None, alias="accessionNumber")
@@ -142,7 +156,7 @@ class PacsStudyItem(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsSeriesItem(BaseModel):
+class PacsSeriesItem(PacsPatientSelection):
     study_instance_uid: str = Field(alias="studyInstanceUid")
     series_instance_uid: str = Field(alias="seriesInstanceUid")
     series_number: str | None = Field(default=None, alias="seriesNumber")
@@ -167,10 +181,8 @@ class PacsQidoSeriesQueryResponse(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsSeriesPreviewRequest(BaseModel):
+class PacsSeriesPreviewRequest(PacsSeriesSelection):
     profile: PacsDicomwebProfile
-    study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
-    series_instance_uid: str = Field(alias="seriesInstanceUid", min_length=1)
     thumbnail: bool = True
 
     model_config = {"populate_by_name": True}
@@ -194,15 +206,17 @@ class PacsSeriesPreviewResponse(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class PacsWadoSeriesDownloadRequest(BaseModel):
+class PacsWadoSeriesDownloadRequest(PacsSeriesSelection):
     profile: PacsDicomwebProfile
-    study_instance_uid: str = Field(alias="studyInstanceUid", min_length=1)
-    series_instance_uid: str = Field(alias="seriesInstanceUid", min_length=1)
 
     model_config = {"populate_by_name": True}
 
 
 class PacsWadoSeriesDownloadJobStatusResponse(LoadFolderResponse):
+    study_instance_uid: str | None = Field(default=None, alias="studyInstanceUid", exclude_if=lambda v: v is None,
+        description="Validated source study, present only after a successful import.")
+    series_instance_uid: str | None = Field(default=None, alias="seriesInstanceUid", exclude_if=lambda v: v is None,
+        description="Validated source series, even when seriesId identifies an image targeted by an attached GSPS.")
     job_id: str = Field(alias="jobId")
     status: PacsWadoDownloadJobState
     status_url: str = Field(alias="statusUrl")

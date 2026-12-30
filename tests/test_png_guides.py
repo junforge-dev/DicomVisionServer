@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 from app.schemas.slice import SliceRequest
+from app.schemas.view import PngGuides
 from app.services.slice_service import request_slice
 from app.services.viewer_service import viewer_service
 from tests.test_export_frame_token import post, publish, render, view
@@ -58,6 +59,49 @@ def check_layout(image):
     expected[96:98, 32:160] = True
     expected[88:96, 32] = True
     np.testing.assert_array_equal(marks, expected)
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+@pytest.mark.parametrize("color,outline", [
+    ("#ffffff", (0, 0, 0)), ("#000000", (255, 255, 255)),
+    ("#f8fafc", (0, 0, 0)), ("#224466", (255, 255, 255)),
+])
+def test_ruler_keeps_contrast_over_matching_pixels_without_covering_marks(mode, color, outline):
+    # Two touching strokes and two clipped image edges. A late outline
+    # must not cut a hole into the baseline that was drawn first.
+    rulers = PngGuides.model_validate({
+        "scale": {"label": label("20 mm", x=.5, y=.25, fontSize=11 / 128, color=color),
+                  "marks": [mark(x=0, y=126 / 128, height=2 / 128, color=color),
+                            mark(x=.25, y=116 / 128, width=2 / 256, height=12 / 128, color=color)]}
+    })
+    with Image.new(mode, SIZE, color) as source, viewer_service._draw_png_guides(source, rulers) as image:
+        assert source.mode == image.mode == mode
+        assert image.getpixel((64, 127)) == source.getpixel((64, 127))
+        # Compare all lower rows against the original and a one-pixel halo.
+        expected = np.asarray(source).copy()
+        expected[125:128, 0:129, :3] = outline
+        expected[115:128, 63:67, :3] = outline
+        expected[126:128, :128] = np.asarray(source)[126:128, :128]
+        expected[116:128, 64:66] = np.asarray(source)[116:128, 64:66]
+        np.testing.assert_array_equal(np.asarray(image)[64:], expected[64:])
+        assert source.getpixel((63, 116))[:3] == tuple(bytes.fromhex(color[1:]))
+
+
+def test_scale_contrast_is_bounded_and_follows_asset_pixel_density():
+    def render(font_size):
+        guides = PngGuides.model_validate({
+            "scale": {"label": label("1", x=.5, y=.125, fontSize=font_size, color="#ff0000"),
+                      "marks": [mark(color="#ffffff")]}
+        })
+        with Image.new("RGB", SIZE, "#333333") as image, viewer_service._draw_png_guides(image, guides) as drawn:
+            return np.asarray(drawn)[85:110].copy()
+
+    for size, radius in [(11, 1), (22, 2), (33, 3), (99, 6)]:
+        data = render(size / 128)
+        expected = np.full_like(data, 51)
+        expected[11-radius:13+radius, 32-radius:160+radius] = 0
+        expected[11:13, 32:160] = 255
+        np.testing.assert_array_equal(data, expected)
 
 
 def test_frozen_labels_calibrated_marks_and_ack_before_resize(view, frozen):

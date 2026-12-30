@@ -2,8 +2,14 @@ from __future__ import annotations
 
 """MPR rendering, segmentation, VOI, and geometry."""
 
+from weakref import ref
+
+from app.services.display_content import pixel_content_token
 from app.services.render_layers.base_image_layer import BaseImageLayer
 from app.services.mr_display import finite_pixel_range
+from app.services.mpr_intensity import pet_intensity, require_threshold_domain, source_intensity, supports_hu_interval
+from app.services.series_references import has_volume_reference
+from app.services.selection_samples import selection_blocks, selection_bounds, threshold_mask
 from app.services.viewer.shared import *  # noqa: F403
 
 
@@ -79,6 +85,7 @@ class ViewerMprMixin:
             volume,
             target_viewport,
             output_shape=preview_plane_shape,
+            **({"ignore_invalid": True} if pet_display is not None else {}),
             interpolation_order=0 if use_fast_pixel_path and not fast_preview_full_resolution else 1,
         )
         reslice_ms = (perf_counter() - reslice_started_at) * 1000.0
@@ -139,10 +146,12 @@ class ViewerMprMixin:
                 "mpr-model-rotate-preview",
             }
         )
-        reference_instance, reference_cached = (
-            (None, None)
-            if use_fast_pixel_path
-            else self._get_reference_instance_and_cache(series)
+        # Preview metadata can be omitted, but pixel polarity and source VOI
+        # are still needed before the next settled frame is presented.
+        reference_instance, reference_cached = self._get_reference_instance_and_cache(series)
+        fit_zoom = self._fitted_plane_zoom(
+            view, full_plane_width, full_plane_height, pixel_aspect_x, pixel_aspect_y,
+            pet_margin=pet_display is not None,
         )
         slice_corner_info = (
             None
@@ -154,6 +163,7 @@ class ViewerMprMixin:
                 current_index=current,
                 total_slices=total,
                 viewport_label=self._build_mpr_viewport_label(target_viewport, plane_state),
+                fit_zoom=fit_zoom,
                 plane_state=plane_state,
                 plane_pose=target_plane_pose,
                 cursor=payload_pose_context.cursor,
@@ -172,10 +182,11 @@ class ViewerMprMixin:
             "mpr-zoom-preview",
             "mpr-model-rotate-preview",
         }
-        visible_measurements = self._build_visible_measurements(view) if include_mpr_measurement_payloads else []
-        visible_annotations = self._build_visible_annotations(view) if include_mpr_measurement_payloads else []
+        visible_measurements = self._build_visible_measurements(view, series) if include_mpr_measurement_payloads else []
+        visible_annotations = self._build_visible_annotations(view, series) if include_mpr_measurement_payloads else []
         context = RenderContext(
             view=render_plan.render_view,
+            is_pet=pet_display is not None,
             source_pixels=plane_pixels,
             pixel_min=plane_min,
             pixel_max=plane_max,
@@ -246,6 +257,9 @@ class ViewerMprMixin:
                 for region in mpr_segmentation_overlay.regions
             )
         )
+        # The fallback draws on a new image only when the display needs dots.
+        # The sample limit must not determine what goes into PNG or SC.
+        base_image = image
         if (
             include_mpr_segmentation_overlay
             and not is_mpr_model_rotate_preview
@@ -272,6 +286,9 @@ class ViewerMprMixin:
             image_format,
             fast_preview=use_fast_pixel_path and not fast_preview_full_resolution,
         )
+        export_base = None
+        if not fast_preview and metadata_mode == "full" and image is not base_image:
+            export_base = self._encode_image(base_image, image_format)
         encode_ms = (perf_counter() - encode_started_at) * 1000.0
         logger.debug(
             "mpr render timing view_id=%s viewport=%s fast_preview=%s source_shape=%s full_shape=%s volume_ms=%.1f reslice_ms=%.1f metadata_ms=%.1f image_ms=%.1f encode_ms=%.1f total_ms=%.1f",
@@ -299,7 +316,7 @@ class ViewerMprMixin:
             mask_reason = mask_reason or 'patient-geometry-unavailable'
 
         mpr_revision = self._get_mpr_revision(view.view_group)
-        frame_id, data_version = self._build_remote_frame_identity(view, series)
+        frame_id, data_version = self._build_remote_frame_identity(view, series, fast_preview=fast_preview)
         return RenderedImageResult(
             meta=ViewImageResponse(
                 slice_info=SliceInfo(current=current, total=total),
@@ -307,6 +324,12 @@ class ViewerMprMixin:
                 imageFormat=image_format,
                 viewId=view.view_id,
                 frameId=frame_id,
+                supportsFrameCheck=not fast_preview,
+                supportsSourceGeometryExport=(
+                    not fast_preview and not view.mpr_mip.enabled and reference_instance is not None
+                    and has_volume_reference(series, getattr(reference_instance, "frame_of_reference_uid", None))
+                    and self._get_series_patient_transform(series) is not None
+                ),
                 dataVersion=data_version,
                 maskPlane=mask_ref,
                 maskPlaneUnavailable=mask_reason,
@@ -320,6 +343,7 @@ class ViewerMprMixin:
                         window_width=view.window_width,
                         window_center=view.window_center,
                         pseudocolor_preset=view.pseudocolor_preset,
+                        standalone_view_type=view.view_type,
                         control_window_max=(
                             view.view_group.pet_control_window_max
                             if view.view_group is not None
@@ -356,7 +380,7 @@ class ViewerMprMixin:
                     canvas_width=view.width or 0,
                     canvas_height=view.height or 0,
                 ),
-                transform=self._build_view_transform_payload(view),
+                transform=self._build_view_transform_payload(view, fit_zoom=fit_zoom),
                 orientation=None if not include_static_preview_metadata else self._serialize_orientation_overlay(
                     self._build_mpr_orientation_overlay(
                         view,
@@ -367,6 +391,7 @@ class ViewerMprMixin:
                 ),
             ),
             image_bytes=image_bytes,
+            mpr_export_base=export_base,
         )
 
     def _render_fast_mpr_preview(self, context: RenderContext, *, order: int = 0) -> Image.Image:
@@ -412,28 +437,37 @@ class ViewerMprMixin:
         order: int,
         scalar_padding: float,
     ) -> np.ndarray:
+        dtype = BaseImageLayer.scalar_dtype(context, order)
         cache_key = self._build_fast_base_pixels_cache_key(
             context,
             order=order,
             scalar_padding=scalar_padding,
-        )
-        cached = self._fast_base_pixels_cache.get(cache_key)
-        if cached is not None:
-            self._fast_base_pixels_cache.move_to_end(cache_key)
-            return cached
+        ) + (dtype,)
+        with self._cache_index_lock:
+            cached = self._fast_base_pixels_cache.get(cache_key)
+            if cached is not None:
+                self._fast_base_pixels_cache.move_to_end(cache_key)
+                return cached
 
         base_pixels = compat.viewport_transformer.apply_affine_array(
-            np.asarray(context.source_pixels, dtype=np.float32),
+            context.source_pixels,
             context.view.width or 0,
             context.view.height or 0,
             context.image_transform,
             order=order,
             cval=scalar_padding,
+            scalar_dtype=dtype,
+            require_nearest=context.is_pet,
         )
-        self._fast_base_pixels_cache[cache_key] = base_pixels
-        self._fast_base_pixels_cache.move_to_end(cache_key)
-        while len(self._fast_base_pixels_cache) > FAST_BASE_PIXELS_CACHE_MAX_ITEMS:
-            self._fast_base_pixels_cache.popitem(last=False)
+        if base_pixels.nbytes <= FAST_BASE_PIXELS_CACHE_MAX_BYTES:
+            with self._cache_index_lock:
+                cache = self._fast_base_pixels_cache
+                cache[cache_key] = base_pixels
+                cache.move_to_end(cache_key)
+                size = sum(plane.nbytes for plane in cache.values())
+                while len(cache) > FAST_BASE_PIXELS_CACHE_MAX_ITEMS or size > FAST_BASE_PIXELS_CACHE_MAX_BYTES:
+                    _, removed = cache.popitem(last=False)
+                    size -= removed.nbytes
         return base_pixels
 
     @staticmethod
@@ -444,9 +478,10 @@ class ViewerMprMixin:
         scalar_padding: float,
     ) -> tuple[object, ...]:
         return (
-            id(context.source_pixels),
-            tuple(context.source_pixels.shape),
-            str(context.source_pixels.dtype),
+            context.view.workspace_id,
+            context.view.series_id,
+            pixel_content_token(context.source_pixels),
+            context.is_pet,
             int(context.view.width or 0),
             int(context.view.height or 0),
             int(order),
@@ -742,6 +777,7 @@ class ViewerMprMixin:
                 sampleCount=int(stats.sample_count),
                 effectiveThresholdHu=stats.effective_threshold_hu,
                 effectiveThresholdValue=stats.effective_threshold_value,
+                effectiveUpperThreshold=stats.effective_upper_threshold,
                 intensityContext=serialize_context(stats.intensity_context),
                 uptakePeak=stats.uptake_peak,
                 uptakePeakReason=stats.uptake_peak_reason,
@@ -758,6 +794,7 @@ class ViewerMprMixin:
                 label=str(region.label or ""),
                 thresholdValue=float(region.threshold_value),
                 thresholdHu=float(region.threshold_value),
+                **({"upperThreshold": region.upper_threshold} if region.upper_threshold is not None else {}),
                 thresholdMode=str(region.threshold_mode or "absolute"),
                 thresholdPercentMax=float(region.threshold_percent_max),
                 thresholdPercentile=float(region.threshold_percentile),
@@ -815,6 +852,8 @@ class ViewerMprMixin:
         legacy_voi_sphere = selected_voi_sphere or (voi_spheres[0] if voi_spheres else None)
         return MprSegmentationConfig(
             enabled=bool(state.enabled),
+            supportsDataVersionCheck=True,
+            supportsUpperThreshold=True if supports_hu_interval(state.intensity_context) else None,
             clientRevision=max(0, int(state.client_revision)),
             selectedRegionId=state.selected_region_id,
             selectedVoi=bool(selected_voi_id),
@@ -851,29 +890,61 @@ class ViewerMprMixin:
             return False
         if payload.mpr_segmentation_config is None:
             return False
+        group = view.view_group
+        previous = group.mpr_segmentation
+        original_sampling = group.mpr_sampling_revision
+        source_revision = view.source_revision
+        original_unit = group.pet_unit
         if payload.coordinate_space == "patient-lps":
             sampling_revision = payload.expected_mpr_sampling_revision
             stale = (
-                sampling_revision != view.view_group.mpr_sampling_revision
+                sampling_revision != original_sampling
                 if sampling_revision is not None
-                else payload.expected_mpr_revision is None or payload.expected_mpr_revision != self._get_mpr_revision(view.view_group)
+                else payload.expected_mpr_revision is None or payload.expected_mpr_revision != self._get_mpr_revision(group)
             )
             if stale:
                 raise HTTPException(status_code=409, detail="Segmentation edit uses stale sampling geometry")
+        current = previous.intensity_context
+        bounded = payload.mpr_segmentation_config.has_hu_interval
+        # Registry-created views start at revision zero. Detached, legacy
+        # preparations can still be initialized before registration.
+        require_owner = bounded or source_revision is not None
+        if require_owner and series is None:
+            series = compat.series_registry.get(view.series_id, workspace_id=view.workspace_id)
+        if series is not None:
+            if group.mpr_cursor is None or bounded:
+                current = source_intensity(self, series, original_unit)
+            require_threshold_domain(payload.mpr_segmentation_config, current)
         previous_regions = {
             str(region.id): region
-            for region in view.view_group.mpr_segmentation.threshold_regions
+            for region in previous.threshold_regions
         }
         next_state = self._normalize_mpr_segmentation_state(payload.mpr_segmentation_config)
+        if series is not None:
+            next_state.intensity_context = current
+            if current.modality == "PT" and next_state.voi_box is None:
+                next_state.legacy_enabled = False
         if payload.coordinate_space != "patient-lps":
             self._normalize_changed_mpr_segmentation_regions_to_model_space(
                 next_state,
                 previous_regions,
-                view.view_group,
+                group,
             )
+        next_state.edit_in_progress = payload.action_type in (DRAG_ACTION_START, DRAG_ACTION_MOVE)
         if refresh_stats:
             self._refresh_mpr_segmentation_stats_for_view(view, next_state, series=series)
-        view.view_group.mpr_segmentation = next_state
+        # Never hold the publication locks during voxel traversal. Every
+        # selection, including a sphere or a clear, replaces the shared state.
+        with compat.series_registry.publication_guard(), compat.view_registry.publication_guard():
+            replaced = require_owner and (
+                compat.series_registry.get(view.series_id, workspace_id=view.workspace_id) is not series
+                or compat.view_registry.get(view.view_id, workspace_id=view.workspace_id) is not view
+            )
+            if (replaced or view.source_revision != source_revision or view.view_group is not group
+                    or group.mpr_segmentation is not previous or group.pet_unit != original_unit
+                    or group.mpr_sampling_revision != original_sampling):
+                raise HTTPException(409, "Segmentation edit uses stale sampling geometry")
+            group.mpr_segmentation = next_state
         return True
 
     @classmethod
@@ -997,25 +1068,30 @@ class ViewerMprMixin:
         box = cls._normalize_mpr_threshold_region_box(getattr(region, "box", None))
         if box is None:
             return None
+        # A response carries both spellings. A legacy client can edit just one
+        # of them. Explicit fields for the selected mode take precedence over
+        # stale aliases, but a schema default must not override the only input.
+        raw_mode = str(getattr(region, "threshold_mode", "absolute")).strip().lower()
+        mode = cls._normalize_mpr_threshold_mode(raw_mode)
+        supplied = getattr(region, "model_fields_set", None)
+        value = getattr(region, "threshold_value", None)
+        hu = getattr(region, "threshold_hu", None)
+        if value is None or (raw_mode == "hu" and hu is not None
+                             and (supplied is None or "threshold_hu" in supplied)):
+            value = hu
+        percent = getattr(region, "threshold_percent_max", None)
+        percentile = getattr(region, "threshold_percentile", None)
+        if percent is None or (mode == "percentile" and percentile is not None
+                               and (supplied is None or "threshold_percentile" in supplied)):
+            percent = percentile
         return MprThresholdRegionState(
             id=region_id,
             enabled=bool(getattr(region, "enabled", True)),
             label=str(getattr(region, "label", "") or ""),
-            threshold_value=cls._finite_float_or_default(
-                getattr(region, "threshold_value", None)
-                if getattr(region, "threshold_value", None) is not None
-                else getattr(region, "threshold_hu", 300.0),
-                300.0,
-            ),
-            threshold_mode=cls._normalize_mpr_threshold_mode(getattr(region, "threshold_mode", "absolute")),
-            threshold_percent_max=cls._clamp_float(
-                getattr(region, "threshold_percent_max", None)
-                if getattr(region, "threshold_percent_max", None) is not None
-                else getattr(region, "threshold_percentile", 80.0),
-                0.0,
-                100.0,
-                80.0,
-            ),
+            threshold_value=cls._finite_float_or_default(value, 300.0),
+            upper_threshold=region.upper_threshold,
+            threshold_mode=mode,
+            threshold_percent_max=cls._clamp_float(percent, 0.0, 100.0, 80.0),
             component_mode=(
                 "hotspotConnected"
                 if str(getattr(region, "component_mode", "hotspotConnected")) == "hotspotConnected"
@@ -1023,7 +1099,11 @@ class ViewerMprMixin:
             ),
             color=cls._normalize_mpr_segmentation_color(getattr(region, "color", "#ff4df8"), fallback="#ff4df8"),
             box=box,
-            stats=cls._normalize_mpr_threshold_region_stats(getattr(region, "stats", None)),
+            # Client statistics can describe an older interval. Until the
+            # final edit is measured do not publish them as this selection.
+            stats=(None if region.upper_threshold is not None
+                   or getattr(region.stats, "effective_upper_threshold", None) is not None
+                   else cls._normalize_mpr_threshold_region_stats(region.stats)),
         )
 
     @classmethod
@@ -1298,8 +1378,14 @@ class ViewerMprMixin:
         state: MprSegmentationState,
         *,
         series: SeriesRecord | None = None,
+        pet_display: FusionPetDisplayVolume | None = None,
     ) -> None:
+        state.statistics_confirmed = False
         if not state.threshold_regions and not self._get_mpr_voi_spheres(state):
+            if pet_display is not None:
+                state.intensity_context = pet_intensity(pet_display.unit, pet_display.unit_label, pet_display.context)
+            elif series is not None and self._is_pet_series(series):
+                state.intensity_context = source_intensity(self, series, view.view_group.pet_unit)
             return
         try:
             series_record = series if series is not None else compat.series_registry.get(view.series_id)
@@ -1313,17 +1399,11 @@ class ViewerMprMixin:
                     if view.view_group is not None
                     else view.pet_unit
                 )
-                pet_display = self._build_fusion_pet_display_volume(series_record, volume, requested_unit)
+                if pet_display is None:
+                    pet_display = self._build_fusion_pet_display_volume(series_record, volume, requested_unit)
                 volume = pet_display.volume
                 context = pet_display.context
-                state.intensity_context = MprIntensityContextState(
-                    modality="PT",
-                    value_type=pet_display.unit,
-                    unit=pet_display.unit,
-                    label=pet_display.unit_label,
-                    quantitative=bool(context.quantitative) if context is not None else False,
-                    warnings=tuple(context.warnings) if context is not None else (),
-                )
+                state.intensity_context = pet_intensity(pet_display.unit, pet_display.unit_label, context)
                 is_fdg = bool(context.is_fdg) if context is not None else False
             else:
                 state.intensity_context = MprIntensityContextState()
@@ -1359,10 +1439,9 @@ class ViewerMprMixin:
                     mtv_cm3=0.0 if state.intensity_context.modality == "PT" else None,
                 )
             logger.warning(
-                "failed to refresh MPR segmentation stats view_id=%s: %s",
+                "failed to refresh MPR segmentation stats view_id=%s error_type=%s",
                 view.view_id,
-                message,
-                exc_info=True,
+                type(exc).__name__,
             )
 
     @classmethod
@@ -1375,6 +1454,7 @@ class ViewerMprMixin:
         intensity_context: MprIntensityContextState | None = None,
         is_fdg: bool = False,
     ) -> None:
+        state.statistics_confirmed = False
         context = intensity_context or state.intensity_context
         cls._refresh_mpr_segmentation_region_stats(
             state,
@@ -1389,6 +1469,7 @@ class ViewerMprMixin:
                 if not sphere.enabled
                 else cls._compute_mpr_voi_sphere_stats(volume, geometry, sphere, intensity_context=context)
             )
+        state.statistics_confirmed = not state.edit_in_progress
 
     @classmethod
     def _refresh_mpr_segmentation_region_stats(
@@ -1405,7 +1486,9 @@ class ViewerMprMixin:
         context = intensity_context or state.intensity_context
         for region in state.threshold_regions:
             region.stats = (
-                cls._empty_mpr_threshold_region_stats(intensity_context=context)
+                cls._empty_mpr_threshold_region_stats(
+                    intensity_context=context, upper_threshold=region.upper_threshold,
+                )
                 if not region.enabled
                 else cls._compute_mpr_threshold_region_stats(
                     volume,
@@ -1422,6 +1505,7 @@ class ViewerMprMixin:
         effective_threshold_hu: float | None = None,
         *,
         intensity_context: MprIntensityContextState | None = None,
+        upper_threshold: float | None = None,
         uptake_peak_reason: str | None = None,
     ) -> MprThresholdRegionStatsState:
         return MprThresholdRegionStatsState(
@@ -1434,6 +1518,7 @@ class ViewerMprMixin:
             volume_cm3=0.0,
             sample_count=0,
             effective_threshold_value=effective_threshold_hu,
+            effective_upper_threshold=upper_threshold,
             intensity_context=deepcopy(intensity_context or MprIntensityContextState()),
             uptake_peak_reason=uptake_peak_reason,
             mtv_cm3=0.0 if (intensity_context and intensity_context.modality == "PT") else None,
@@ -1493,42 +1578,16 @@ class ViewerMprMixin:
         empty_stats = cls._empty_mpr_threshold_region_stats(
             threshold_hu,
             intensity_context=context,
+            upper_threshold=region.upper_threshold,
         )
         voxels = np.asarray(volume)
         if voxels.ndim != 3 or any(int(size) <= 0 for size in voxels.shape[:3]):
             return empty_stats
 
-        box = region.box
-        center = np.asarray(box.center_world, dtype=np.float64)
-        row = np.asarray(box.row_world, dtype=np.float64)
-        col = np.asarray(box.col_world, dtype=np.float64)
-        normal = np.asarray(box.normal_world, dtype=np.float64)
-        half_row = row * (float(box.height_mm) / 2.0)
-        half_col = col * (float(box.width_mm) / 2.0)
-        half_normal = normal * (float(box.depth_mm) / 2.0)
-        corners_world = np.asarray(
-            [
-                center + row_sign * half_row + col_sign * half_col + normal_sign * half_normal
-                for row_sign in (-1.0, 1.0)
-                for col_sign in (-1.0, 1.0)
-                for normal_sign in (-1.0, 1.0)
-            ],
-            dtype=np.float64,
-        )
-        try:
-            corners_ijk = np.asarray([world_to_ijk_point(geometry, corner) for corner in corners_world], dtype=np.float64)
-        except (TypeError, ValueError):
+        bounds = selection_bounds(geometry, voxels.shape, region.box)
+        if bounds is None:
             return empty_stats
-        if corners_ijk.shape != (8, 3) or not np.all(np.isfinite(corners_ijk)):
-            return empty_stats
-
-        shape = np.asarray(voxels.shape[:3], dtype=np.int64)
-        min_index = np.maximum(0, np.floor(np.min(corners_ijk, axis=0) - 1.0).astype(np.int64))
-        max_index = np.minimum(shape - 1, np.ceil(np.max(corners_ijk, axis=0) + 1.0).astype(np.int64))
-        if bool(np.any(min_index > max_index)):
-            return empty_stats
-
-        affine = np.asarray(geometry.ijk_to_world, dtype=np.float64)
+        min_index, max_index = bounds
         voxel_volume_mm3 = cls._get_geometry_voxel_volume_mm3(geometry)
         if context.modality == "PT":
             return cls._compute_pet_connected_threshold_region_stats(
@@ -1549,48 +1608,12 @@ class ViewerMprMixin:
         hu_min: float | None = None
         hu_max: float | None = None
         inside_value_blocks: list[np.ndarray] = []
-        block_depth = 16
-        i_start = int(min_index[0])
-        i_stop = int(max_index[0])
-        j_start = int(min_index[1])
-        j_stop = int(max_index[1])
-        k_start = int(min_index[2])
-        k_stop = int(max_index[2])
-
-        for block_i_start in range(i_start, i_stop + 1, block_depth):
-            block_i_stop = min(i_stop, block_i_start + block_depth - 1)
-            block = np.asarray(
-                voxels[block_i_start : block_i_stop + 1, j_start : j_stop + 1, k_start : k_stop + 1],
-                dtype=np.float64,
-            )
-            if block.size == 0:
-                continue
-            indices = np.indices(block.shape, dtype=np.float64)
-            ii = indices[0] + float(block_i_start)
-            jj = indices[1] + float(j_start)
-            kk = indices[2] + float(k_start)
-            world_x = affine[0, 0] * ii + affine[0, 1] * jj + affine[0, 2] * kk + affine[0, 3]
-            world_y = affine[1, 0] * ii + affine[1, 1] * jj + affine[1, 2] * kk + affine[1, 3]
-            world_z = affine[2, 0] * ii + affine[2, 1] * jj + affine[2, 2] * kk + affine[2, 3]
-            delta_x = world_x - center[0]
-            delta_y = world_y - center[1]
-            delta_z = world_z - center[2]
-            row_distance = delta_x * row[0] + delta_y * row[1] + delta_z * row[2]
-            col_distance = delta_x * col[0] + delta_y * col[1] + delta_z * col[2]
-            normal_distance = delta_x * normal[0] + delta_y * normal[1] + delta_z * normal[2]
-            inside_box = (
-                (np.abs(row_distance) <= float(box.height_mm) / 2.0 + 1e-6)
-                & (np.abs(col_distance) <= float(box.width_mm) / 2.0 + 1e-6)
-                & (np.abs(normal_distance) <= float(box.depth_mm) / 2.0 + 1e-6)
-            )
-            finite_inside = inside_box & np.isfinite(block)
-            if not bool(np.any(finite_inside)):
-                continue
+        for _, block, finite_inside in selection_blocks(voxels, geometry, region.box, bounds):
             inside_values = block[finite_inside]
             if threshold_mode in {"percentile", "percentMax"}:
                 inside_value_blocks.append(np.asarray(inside_values, dtype=np.float64))
                 continue
-            values = inside_values[inside_values > threshold_hu]
+            values = inside_values[threshold_mask(inside_values, threshold_hu, region.upper_threshold)]
             if values.size <= 0:
                 continue
             count = int(values.size)
@@ -1632,6 +1655,7 @@ class ViewerMprMixin:
             return cls._empty_mpr_threshold_region_stats(
                 effective_threshold_hu,
                 intensity_context=context,
+                upper_threshold=region.upper_threshold,
             )
         hu_mean = value_sum / float(sample_count)
         variance = max(0.0, value_sum_sq / float(sample_count) - hu_mean * hu_mean)
@@ -1645,6 +1669,7 @@ class ViewerMprMixin:
             volume_cm3=volume_cm3,
             sample_count=sample_count,
             effective_threshold_value=effective_threshold_hu,
+            effective_upper_threshold=region.upper_threshold,
             intensity_context=deepcopy(context),
             mtv_cm3=volume_cm3 if context.modality == "PT" else None,
         )
@@ -2002,69 +2027,16 @@ class ViewerMprMixin:
         if voxels.ndim != 3 or any(int(size) <= 0 for size in voxels.shape[:3]):
             return empty_stats
 
-        center = np.asarray(sphere.center_world, dtype=np.float64)
-        radius_mm = max(1e-6, float(sphere.radius_mm))
-        corners_world = np.asarray(
-            [
-                center + np.asarray((x_sign * radius_mm, y_sign * radius_mm, z_sign * radius_mm), dtype=np.float64)
-                for x_sign in (-1.0, 1.0)
-                for y_sign in (-1.0, 1.0)
-                for z_sign in (-1.0, 1.0)
-            ],
-            dtype=np.float64,
-        )
-        try:
-            corners_ijk = np.asarray([world_to_ijk_point(geometry, corner) for corner in corners_world], dtype=np.float64)
-        except (TypeError, ValueError):
+        bounds = selection_bounds(geometry, voxels.shape, sphere)
+        if bounds is None:
             return empty_stats
-        if corners_ijk.shape != (8, 3) or not np.all(np.isfinite(corners_ijk)):
-            return empty_stats
-
-        shape = np.asarray(voxels.shape[:3], dtype=np.int64)
-        min_index = np.maximum(0, np.floor(np.min(corners_ijk, axis=0) - 1.0).astype(np.int64))
-        max_index = np.minimum(shape - 1, np.ceil(np.max(corners_ijk, axis=0) + 1.0).astype(np.int64))
-        if bool(np.any(min_index > max_index)):
-            return empty_stats
-
-        affine = np.asarray(geometry.ijk_to_world, dtype=np.float64)
         voxel_volume_mm3 = cls._get_geometry_voxel_volume_mm3(geometry)
         sample_count = 0
         value_sum = 0.0
         value_sum_sq = 0.0
         hu_min: float | None = None
         hu_max: float | None = None
-        radius_sq = radius_mm * radius_mm
-        block_depth = 16
-        i_start = int(min_index[0])
-        i_stop = int(max_index[0])
-        j_start = int(min_index[1])
-        j_stop = int(max_index[1])
-        k_start = int(min_index[2])
-        k_stop = int(max_index[2])
-
-        for block_i_start in range(i_start, i_stop + 1, block_depth):
-            block_i_stop = min(i_stop, block_i_start + block_depth - 1)
-            block = np.asarray(
-                voxels[block_i_start : block_i_stop + 1, j_start : j_stop + 1, k_start : k_stop + 1],
-                dtype=np.float64,
-            )
-            if block.size == 0:
-                continue
-            indices = np.indices(block.shape, dtype=np.float64)
-            ii = indices[0] + float(block_i_start)
-            jj = indices[1] + float(j_start)
-            kk = indices[2] + float(k_start)
-            world_x = affine[0, 0] * ii + affine[0, 1] * jj + affine[0, 2] * kk + affine[0, 3]
-            world_y = affine[1, 0] * ii + affine[1, 1] * jj + affine[1, 2] * kk + affine[1, 3]
-            world_z = affine[2, 0] * ii + affine[2, 1] * jj + affine[2, 2] * kk + affine[2, 3]
-            distance_sq = (
-                (world_x - center[0]) * (world_x - center[0])
-                + (world_y - center[1]) * (world_y - center[1])
-                + (world_z - center[2]) * (world_z - center[2])
-            )
-            finite_inside = (distance_sq <= radius_sq + 1e-6) & np.isfinite(block)
-            if not bool(np.any(finite_inside)):
-                continue
+        for _, block, finite_inside in selection_blocks(voxels, geometry, sphere, bounds):
             values = block[finite_inside]
             count = int(values.size)
             sample_count += count
@@ -2663,7 +2635,7 @@ class ViewerMprMixin:
         if state.threshold_regions and plane_pose is not None:
             masks: list[MprThresholdPlaneMask] = []
             plane_grid = cls._build_mpr_threshold_plane_grid(plane_pose, pixels.shape[:2])
-            threshold_masks: dict[float, np.ndarray] = {}
+            threshold_masks: dict[tuple[float, float | None], np.ndarray] = {}
             for region in state.threshold_regions:
                 if not region.enabled:
                     continue
@@ -2697,11 +2669,12 @@ class ViewerMprMixin:
                         )
                     continue
                 threshold_hu = cls._get_mpr_threshold_region_effective_threshold_hu(region)
-                threshold_mask = threshold_masks.get(threshold_hu)
-                if threshold_mask is None:
-                    threshold_mask = pixels > threshold_hu
-                    threshold_masks[threshold_hu] = threshold_mask
-                mask = threshold_mask & region_mask
+                limits = (threshold_hu, region.upper_threshold)
+                selected = threshold_masks.get(limits)
+                if selected is None:
+                    selected = threshold_mask(pixels, *limits)
+                    threshold_masks[limits] = selected
+                mask = selected & region_mask
                 if bool(np.any(mask)):
                     masks.append(MprThresholdPlaneMask(region_id=str(region.id), mask=mask, color=region.color))
             return masks
@@ -3267,6 +3240,11 @@ class ViewerMprMixin:
         ignore_invalid: bool = False,
     ) -> tuple[np.ndarray, int, int]:
         target_viewport = viewport_key or self._resolve_mpr_viewport(view)
+        mip_config = self._build_reslice_mip_config(view.mpr_mip, target_viewport)
+        # Only actual in-volume samples contribute to a slab. Repeating a
+        # boundary voxel or propagating a padded sample would disagree with
+        # numeric slices, hover and ROI statistics for the same projection.
+        ignore_invalid = ignore_invalid or (mip_config.enabled and mip_config.thickness > 0)
         full_plane_shape = self._get_mpr_plane_shape(volume.shape, target_viewport)
         effective_output_shape = tuple(int(value) for value in output_shape) if output_shape is not None else full_plane_shape
         cache_key = self._get_mpr_plane_cache_key(
@@ -3277,13 +3255,16 @@ class ViewerMprMixin:
         )
         if ignore_invalid:
             cache_key += ("valid-samples",)
-        cached_plane = self._mpr_plane_cache.get(cache_key)
-        if cached_plane is not None:
-            self._mpr_plane_cache.move_to_end(cache_key)
-            plane_pixels, current, total = cached_plane
-            if target_viewport == MPR_VIEWPORT_AXIAL:
-                view.current_index = current
-            return plane_pixels, current, total
+        # The workspace, view and DICOM UIDs may all survive a replacement.
+        # Match the exact sampled volume without keeping evicted volumes alive.
+        with self._cache_index_lock:
+            cached_plane = self._mpr_plane_cache.get(cache_key)
+            if cached_plane is not None and cached_plane[0]() is volume:
+                self._mpr_plane_cache.move_to_end(cache_key)
+                _, plane_pixels, current, total = cached_plane
+                if target_viewport == MPR_VIEWPORT_AXIAL:
+                    view.current_index = current
+                return plane_pixels, current, total
 
         try:
             series = compat.series_registry.get(view.series_id)
@@ -3313,7 +3294,6 @@ class ViewerMprMixin:
             geometry,
             pivot_world=cursor.center_world,
         )
-        mip_config = self._build_reslice_mip_config(view.mpr_mip, target_viewport)
         if output_shape is not None and mip_config.enabled:
             mip_config = replace(mip_config, max_samples=3)
         plane = compat.reslice_plane(
@@ -3328,7 +3308,7 @@ class ViewerMprMixin:
         if target_viewport == MPR_VIEWPORT_AXIAL:
             view.current_index = current
         plane_pixels = plane.astype(np.float32, copy=False)
-        self._store_mpr_plane_cache(cache_key, plane_pixels, current, total)
+        self._store_mpr_plane_cache(cache_key, volume, plane_pixels, current, total)
         return plane_pixels, current, total
 
     def _get_mpr_plane_cache_key(
@@ -3376,14 +3356,16 @@ class ViewerMprMixin:
     def _store_mpr_plane_cache(
         self,
         cache_key: tuple[object, ...],
+        volume: np.ndarray,
         plane_pixels: np.ndarray,
         current: int,
         total: int,
     ) -> None:
-        self._mpr_plane_cache[cache_key] = (plane_pixels, int(current), int(total))
-        self._mpr_plane_cache.move_to_end(cache_key)
-        while len(self._mpr_plane_cache) > MPR_PLANE_CACHE_MAX_ITEMS:
-            self._mpr_plane_cache.popitem(last=False)
+        with self._cache_index_lock:
+            self._mpr_plane_cache[cache_key] = (ref(volume), plane_pixels, int(current), int(total))
+            self._mpr_plane_cache.move_to_end(cache_key)
+            while len(self._mpr_plane_cache) > MPR_PLANE_CACHE_MAX_ITEMS:
+                self._mpr_plane_cache.popitem(last=False)
 
     def _extract_oblique_mpr_plane(
         self,

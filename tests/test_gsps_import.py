@@ -132,11 +132,62 @@ def test_gsps_conflicting_identity_is_kept_in_tag_view(tmp_path, conflict):
     registry.load_folder(LoadFolderRequest(folderPath=str(image_path)))
     image, = [s for s in registry.list_all() if s.is_image_series]
     assert not image.presentation_states_by_sop_uid
-    assert any(s.standard_object_type == "DICOM_GSPS" for s in registry.list_all())
+    orphan, = [s for s in registry.list_all() if s.standard_object_type == "DICOM_GSPS"]
     _create_gsps(path, source)
     fixed = registry.load_folder(LoadFolderRequest(folderPath=str(path)))
     assert fixed.changed_series_ids == [image.series_id]
     assert set(image.presentation_states_by_sop_uid) == {source.SOPInstanceUID}
+    assert registry.list_all() == [image]
+    if conflict in {"patient", "issuer"}:
+        assert fixed.removed_series_ids == [orphan.series_id]
+        with pytest.raises(HTTPException) as error:
+            registry.get(orphan.series_id)
+        assert error.value.status_code == 404
+
+
+def test_reselecting_a_replaced_gsps_drops_the_previous_patients_graphic(tmp_path):
+    from app.services.series_registry import SeriesRegistry
+
+    registry = SeriesRegistry()
+    source = _create_test_dicom(tmp_path / "image.dcm")
+    path = tmp_path / "state.dcm"
+    _create_gsps(path, source)
+    original = registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    image = registry.get(original.series_id)
+    assert set(image.presentation_states_by_sop_uid) == {source.SOPInstanceUID}
+    doc = dcmread(path)
+    doc.PatientID = "OTHER"
+    doc.save_as(path, enforce_file_format=True)
+    changed = registry.load_folder(LoadFolderRequest(folderPath=str(path)))
+    assert changed.changed_series_ids == [image.series_id]
+    assert not image.presentation_states_by_sop_uid
+    new_doc, = [s for s in registry.list_all() if s.standard_object_type == "DICOM_GSPS"]
+    assert new_doc.patient_id == "OTHER"
+    assert new_doc.series_id not in changed.retired_mask_series_ids
+
+
+def test_replacing_one_gsps_among_siblings_requires_folder_reload(tmp_path):
+    from app.services.series_registry import SeriesRegistry
+
+    registry = SeriesRegistry()
+    source = _create_test_dicom(tmp_path / "image.dcm")
+    path = tmp_path / "state.dcm"
+    _create_gsps(path, source)
+    doc = dcmread(path)
+    doc.SOPInstanceUID = generate_uid()
+    doc.save_as(tmp_path / "second.dcm", enforce_file_format=True)
+    original = registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    image = registry.get(original.series_id)
+    assert len(image.presentation_states_by_sop_uid[source.SOPInstanceUID]) == 2
+    before = registry.registration_version(image.workspace_id)
+    doc = dcmread(path)
+    doc.PatientID = "OTHER"
+    doc.save_as(path, enforce_file_format=True)
+    with pytest.raises(HTTPException) as error:
+        registry.load_folder(LoadFolderRequest(folderPath=str(path)))
+    assert error.value.status_code == 409 and registry.registration_version(image.workspace_id) is before
+    registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    assert len(registry.get(image.series_id).presentation_states_by_sop_uid[source.SOPInstanceUID]) == 1
 
 
 @pytest.mark.parametrize("scope", [None, (0, 2)])
@@ -424,7 +475,7 @@ def test_workspace_rechecks_references_across_loads_and_reloads(tmp_path, first)
                           workspace_id=workspace, width=2, height=2, current_index=0)
         view_registry._view_by_id[view.view_id] = view
         overlays = ViewExportOverlaysPayload.model_validate({"measurements": [{
-            "measurementId": "line", "toolType": "line", "points": [{"x": 0, "y": 0}, {"x": 1, "y": 1}],
+            "measurementId": "line", "toolType": "line", "points": [{"x": 0, "y": 0}, {"x": .5, "y": .5}],
             "labelLines": ["2 mm"]}]})
         for fmt in ("dicom-sr", "dicom-gsps"):
             if status == 409:

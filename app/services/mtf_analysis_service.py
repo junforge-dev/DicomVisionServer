@@ -16,6 +16,7 @@ from app.schemas.view import (
     ViewMtfAnalyzeRequest,
     ViewMtfAnalyzeResponse,
 )
+from app.services.displayed_frame import DisplayedFrame, DisplayedFrameChanged
 from app.services.series_registry import series_registry
 from app.services.view_registry import view_registry
 
@@ -34,7 +35,17 @@ class MtfAnalysisService:
 
     def analyze(self, payload: ViewMtfAnalyzeRequest) -> ViewMtfAnalyzeResponse:
         view = view_registry.get(payload.view_id)
-        if view.view_type not in {"Stack", "PET"}:
+        if payload.expected_frame_id is None:
+            return self._analyze(payload, deepcopy(view))
+        frame = DisplayedFrame(self._context, view, payload.expected_frame_id)
+        if payload.source_slice_index is not None and payload.source_slice_index != frame.image.current_index:
+            raise DisplayedFrameChanged()
+        result = self._analyze(payload, frame.image)
+        with frame.publish():
+            return result.model_copy(update={"frame_id": frame.expected})
+
+    def _analyze(self, payload: ViewMtfAnalyzeRequest, view_snapshot: ViewRecord) -> ViewMtfAnalyzeResponse:
+        if view_snapshot.view_type not in {"Stack", "PET"}:
             self._raise_analysis_error(
                 code="mtf-view-not-supported",
                 message="MTF point-source analysis is only available for original 2D Stack or PET views.",
@@ -47,7 +58,6 @@ class MtfAnalysisService:
                 suggestion="Draw a rectangular ROI around the complete point source.",
             )
 
-        view_snapshot = deepcopy(view)
         if payload.source_region is not None and payload.source_slice_index is None:
             self._raise_analysis_error(code="mtf-source-slice-unavailable", message="Source index required.",
                                        suggestion="Redraw on the current source image.")

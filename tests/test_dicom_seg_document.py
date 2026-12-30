@@ -71,6 +71,37 @@ def phantom(tmp_path):
     return tmp_path, seg, masks
 
 
+@pytest.mark.parametrize("authority", ["1.2.3.4", "1.2.3.5", None])
+def test_seg_reference_requires_matching_patient_authority(phantom, authority):
+    from fastapi import HTTPException
+    from app.schemas.dicom import LoadFolderRequest
+    from app.services.dicom_seg_document import _resolve
+    from app.services.series_registry import series_registry
+
+    root, _, _ = phantom
+    workspace = "seg-issuer"
+    for path in root.glob("*/*.dcm"):
+        ds = pydicom.dcmread(path)
+        ds.IssuerOfPatientID = "local"
+        code = authority if ds.Modality == "SEG" else "1.2.3.4"
+        if code:
+            item = pydicom.Dataset()
+            item.UniversalEntityID, item.UniversalEntityIDType = code, "ISO"
+            ds.IssuerOfPatientIDQualifiersSequence = [item]
+        ds.save_as(path, enforce_file_format=True)
+    try:
+        series_registry.load_folder(LoadFolderRequest(folderPath=str(root)), workspace_id=workspace)
+        doc = next(s for s in series_registry.list_all(workspace) if s.modality == "SEG")
+        if authority == "1.2.3.4":
+            assert _resolve(doc, 0, workspace)[0].modality == "CT"
+        else:
+            with pytest.raises(HTTPException) as error:
+                _resolve(doc, 0, workspace)
+            assert error.value.status_code == 409
+    finally:
+        series_registry.clear(workspace)
+
+
 def register(root, workspace):
     client = TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": workspace})
     response = client.post("/api/v1/dicom/loadFolder", json={"folderPath": str(root)})

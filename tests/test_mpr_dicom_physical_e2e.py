@@ -37,6 +37,8 @@ def _write_physical_mpr_slice(
     dataset.PatientName = "MPR^Geometry"
     dataset.PatientID = "MPR-GEOMETRY"
     dataset.Modality = "CT"
+    dataset.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    dataset.RescaleType = "HU"
     dataset.SeriesDescription = "Anisotropic MPR geometry truth"
     dataset.InstanceNumber = instance_number
     dataset.Rows = 6

@@ -2,19 +2,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pydicom
-from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, UID, generate_uid
 
 from app.services.series_registry import SeriesRegistry
 
 
-def _build_dataset(instance_number: object) -> SimpleNamespace:
-    return SimpleNamespace(
-        SOPInstanceUID="1.2.3",
-        InstanceNumber=instance_number,
-        Rows=512,
-        Columns=256,
-    )
+def _build_dataset(instance_number: str) -> Dataset:
+    dataset = Dataset()
+    dataset.SOPInstanceUID = "1.2.3"
+    dataset.InstanceNumber = instance_number
+    dataset.Rows = 512
+    dataset.Columns = 256
+    return dataset
 
 
 def test_build_instance_record_uses_valid_instance_number() -> None:
@@ -26,7 +26,11 @@ def test_build_instance_record_uses_valid_instance_number() -> None:
 
 
 def test_build_instance_record_falls_back_for_invalid_instance_number() -> None:
-    record = SeriesRegistry._build_instance_record(Path("slice.dcm"), _build_dataset("bad-value"), 3)
+    dataset = _build_dataset("12")
+    # An explicit malformed VR lets the raw text reach the registry without
+    # pydicom trying to parse an invalid IS while constructing the fixture.
+    dataset.add_new(0x00200013, "LO", "bad-value")
+    record = SeriesRegistry._build_instance_record(Path("slice.dcm"), dataset, 3)
 
     assert record.instance_number == 3
 
@@ -60,33 +64,14 @@ def test_build_instance_record_collects_compatibility_metadata() -> None:
 
 
 def test_sort_instances_prefers_patient_position_over_instance_number() -> None:
-    orientation = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-    records = [
-        SeriesRegistry._build_instance_record(
-            Path("z4.dcm"),
-            SimpleNamespace(
-                SOPInstanceUID="4",
-                InstanceNumber=1,
-                Rows=2,
-                Columns=2,
-                ImageOrientationPatient=orientation,
-                ImagePositionPatient=(0.0, 0.0, 4.0),
-            ),
-            1,
-        ),
-        SeriesRegistry._build_instance_record(
-            Path("z0.dcm"),
-            SimpleNamespace(
-                SOPInstanceUID="0",
-                InstanceNumber=2,
-                Rows=2,
-                Columns=2,
-                ImageOrientationPatient=orientation,
-                ImagePositionPatient=(0.0, 0.0, 0.0),
-            ),
-            2,
-        ),
-    ]
+    records = []
+    for index, z in enumerate((4, 0), start=1):
+        dataset = _build_dataset(str(index))
+        dataset.SOPInstanceUID = str(z)
+        dataset.Rows = dataset.Columns = 2
+        dataset.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        dataset.ImagePositionPatient = [0.0, 0.0, float(z)]
+        records.append(SeriesRegistry._build_instance_record(Path(f"z{z}.dcm"), dataset, index))
 
     assert [record.sop_instance_uid for record in SeriesRegistry._sort_instances(records)] == ["0", "4"]
 

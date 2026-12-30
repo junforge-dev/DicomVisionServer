@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from weakref import finalize
 
 if os.name == "nt":
@@ -16,8 +16,12 @@ UPLOAD_GATE_NAME = ".dicomvision-cleanup.lock"
 
 
 class UploadLease:
-    def __init__(self, path: Path, *, blocking: bool = False) -> None:
+    def __init__(
+        self, path: Path, *, blocking: bool = False, upload_kind: Literal["files", "archive"] | None = None,
+    ) -> None:
         self._published = False
+        # Neither PACS spools nor cleanup locks are user file uploads.
+        self.upload_kind = upload_kind
         if path.is_symlink():
             raise OSError("Upload lock must not be a symbolic link")
         self._file: BinaryIO = path.open("a+b")
@@ -41,10 +45,20 @@ class UploadLease:
         # Ownership cannot be revoked: readers may outlive registry removal.
         self._published = True
 
-    def close_if_unpublished(self) -> None:
+    @property
+    def direct_files(self) -> bool:
+        return self.upload_kind == "files"
+
+    @property
+    def can_reselect(self) -> bool:
+        return self.upload_kind is not None and self._published and self._release.alive
+
+    def close_if_unpublished(self) -> bool:
         # Failed loader tracebacks can retain this object without owning data.
         if not self._published:
             self.close()
+            return True
+        return False
 
     def __enter__(self) -> "UploadLease":
         return self

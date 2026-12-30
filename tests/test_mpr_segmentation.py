@@ -1125,7 +1125,7 @@ def test_legacy_mpr_segmentation_fields_remain_supported_for_input() -> None:
 
 def test_mpr_segmentation_operation_updates_shared_group_and_broadcasts(monkeypatch) -> None:
     service = ViewerService()
-    series = SimpleNamespace(series_id="s", instances=[])
+    series = SimpleNamespace(series_id="s", modality="CT", instances=[SimpleNamespace(ct_hu_supported=True)])
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id=series.series_id)
     axial_view = ViewRecord(view_id="v-ax", series_id=series.series_id, view_type="MPR", view_group=group)
     coronal_view = ViewRecord(view_id="v-cor", series_id=series.series_id, view_type="COR", view_group=group)
@@ -1418,7 +1418,7 @@ def test_patient_space_edit_rejects_missing_or_stale_geometry_without_changing_s
 
 def test_mpr_segmentation_move_schedules_current_view_preview_with_samples_metadata() -> None:
     service = ViewerService()
-    series = SimpleNamespace(series_id="s", instances=[])
+    series = SimpleNamespace(series_id="s", modality="CT", instances=[SimpleNamespace(ct_hu_supported=True)])
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id=series.series_id)
     view = ViewRecord(view_id="v-ax", series_id=series.series_id, view_type="MPR", view_group=group)
     payload = ViewOperationRequest(
@@ -1461,7 +1461,7 @@ def test_mpr_segmentation_move_schedules_current_view_preview_with_samples_metad
 
 def test_legacy_mpr_segmentation_operation_input_sets_legacy_state(monkeypatch) -> None:
     service = ViewerService()
-    series = SimpleNamespace(series_id="s", instances=[])
+    series = SimpleNamespace(series_id="s", modality="CT", instances=[SimpleNamespace(ct_hu_supported=True)])
     group = ViewGroupRecord(group_id="g", group_type="MPR", series_id=series.series_id)
     axial_view = ViewRecord(view_id="v-ax", series_id=series.series_id, view_type="MPR", view_group=group)
     monkeypatch.setattr(viewer_service_module.series_registry, "get", lambda series_id: series)

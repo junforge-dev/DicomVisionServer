@@ -1,16 +1,30 @@
 from functools import lru_cache
 import sys
 
-from pydantic import Field, SecretStr
+from pydantic import Field, PrivateAttr, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# Two queued 512 x 512 float planes can take ~48 s at 350 kbit/s. Engine.IO
+# pings share that queue. The WebSocket layer must not close it first.
+VIEWER_PING_TIMEOUT = 60
+WEBSOCKET_PING_TIMEOUT = VIEWER_PING_TIMEOUT + 5
+
+
 class Settings(BaseSettings):
+    # Only the packaged loopback entry point sets this process-local marker.
+    _frozen_reader: bool = PrivateAttr(default=False)
+
+    @property
+    def defer_desktop_vtk(self) -> bool:
+        # In-process macOS OpenGL requires the Cocoa main thread.
+        return self._frozen_reader and (self.vtk_render_process_enabled or sys.platform != "darwin")
+
     app_name: str = Field(default="DicomVision Server", alias="APP_NAME")
     app_env: str = Field(default="development", alias="APP_ENV")
     app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
     app_port: int = Field(default=8000, alias="APP_PORT")
-    cors_origins: list[str] = Field(default=["*"], alias="CORS_ORIGINS")
+    cors_origins: list[str] = Field(default_factory=list, alias="CORS_ORIGINS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     local_ai_python_path: str | None = Field(default=None, alias="LOCAL_AI_PYTHON_PATH")
     local_ai_weights_path: str | None = Field(default=None, alias="LOCAL_AI_WEIGHTS_PATH")
@@ -43,6 +57,10 @@ class Settings(BaseSettings):
         alias="DICOMVISION_3D_FINAL_WEBP_METHOD",
     )
     expose_api_docs: bool | None = Field(default=None, alias="EXPOSE_API_DOCS")
+    # Browser deployments can disable privileged sources independently of
+    # file upload and the configured demo. Desktop and standalone clients use both.
+    web_server_folders_enabled: bool = Field(default=True, alias="WEB_SERVER_FOLDERS_ENABLED")
+    web_pacs_enabled: bool = Field(default=True, alias="WEB_PACS_ENABLED")
     web_sample_dicom_path: str | None = Field(default=None, alias="WEB_SAMPLE_DICOM_PATH")
     web_upload_dicom_root: str | None = Field(default=None, alias="WEB_UPLOAD_DICOM_ROOT")
     web_upload_max_files: int = Field(default=20_000, alias="WEB_UPLOAD_MAX_FILES")
@@ -56,6 +74,7 @@ class Settings(BaseSettings):
         default=200,
         alias="WEB_UPLOAD_MAX_ARCHIVE_COMPRESSION_RATIO",
     )
+    web_workspace_idle_seconds: int = Field(default=30 * 60, ge=0, alias="WEB_WORKSPACE_IDLE_SECONDS")
     web_upload_max_age_seconds: int = Field(default=30 * 60, alias="WEB_UPLOAD_MAX_AGE_SECONDS")
     web_upload_cleanup_interval_seconds: int = Field(
         default=30 * 60,
@@ -67,6 +86,16 @@ class Settings(BaseSettings):
         default=60 * 60,
         alias="PACS_WADO_CACHE_CLEANUP_INTERVAL_SECONDS",
     )
+
+    def model_post_init(self, __context: object) -> None:
+        # Use the resolved environment, including .env. Append to this instance's
+        # default so the desktop launcher can still distinguish explicit policies.
+        if "cors_origins" not in self.model_fields_set:
+            self.cors_origins.append("same-origin" if self.is_production else "*")
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() in {"prod", "production"}
 
     @property
     def api_docs_enabled(self) -> bool:

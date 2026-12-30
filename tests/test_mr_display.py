@@ -253,6 +253,8 @@ def test_mr_units_only_use_declared_scaling_units():
     ds.RescaleType = "US"
     assert scalar_unit(ds) == "a.u."
     ds.RescaleType = "PCT"
+    assert scalar_unit(ds) == "a.u."
+    ds.RescaleSlope, ds.RescaleIntercept = 1., 0.
     assert scalar_unit(ds) == "PCT"
 
 

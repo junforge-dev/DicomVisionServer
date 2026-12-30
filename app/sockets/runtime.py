@@ -1,15 +1,21 @@
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from threading import Lock
 from time import perf_counter
+from weakref import WeakValueDictionary
 
 import socketio
 
 from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.core.logging import get_logger
 from app.models.viewer import ViewRecord
+from app.schemas.view import ViewSetSizeRequest
 from app.services.legacy_export_frames import ExportFrame
+from app.services.view_reanchor import require_current_revision
 from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
 from app.services.slice_service import sample_view
@@ -17,6 +23,7 @@ from app.services.volume_rendering.vtk_threading import should_run_3d_view_on_ma
 from app.services.webrtc_3d_transport import webrtc_3d_transport_manager
 
 MPR_PREVIEW_BATCH_MIN_INTERVAL_SECONDS = 0.08
+_RECENT_VIEW_LIMIT = 16
 logger = get_logger(__name__)
 
 
@@ -49,6 +56,7 @@ class RenderRequest:
     mpr_batch_final: bool = False
     view_snapshot: ViewRecord | None = None
     queued_at: float = field(default_factory=perf_counter)
+    mip_preview: bool = False
 
 
 class ViewSocketHub:
@@ -57,7 +65,21 @@ class ViewSocketHub:
         self._view_sids: dict[str, set[str]] = defaultdict(set)
         self._sid_views: dict[str, set[str]] = defaultdict(set)
         self._sid_workspaces: dict[str, str] = {}
+        # Only remember recent closures on the connection that actually
+        # viewed them. Do not reveal global tombstones to another workspace.
+        self._retired_sid_views: dict[str, deque[str]] = {}
         self._numeric_bindings: set[tuple[str, str]] = set()
+        # The HTTP background task owns this reservation. A response abandoned
+        # before its task runs must not suppress a future reconnect indefinitely.
+        self._initial_resizes: WeakValueDictionary[str, ViewSetSizeRequest] = WeakValueDictionary()
+        # A silent bind can arrive *after* the first HTTP render has chosen
+        # its recipients. Membership alone does not prove it got a frame.
+        # None means queued, before the renderer has selected the format.
+        # A bool records the selected transport (True for numeric slices).
+        self._initial_frames: dict[str, dict[str, bool | None]] = {}
+        # The sync HTTP handler runs in a worker. Its replacement must not
+        # slip between the socket loop's identity check and removal.
+        self._initial_resize_lock = Lock()
         self._binary_emit_locks: dict[str, asyncio.Lock] = {}
         self._render_locks: dict[str, asyncio.Lock] = {}
         self._pending_render_requests: dict[str, dict[str, RenderRequest]] = {}
@@ -69,8 +91,13 @@ class ViewSocketHub:
         self._view_final_render_revisions: dict[str, int] = {}
         self._render_revisions: dict[str, int] = defaultdict(int)
         self._view_active_interaction_ids: dict[str, str] = {}
+        # One entry per completed gesture/command, never per move or rendered
+        # frame. Keep it across reconnects, only for the life of the 3D view.
+        self._retired_volume_interactions: dict[str, set[str]] = {}
         self._mpr_group_active_interaction_ids: dict[str, str] = {}
         self._mpr_group_final_interaction_ids: dict[str, str] = {}
+        self._phase_syncs: dict[str, asyncio.Future] = {}
+        self._settled_group_drags: dict[str, tuple[str, str]] = {}
         self._last_preview_emitted_at: dict[str, float] = {}
         self._delayed_final_render_tasks: dict[str, asyncio.Task[None]] = {}
         self._closed_view_ids: set[str] = set()
@@ -81,23 +108,82 @@ class ViewSocketHub:
 
     def bind_sid_workspace(self, sid: str, workspace_id: str | None) -> str:
         normalized_workspace_id = normalize_workspace_id(workspace_id)
+        if sid in self._sid_workspaces and self._sid_workspaces[sid] != normalized_workspace_id:
+            retired = deque(self._sid_views.get(sid, ()), maxlen=_RECENT_VIEW_LIMIT)
+            self.unbind_sid(sid)
+            self._retired_sid_views[sid] = retired
         self._sid_workspaces[sid] = normalized_workspace_id
         return normalized_workspace_id
 
     def get_sid_workspace(self, sid: str) -> str:
         return self._sid_workspaces.get(sid, DEFAULT_WORKSPACE_ID)
 
+    def is_retired_view(self, sid: str, workspace_id: str, view_id: str) -> bool:
+        return self._sid_workspaces.get(sid) != workspace_id or view_id in self._retired_sid_views.get(sid, ())
+
+    def is_view_bound(self, sid: str, workspace_id: str, view_id: str) -> bool:
+        return self._sid_workspaces.get(sid) == workspace_id and sid in self._view_sids.get(view_id, ())
+
     def bind_view(self, sid: str, view_id: str) -> None:
         if view_id in self._closed_view_ids:
             return
+        retired = self._retired_sid_views.get(sid)
+        if retired and view_id in retired:
+            retired.remove(view_id)
         self._view_sids[view_id].add(sid)
         self._sid_views[sid].add(view_id)
 
     def get_view_sids(self, view_id: str, target_sids: tuple[str, ...] | None = None) -> tuple[str, ...]:
         return self._resolve_target_sids(view_id, target_sids)
 
+    def reserve_initial_resize(self, request: ViewSetSizeRequest) -> None:
+        with self._initial_resize_lock:
+            self._initial_resizes[request.view_id] = request
+
+    def release_initial_resize(
+        self, request: ViewSetSizeRequest, *, rendering: bool = False,
+    ) -> tuple[str, ...] | None:
+        with self._initial_resize_lock:
+            if self._initial_resizes.get(request.view_id) is request:
+                self._initial_resizes.pop(request.view_id, None)
+                if rendering:
+                    targets = self.get_view_sids(request.view_id)
+                    self._initial_frames[request.view_id] = dict.fromkeys(targets)
+                    return targets
+        return None
+
+    def shares_initial_frame(self, sid: str, view_id: str, *, numeric: bool) -> bool:
+        if sid not in self._view_sids.get(view_id, ()):
+            return False
+        # Before the first HTTP task starts, it will include existing
+        # subscribers. Ordinary, already-sized views keep that behaviour.
+        frames = self._initial_frames.get(view_id)
+        return frames is None or (sid in frames and frames[sid] in (None, numeric))
+
+    @contextmanager
+    def socket_first_frame(self, sid: str, view_id: str) -> Iterator[None]:
+        # A queued socket size (older clients) or explicit bind can precede
+        # the conditional bind on the wire but yield before scheduling pixels.
+        frames = self._initial_frames.get(view_id)
+        if frames is None or self.shares_initial_frame(sid, view_id, numeric=(sid, view_id) in self._numeric_bindings):
+            yield
+            return
+        frames[sid] = None
+        try:
+            yield
+        except BaseException:
+            # Do not suppress a retry after a failed or cancelled resize.
+            if frames.get(sid) is None:
+                frames.pop(sid, None)
+            raise
+
+    def has_initial_resize(self, view_id: str) -> bool:
+        with self._initial_resize_lock:
+            return view_id in self._initial_resizes
+
     def set_slice_transport(self, sid: str, view_id: str, enabled: bool) -> None:
-        if enabled:
+        # A late bind can be ignored when the view is already closed.
+        if enabled and sid in self.get_view_sids(view_id):
             self._numeric_bindings.add((sid, view_id))
         else:
             self._numeric_bindings.discard((sid, view_id))
@@ -105,23 +191,122 @@ class ViewSocketHub:
     def has_slice_clients(self, view_id: str) -> bool:
         return any(bound_view == view_id for _, bound_view in self._numeric_bindings)
 
-    async def emit_numeric_slice(self, sid: str, frame) -> None:
+    def _owns_initial_frame(self, sid: str, view_id: str, *, numeric: bool) -> bool:
+        # The view's render queue is serial. A replacement bind resets the
+        # slot to None until its own render selects a format, even if the
+        # client switches back while the old pixels are still in flight.
+        frames = self._initial_frames.get(view_id)
+        return (
+            frames is not None
+            and frames.get(sid) is numeric
+            and ((sid, view_id) in self._numeric_bindings) == numeric
+        )
+
+    def binary_sender(self, sid: str) -> asyncio.Lock | None:
+        # Only a connected reader or a current view subscriber can own a
+        # sender. A worker completing after unbind_sid must not recreate it.
+        if sid not in self._sid_workspaces and sid not in self._sid_views:
+            return None
+        lock = self._binary_emit_locks.get(sid)
+        if lock is None:
+            lock = self._binary_emit_locks[sid] = asyncio.Lock()
+        return lock
+
+    def owns_binary_sender(self, sid: str, lock: asyncio.Lock) -> bool:
+        # A reconnect or a workspace change can reuse the SID but never the lock.
+        return self._binary_emit_locks.get(sid) is lock
+
+    async def _check_publication(self, sid: str, view_id: str, revision: int | None) -> None:
+        """Revalidate after queueing, not merely when sampling finishes.
+
+        The loader can replace a registered source while another binary
+        attachment occupies this connection. Do not block the event loop
+        behind a rescan, or pin a publication guard across a network await.
+        """
+        if revision is None:
+            return
+        guard = view_registry.publication_guard()
+
+        def wait_until_free():
+            with guard:
+                pass
+
+        while not guard.acquire(blocking=False):
+            await asyncio.to_thread(wait_until_free)
+        try:
+            require_current_revision(view_id, self.get_sid_workspace(sid), revision)
+        finally:
+            guard.release()
+
+    async def emit_numeric_slice(
+        self, sid: str, frame, *, initial_view_id: str | None = None, bound_view_id: str | None = None,
+    ) -> None:
         # Socket.IO binary headers and attachments must not interleave with a
         # concurrent numeric or legacy image response on this connection.
-        async with self._binary_emit_locks.setdefault(sid, asyncio.Lock()):
+        lock = self.binary_sender(sid)
+        if lock is None:
+            return
+        async with lock:
+            if not self.owns_binary_sender(sid, lock):
+                return
+            if self._server is None:
+                return
+            # Serializing a numeric plane can overlap a source replacement on
+            # a loader thread. Validate the completed message just before handoff.
+            message = frame.header.model_dump(by_alias=True), frame.pixels
+            revision = getattr(frame, "source_revision", None)
+            if revision is not None:
+                await self._check_publication(sid, frame.header.view_id, revision)
+                if not self.owns_binary_sender(sid, lock):
+                    return
+            if bound_view_id is not None and (sid, bound_view_id) not in self._numeric_bindings:
+                return
+            if initial_view_id is not None and not self._owns_initial_frame(sid, initial_view_id, numeric=True):
+                return
             if self._server is not None:
-                await self._server.emit("slice_result", (frame.header.model_dump(by_alias=True), frame.pixels), to=sid)
+                await self._server.emit("slice_result", message, to=sid)
 
-    async def emit_image_update(self, server, sid: str, message) -> None:
-        async with self._binary_emit_locks.setdefault(sid, asyncio.Lock()):
+    async def emit_image_update(
+        self, server, sid: str, message, *, initial_view_id: str | None = None, bound_view_id: str | None = None,
+        source_revision: int | None = None,
+    ) -> None:
+        lock = self.binary_sender(sid)
+        if lock is None:
+            return
+        async with lock:
+            if not self.owns_binary_sender(sid, lock):
+                return
+            if source_revision is not None:
+                await self._check_publication(sid, message[0]["viewId"], source_revision)
+                if not self.owns_binary_sender(sid, lock):
+                    return
+            if bound_view_id is not None and (
+                sid not in self._view_sids.get(bound_view_id, ()) or (sid, bound_view_id) in self._numeric_bindings
+            ):
+                return
+            if initial_view_id is not None and not self._owns_initial_frame(sid, initial_view_id, numeric=False):
+                return
             await server.emit("image_update", message, to=sid)
 
     def unbind_sid(self, sid: str) -> None:
         self._numeric_bindings = {item for item in self._numeric_bindings if item[0] != sid}
         self._binary_emit_locks.pop(sid, None)
         self._sid_workspaces.pop(sid, None)
+        self._retired_sid_views.pop(sid, None)
         view_ids = self._sid_views.pop(sid, set())
+        for queue_key, pending in tuple(self._pending_render_requests.items()):
+            for view_id in view_ids.intersection(pending):
+                request = pending[view_id]
+                if request.target_sids is None:
+                    continue
+                request.target_sids = tuple(target for target in request.target_sids if target != sid)
+                if not request.target_sids:
+                    pending.pop(view_id)
+            if not pending:
+                self._pending_render_requests.pop(queue_key)
         for view_id in view_ids:
+            if (frames := self._initial_frames.get(view_id)) is not None:
+                frames.pop(sid, None)
             sids = self._view_sids.get(view_id)
             if sids is None:
                 continue
@@ -130,6 +315,9 @@ class ViewSocketHub:
                 self._view_sids.pop(view_id, None)
 
     def unbind_view(self, view_id: str) -> None:
+        with self._initial_resize_lock:
+            self._initial_resizes.pop(view_id, None)
+            self._initial_frames.pop(view_id, None)
         self._numeric_bindings = {item for item in self._numeric_bindings if item[1] != view_id}
         webrtc_3d_transport_manager.schedule_close_view(view_id)
         sids = self._view_sids.pop(view_id, set())
@@ -149,6 +337,10 @@ class ViewSocketHub:
         self._render_locks.pop(view_queue_key, None)
         self._view_final_render_revisions.pop(view_id, None)
         self._view_active_interaction_ids.pop(view_id, None)
+        for key, (owner, _) in tuple(self._settled_group_drags.items()):
+            if owner == view_id:
+                self._settled_group_drags.pop(key, None)
+        self._retired_volume_interactions.pop(view_id, None)
         self._last_preview_emitted_at.pop(view_id, None)
         preview_task = self._preview_worker_tasks.pop(view_queue_key, None)
         if preview_task is not None and not preview_task.done():
@@ -158,6 +350,8 @@ class ViewSocketHub:
     def close_view(self, view_id: str) -> None:
         if not view_id:
             return
+        for sid in self._view_sids.get(view_id, ()):
+            self._retired_sid_views.setdefault(sid, deque(maxlen=_RECENT_VIEW_LIMIT)).append(view_id)
         self._closed_view_ids.add(view_id)
         self._dropped_preview_counts.pop(view_id, None)
         self.unbind_view(view_id)
@@ -246,6 +440,7 @@ class ViewSocketHub:
             mpr_batch_final=chosen.mpr_batch_final,
             view_snapshot=chosen.view_snapshot,
             queued_at=chosen.queued_at,
+            mip_preview=chosen.mip_preview,
         )
 
     def next_render_revision(self, view_id: str) -> int:
@@ -264,7 +459,53 @@ class ViewSocketHub:
         if task is not None and not task.done():
             task.cancel()
 
-    def mark_view_interaction(self, view_id: str, interaction_id: str | None) -> None:
+    def volume_interaction_retired(self, view_id: str, interaction_id: str | None) -> bool:
+        return bool(interaction_id) and interaction_id in self._retired_volume_interactions.get(view_id, ())
+
+    def accept_volume_interaction(
+        self, view_id: str, interaction_id: str | None, *, begin: bool, end: bool,
+    ) -> bool:
+        """Gate camera mutations separately from delivery of a drag's final still."""
+        active = self._view_active_interaction_ids.get(view_id)
+        retired = self._retired_volume_interactions.setdefault(view_id, set())
+        if self.volume_interaction_retired(view_id, interaction_id):
+            return False
+        if not begin and interaction_id and active is not None and interaction_id != active:
+            return False
+        if begin:
+            if active and active != interaction_id:
+                retired.add(active)
+            if interaction_id:
+                self.mark_view_interaction(view_id, interaction_id)
+            elif active:
+                # Untagged web buttons must also supersede tagged drags. Never
+                # invent an interactionId for the client.
+                self._view_active_interaction_ids[view_id] = ""
+                self._cancel_delayed_final_render(view_id)
+        if end and interaction_id:
+            # No further input for this ID, but the delayed final may still
+            # publish until the next gesture or standalone command arrives.
+            retired.add(interaction_id)
+        return True
+
+    def reserve_phase_sync(self, view_id: str, reply: asyncio.Future) -> None:
+        # A phase command has an acknowledgement but no drag-start event.
+        # Do not displace the last usable gesture until the source check passes.
+        key = self._resolve_render_queue_key(view_id)
+        self._phase_syncs[key] = reply
+
+        def release(completed: asyncio.Future) -> None:
+            if self._phase_syncs.get(key) is completed:
+                del self._phase_syncs[key]
+
+        reply.add_done_callback(release)
+
+    def phase_sync_current(self, view_id: str, reply: asyncio.Future) -> bool:
+        return not reply.done() and self._phase_syncs.get(self._resolve_render_queue_key(view_id)) is reply
+
+    def mark_view_interaction(
+        self, view_id: str, interaction_id: str | None, *, keep_settled: bool = False,
+    ) -> None:
         if not interaction_id:
             return
         normalized_interaction_id = str(interaction_id)
@@ -272,6 +513,9 @@ class ViewSocketHub:
         self._cancel_delayed_final_render(view_id)
         queue_key = self._resolve_render_queue_key(view_id)
         if self._is_mpr_group_queue(queue_key):
+            self._phase_syncs.pop(queue_key, None)
+            if not keep_settled:
+                self._settled_group_drags.pop(queue_key, None)
             self._mpr_group_active_interaction_ids[queue_key] = normalized_interaction_id
             if self._mpr_group_final_interaction_ids.get(queue_key) != normalized_interaction_id:
                 self._mpr_group_final_interaction_ids.pop(queue_key, None)
@@ -279,10 +523,45 @@ class ViewSocketHub:
         if not pending_requests:
             return
         pending_request = pending_requests.get(view_id)
-        if pending_request is not None and pending_request.interaction_id != normalized_interaction_id:
+        if (pending_request is not None and pending_request.interaction_id != normalized_interaction_id
+                and not self._is_settled_group_drag(queue_key, view_id, pending_request)):
             pending_requests.pop(view_id, None)
         if not pending_requests:
             self._pending_render_requests.pop(queue_key, None)
+
+    def accept_linked_drag(
+        self, view_id: str, interaction_id: str | None, *, begin: bool, end: bool,
+    ) -> bool:
+        # MPR window and fusion drags each control a whole render group.
+        # Reject stale tails before they mutate shared values.
+        if not interaction_id:
+            return True
+        key = self._resolve_render_queue_key(view_id)
+        if self._mpr_group_final_interaction_ids.get(key) == interaction_id:
+            return False
+        if begin:
+            # Pressing down dispatches no frame. Keep the previous drop
+            # deliverable until a newer revision actually covers it.
+            self.mark_view_interaction(view_id, interaction_id, keep_settled=True)
+            return True
+        if (self._view_active_interaction_ids.get(view_id) != interaction_id
+                or self._mpr_group_active_interaction_ids.get(key) != interaction_id):
+            return False
+        if end:
+            self.mark_mpr_interaction_final(view_id, interaction_id)
+            self._settled_group_drags[key] = (view_id, interaction_id)
+        return True
+
+    def _is_settled_group_drag(self, key: str, view_id: str, request: RenderRequest) -> bool:
+        # One-pane MPR transforms do not refresh their siblings. A new
+        # fusion gesture may also end without changing the display.
+        settled = self._settled_group_drags.get(key)
+        return bool(settled and request.interaction_id == settled[1]
+                    and self._is_final_render_request(request)
+                    and request.render_revision is not None
+                    and request.render_revision >= self._view_final_render_revisions.get(view_id, -1)
+                    and request.mpr_revision is not None
+                    and request.mpr_revision >= self._mpr_final_preemption_revisions.get(key, -1))
 
     def mark_mpr_interaction_final(self, view_id: str, interaction_id: str | None) -> None:
         if not interaction_id:
@@ -510,6 +789,12 @@ class ViewSocketHub:
             return False
         request_revision = int(request.mpr_revision)
         final_revision_value = int(final_revision)
+        # A change of window does not resample the MPR plane. Equal geometry
+        # can still carry new pixels, but only during the current window drag.
+        if (request_revision == final_revision_value and request.metadata_mode == "mpr-pixel-preview"
+                and request.interaction_id and request.interaction_id == self._mpr_group_active_interaction_ids.get(queue_key)
+                and request.interaction_id != self._mpr_group_final_interaction_ids.get(queue_key)):
+            return False
         return request_revision <= final_revision_value
 
     def _is_stale_view_preview_after_final(self, view_id: str, request: RenderRequest) -> bool:
@@ -530,6 +815,8 @@ class ViewSocketHub:
         if request.interaction_id is None:
             return False
         queue_key = self._resolve_render_queue_key(view_id)
+        if self._is_settled_group_drag(queue_key, view_id, request):
+            return False
         active_interaction_id = self._mpr_group_active_interaction_ids.get(queue_key)
         if active_interaction_id is None:
             active_interaction_id = self._view_active_interaction_ids.get(view_id)
@@ -545,6 +832,11 @@ class ViewSocketHub:
         if self.is_view_closed(view_id):
             return ()
         if target_sids is not None:
+            if view_id in self._initial_frames:
+                # A snapshot is an upper bound. A queued frame must not
+                # resubscribe a disconnected client as a WebP viewer.
+                live = self._view_sids.get(view_id, ())
+                return tuple(sid for sid in target_sids if sid in live)
             return target_sids
         return tuple(self._view_sids.get(view_id, ()))
 
@@ -593,6 +885,10 @@ class ViewSocketHub:
         current_task = asyncio.current_task()
         try:
             while True:
+                # A final queued behind an active lock owner belongs to that
+                # owner. Never take it into a throttle sleep or drop it on preemption.
+                if self._has_final_render_request(self._pending_render_requests.get(queue_key)):
+                    return
                 request_batch = self._pop_pending_render_batch(queue_key)
                 request_batch = self._filter_stale_preview_batch(queue_key, request_batch)
                 if not request_batch:
@@ -626,6 +922,8 @@ class ViewSocketHub:
                             for view_id, request in request_batch.items()
                         )
                     )
+                    if self._has_final_render_request(self._pending_render_requests.get(queue_key)):
+                        await self._drain_render_batches(queue_key, self._pop_pending_render_batch(queue_key))
         except asyncio.CancelledError:
             return
         finally:
@@ -745,7 +1043,8 @@ class ViewSocketHub:
         payload = cls.build_image_update_payload(result.meta, request)
         if (not request.fast_preview and request.metadata_mode == "full"
                 and not getattr(result, "extra_image_bytes", None) and result.image_bytes):
-            frame = ExportFrame.from_still(view_id, payload, result.image_bytes)
+            export_bytes = getattr(result, "export_image_bytes", result.image_bytes)
+            frame = ExportFrame.from_still(view_id, payload, export_bytes)
             if frame is not None:
                 token = view_registry.publish_export_frame(frame)
                 if token is not None:
@@ -805,7 +1104,13 @@ class ViewSocketHub:
             self._record_dropped_preview(view_id, request)
             return False
 
+        bound_sids = set(sids).intersection(self._view_sids.get(view_id, ()))
         numeric_sids = tuple(sid for sid in sids if (sid, view_id) in self._numeric_bindings)
+        frames = self._initial_frames.get(view_id)
+        initial_view_id = view_id if frames is not None else None
+        if frames is not None:
+            for sid in sids:
+                frames[sid] = (sid, view_id) in self._numeric_bindings
         if numeric_sids:
             snapshot = request.view_snapshot or viewer_service.snapshot_view_by_id_for_render(view_id)
             if not viewer_service._is_3d_view_type(snapshot.view_type):
@@ -820,8 +1125,14 @@ class ViewSocketHub:
                     "mprBatchViewportKeys": list(request.mpr_batch_viewport_keys),
                     "mprBatchFinal": request.mpr_batch_final,
                 })
+                # Without an interaction ID, both slab previews and the final
+                # image omit the batch ID. Mark the preview so consumers can
+                # show its pixels without committing a transient thickness.
+                if request.mip_preview and request.fast_preview:
+                    frame.header.metadata["renderIntent"] = self._resolve_render_intent(request)
                 for sid in numeric_sids:
-                    await self.emit_numeric_slice(sid, frame)
+                    if (sid, view_id) in self._numeric_bindings:
+                        await self.emit_numeric_slice(sid, frame, initial_view_id=initial_view_id, bound_view_id=view_id)
                 sids = tuple(sid for sid in sids if sid not in numeric_sids)
                 if not sids:
                     return True
@@ -875,9 +1186,15 @@ class ViewSocketHub:
         payload = self.build_still_payload(view_id, result, request)
         extra_image_bytes = getattr(result, "extra_image_bytes", None) or {}
         message = (payload, result.image_bytes, extra_image_bytes) if extra_image_bytes else (payload, result.image_bytes)
+        source_revision = getattr(result, "source_revision", None)
         emit_started_at = perf_counter()
         for sid in webp_sids:
-            await self.emit_image_update(self._server, sid, message)
+            if frames is not None and not self._owns_initial_frame(sid, view_id, numeric=False):
+                continue
+            await self.emit_image_update(
+                self._server, sid, message, initial_view_id=initial_view_id,
+                bound_view_id=view_id if sid in bound_sids else None, source_revision=source_revision,
+            )
         if webrtc_final_sids:
             final_payload = {**payload, "imageTransport": "webp-final"}
             final_message = (
@@ -886,7 +1203,7 @@ class ViewSocketHub:
                 else (final_payload, result.image_bytes)
             )
             for sid in webrtc_final_sids:
-                await self.emit_image_update(self._server, sid, final_message)
+                await self.emit_image_update(self._server, sid, final_message, source_revision=source_revision)
                 # The settled still hides the video decoder. Make the next
                 # interactive frame independent from the previous VR/surface
                 # or clip state before the client reveals video again.
@@ -905,7 +1222,9 @@ class ViewSocketHub:
                 # keeps its settled WebP visible until the corresponding video
                 # frame is actually presented, preventing stale decoder pixels
                 # from flashing after mode or clip changes.
+                await self._check_publication(sid, view_id, source_revision)
                 await self._server.emit("image_update_metadata", webrtc_payload, to=sid)
+                await self._check_publication(sid, view_id, source_revision)
                 publish_ms = webrtc_3d_transport_manager.publish(sid, view_id, raw_image)
                 if publish_ms is None:
                     continue
@@ -993,15 +1312,29 @@ class ViewSocketHub:
         return True
 
     async def _emit_render_message_safely(self, view_id: str, request: RenderRequest) -> bool:
+        subscribed = frozenset(self._view_sids.get(view_id, ()))
         try:
             return await self._emit_render_message(view_id, request)
         except Exception as exc:
+            # Do not clear a replacement subscription after an old render failed.
+            if (
+                self._is_stale_interaction_request(view_id, request)
+                or (request.render_revision or 0) < self._view_final_render_revisions.get(view_id, -1)
+            ):
+                return False
+            live = self._view_sids.get(view_id, ())
+            if request.target_sids is None:
+                request.target_sids = tuple(subscribed.intersection(live))
+            else:
+                request.target_sids = tuple(sid for sid in request.target_sids if sid not in subscribed or sid in live)
             await self._emit_render_error_message(view_id, request, exc)
             return False
 
     async def _drain_render_requests(self, queue_key: str, view_id: str, initial_request: RenderRequest) -> bool:
+        return await self._drain_render_batches(queue_key, {view_id: initial_request})
+
+    async def _drain_render_batches(self, queue_key: str, request_batch: dict[str, RenderRequest]) -> bool:
         emitted = False
-        request_batch = {view_id: initial_request}
         while True:
             request_batch.update(self._pop_sibling_pending_render_batch(queue_key, request_batch))
             request_batch = await self._coalesce_mpr_preview_batch(queue_key, request_batch)
@@ -1022,19 +1355,26 @@ class ViewSocketHub:
         queue_key: str,
         request_batch: dict[str, RenderRequest],
     ) -> bool:
+        request_batch = {
+            view_id: request for view_id, request in request_batch.items()
+            if not self._is_stale_interaction_request(view_id, request)
+        }
+        if not request_batch:
+            return False
         self._mark_mpr_final_preemption(queue_key)
-        for request in request_batch.values():
+        for view_id, request in request_batch.items():
+            self._remember_view_final_revision(view_id, request)
             self._remember_mpr_final_revision(queue_key, request)
         self._discard_pending_preview_requests(queue_key)
         lock = self._get_render_lock(queue_key)
+        # All finals must enter the same ordered queue. Waiting on the lock
+        # separately lets a newer one-pane rebind overtake a queued group.
+        if lock.locked():
+            for view_id, request in request_batch.items():
+                self._queue_pending_render(queue_key, view_id, request)
+            return False
         async with lock:
-            results = await asyncio.gather(
-                *(
-                    self._emit_render_message_safely(view_id, request)
-                    for view_id, request in request_batch.items()
-                )
-            )
-        return any(results)
+            return await self._drain_render_batches(queue_key, request_batch)
 
     async def schedule_render_batch(
         self,
@@ -1049,6 +1389,7 @@ class ViewSocketHub:
         interaction_id: str | None = None,
         mpr_batch_id: str | None = None,
         mpr_batch_final: bool = False,
+        mip_preview: bool = False,
     ) -> bool:
         if self._server is None:
             return False
@@ -1079,6 +1420,7 @@ class ViewSocketHub:
                 mpr_batch_viewport_keys=mpr_batch_viewport_keys,
                 mpr_batch_final=mpr_batch_final,
                 view_snapshot=self._capture_view_snapshot(view_id),
+                mip_preview=mip_preview,
             )
 
         emitted = False
@@ -1156,18 +1498,27 @@ class ViewSocketHub:
             interaction_id=interaction_id,
             view_snapshot=view_snapshot or self._capture_view_snapshot(view_id),
         )
+        # An obsolete final must not drop a newer preview before being
+        # discarded by the post-render check.
+        if view_id in self._retired_volume_interactions and self._is_stale_interaction_request(view_id, incoming_request):
+            return False
         if self._is_mpr_group_queue(queue_key) and self._is_final_render_request(incoming_request):
+            if (
+                self._is_stale_interaction_request(view_id, incoming_request)
+                or (incoming_request.render_revision or 0) < self._view_final_render_revisions.get(view_id, -1)
+            ):
+                return False
+            self._remember_view_final_revision(view_id, incoming_request)
             self._mark_mpr_final_preemption(queue_key)
             self._remember_mpr_final_revision(queue_key, incoming_request)
             self._discard_pending_preview_requests(queue_key)
         elif self._is_final_render_request(incoming_request):
             self._remember_view_final_revision(view_id, incoming_request)
             self._discard_pending_preview_requests(queue_key)
-            # A running Stack/PET preview can own the lock and its drain loop.
-            # Keep it alive to deliver the queued still; the revision guard
-            # already suppresses its obsolete pixels once rendering finishes.
-            snapshot = incoming_request.view_snapshot
-            if not (lock.locked() and snapshot is not None and snapshot.view_type in {"Stack", "PET"}):
+            # An in-flight preview can own both the lock and the only drain
+            # loop for the queued still. The revision check suppresses its
+            # obsolete pixels, including when the user releases a 3D drag.
+            if not lock.locked():
                 self._cancel_preview_worker(queue_key)
         elif self._is_stale_preview_after_final(queue_key, view_id, incoming_request):
             return False
@@ -1212,6 +1563,12 @@ class ViewSocketHub:
                 await asyncio.sleep(max(0.0, float(delay_seconds)))
                 if self.is_view_closed(view_id) or self._is_stale_interaction_request(view_id, request):
                     return
+                # Once a delayed MPR/fusion still enters the shared queue, it
+                # may own a sibling's resize. A new interaction can suppress its
+                # old pixels but must not cancel the entire group's drain.
+                if self._is_mpr_group_queue(self._resolve_render_queue_key(view_id)):
+                    if self._delayed_final_render_tasks.get(view_id) is asyncio.current_task():
+                        self._delayed_final_render_tasks.pop(view_id)
                 await self.emit_render_for_view(
                     view_id,
                     image_format=request.image_format,
@@ -1226,8 +1583,8 @@ class ViewSocketHub:
                 )
             except asyncio.CancelledError:
                 return
-            except Exception:
-                logger.exception("delayed final render failed view_id=%s", view_id)
+            except Exception as exc:
+                logger.error("delayed final render failed error_type=%s", type(exc).__name__)
             finally:
                 if self._delayed_final_render_tasks.get(view_id) is task:
                     self._delayed_final_render_tasks.pop(view_id, None)
@@ -1244,7 +1601,7 @@ class ViewSocketHub:
         if not sids:
             return False
 
-        error = {"message": message}
+        error = {"message": message, "viewId": view_id}
         for sid in sids:
             await self._server.emit("image_error", error, to=sid)
             await self._server.emit("render_error", error, to=sid)

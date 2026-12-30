@@ -7,7 +7,7 @@ services:
     buildCommand: |
       pip install uv && uv sync --frozen && uv run --frozen python scripts/create_demo.py generated-demo
     startCommand: |
-      uv run uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}
+      uv run --frozen uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --ws-ping-timeout 65
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -19,5 +19,9 @@ services:
         value: 10000
       - key: CORS_ORIGINS
         sync: false
+      - key: WEB_SERVER_FOLDERS_ENABLED
+        value: "false"
+      - key: WEB_PACS_ENABLED
+        value: "false"
       - key: WEB_SAMPLE_DICOM_PATH
         sync: false

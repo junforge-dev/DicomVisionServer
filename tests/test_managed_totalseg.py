@@ -1,4 +1,5 @@
 from threading import Event
+from types import SimpleNamespace
 import hashlib
 import json
 import os
@@ -83,13 +84,22 @@ def test_configured_ct_weights_avoid_download_only_when_they_match(tmp_path, mon
 
 def test_independent_tool_generation_and_repair(tmp_path, monkeypatch):
     monkeypatch.setattr(mgr, 'target', lambda tool: 'darwin-arm64')
+    usage = SimpleNamespace(free=(10 << 30) - 1)
+    monkeypatch.setattr(mgr.shutil, 'disk_usage', lambda _: usage)
+    built = []
+
     def build(root, folder, platform, cancel, progress, tool):
+        built.append(tool)
         python = mgr.interpreter(folder)
         python.parent.mkdir(parents=True)
         python.touch(mode=0o700)
     monkeypatch.setattr(mgr, '_build', build)
     monkeypatch.setattr(mgr, '_verify', lambda *args: None)
     radio = mgr.install(tmp_path)
+    with pytest.raises(OSError, match='10 GiB free space'):
+        mgr.install(tmp_path, tool='totalseg')
+    assert built == ['radiomics'] and mgr.current(tmp_path, 'totalseg') is None
+    usage.free += 1
     total = mgr.install(tmp_path, tool='totalseg')
     assert total != radio and mgr.current(tmp_path, 'totalseg') == total
     with mgr.install_lock(tmp_path,'totalseg'):

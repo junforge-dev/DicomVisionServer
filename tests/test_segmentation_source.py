@@ -524,7 +524,11 @@ def test_tolerated_direction_rounding_has_order_independent_fingerprint(tmp_path
     np.testing.assert_array_equal(reordered.ijk_to_lps, snapshot.ijk_to_lps)
 
 
-def test_phase_manifest_refresh_does_not_invalidate_unchanged_parent_source(tmp_path):
+@pytest.mark.parametrize("endpoint", ["manifest", "preview", "member"])
+def test_phase_manifest_refresh_does_not_invalidate_unchanged_parent_source(tmp_path, endpoint):
+    from fastapi.testclient import TestClient
+    from app.main import fastapi_app
+
     phantom = _phantom(tmp_path)
     for path in phantom.paths:
         dataset = pydicom.dcmread(path)
@@ -537,10 +541,21 @@ def test_phase_manifest_refresh_does_not_invalidate_unchanged_parent_source(tmp_
     parent = _load(tmp_path)
     phase = next(s for s in series_registry.list_all() if s.is_virtual)
     snapshot = capture_source(phase, phase_id=phase.series_id)
-    # The existing phase manifest endpoints recreate the virtual facade records.
-    series_registry.ensure_four_d_phase_series(parent.series_id, workspace_id=parent.workspace_id)
+    # Another page can ask for a phase list or preview while a slice is being sampled.
+    generation = series_registry.registration_version(parent.workspace_id)
+    client = TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": parent.workspace_id})
+    if endpoint == "preview":
+        reply = client.get("/api/v1/dicom/fourD/preview", params=dict(
+            seriesId=parent.series_id, phaseIndex=0, viewportKey="mpr-ax"))
+    else:
+        reply = client.post("/api/v1/dicom/fourD/phases", json={
+            "seriesId": parent.series_id if endpoint == "manifest" else phase.series_id})
+    client.close()
+    assert reply.status_code == 200
+    assert_source_current(snapshot, phase)
+    assert series_registry.registration_version(parent.workspace_id) is generation
     refreshed = series_registry.get(phase.series_id, workspace_id=parent.workspace_id)
-    assert refreshed is not phase
+    assert refreshed is phase
     assert_source_current(snapshot, refreshed)
     assert capture_source(refreshed, phase_id=refreshed.series_id).key == snapshot.key
     parent = _load(tmp_path)

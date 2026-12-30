@@ -1,3 +1,4 @@
+import re
 import shutil
 import stat
 import tempfile
@@ -16,12 +17,16 @@ from app.core.logging import get_logger
 from app.core.upload_lease import UPLOAD_GATE_NAME, UPLOAD_LEASE_NAME, UploadLease
 from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.schemas.dicom import LoadFolderRequest, LoadFolderResponse
+from app.services.registration_recovery import RegistrationRequest
 from app.services.series_registry import SeriesRegistry, series_registry
 
 
 logger = get_logger(__name__)
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 SUPPORTED_ARCHIVE_SUFFIXES = frozenset({".zip", ".7z", ".rar"})
+# Earlier releases used a bare uuid4().hex, then added the normalized
+# workspace prefix. Both names predate lease files in upload directories.
+_UPLOAD_SESSION = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}-)?[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}")
 
 
 class DicomUploadService:
@@ -62,16 +67,18 @@ class DicomUploadService:
 
     def cleanup_uploads(self) -> int:
         upload_root = self._resolve_upload_root()
+        if upload_root.is_symlink() or upload_root.is_junction():
+            return 0
         cutoff_timestamp = time.time() - self._max_age_seconds
         deleted_count = 0
         try:
             candidates = list(upload_root.iterdir())
         except OSError as exc:
-            logger.debug("failed to list upload root %s: %s", upload_root, exc)
+            logger.debug("failed to list upload root error_type=%s", type(exc).__name__)
             return 0
 
         for path in candidates:
-            if not path.is_dir():
+            if not _UPLOAD_SESSION.fullmatch(path.name) or path.is_symlink() or path.is_junction() or not path.is_dir():
                 continue
             try:
                 modified_at = path.stat().st_mtime
@@ -113,16 +120,16 @@ class DicomUploadService:
             resolved_path.relative_to(resolved_root)
         except (OSError, ValueError):
             return None
-        if path.is_symlink() or resolved_path.parent != resolved_root:
+        if path.is_symlink() or path.is_junction() or resolved_path.parent != resolved_root:
             return None
         return resolved_path
 
-    def _create_upload_session(self, path: Path) -> UploadLease:
+    def _create_upload_session(self, path: Path, *, direct_files: bool = False) -> UploadLease:
         # Serialize publication with cleanup so a session is never visible
         # without its owner lock, even during a long upload or extraction.
         with UploadLease(self._resolve_upload_root() / UPLOAD_GATE_NAME, blocking=True):
             path.mkdir()
-            return UploadLease(path / UPLOAD_LEASE_NAME)
+            return UploadLease(path / UPLOAD_LEASE_NAME, upload_kind="files" if direct_files else "archive")
 
     def _delete_upload_dir(self, path: Path, *, cutoff_timestamp: float | None = None) -> bool:
         resolved_path = self._resolve_upload_child(path)
@@ -142,7 +149,7 @@ class DicomUploadService:
                 shutil.rmtree(resolved_path)
             return True
         except OSError as exc:
-            logger.debug("failed to delete upload directory %s: %s", resolved_path, exc)
+            logger.debug("failed to delete upload directory error_type=%s", type(exc).__name__)
             return False
 
     @staticmethod
@@ -462,19 +469,27 @@ class DicomUploadService:
 
     def _load_uploaded_session(
         self, session_dir: Path, workspace_id: str, source_lease: UploadLease,
+        registration: RegistrationRequest | None,
     ) -> LoadFolderResponse:
         response = series_registry.load_folder(
             LoadFolderRequest(folderPath=str(session_dir)),
             workspace_id=workspace_id,
             source_lease=source_lease,
+            registration=registration,
         )
-        session_dir.touch()
+        # A pure reselection retains the original lease. Discard only this
+        # request's unreferenced staging directory, never a published source.
+        if source_lease.close_if_unpublished():
+            self._delete_upload_dir(session_dir)
+        else:
+            session_dir.touch()
         return response
 
     def load_archive_path(
         self,
         archive_path: str,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
+        registration: RegistrationRequest | None = None,
     ) -> LoadFolderResponse:
         source_path = Path(archive_path).expanduser().resolve()
         if not source_path.is_file() or self._archive_suffix(source_path) is None:
@@ -494,15 +509,14 @@ class DicomUploadService:
             if not extracted_files:
                 raise HTTPException(status_code=400, detail="Archive does not contain DICOM candidate files")
             logger.info(
-                "local compressed DICOM import session=%s format=%s files=%s entries=%s extracted_bytes=%s root=%s",
+                "local compressed DICOM import session=%s format=%s files=%s entries=%s extracted_bytes=%s",
                 session_id,
                 source_path.suffix.lower(),
                 extracted_files,
                 entry_count,
                 extracted_bytes,
-                session_dir,
             )
-            return self._load_uploaded_session(session_dir, normalized_workspace_id, source_lease)
+            return self._load_uploaded_session(session_dir, normalized_workspace_id, source_lease, registration)
         except BaseException:
             source_lease.close_if_unpublished()
             self._delete_upload_dir(session_dir)
@@ -513,6 +527,7 @@ class DicomUploadService:
         files: list[UploadFile],
         relative_paths: list[str] | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
+        registration: RegistrationRequest | None = None,
     ) -> LoadFolderResponse:
         settings = get_settings()
         if not files:
@@ -539,7 +554,8 @@ class DicomUploadService:
         session_id = uuid4().hex
         normalized_workspace_id = normalize_workspace_id(workspace_id)
         session_dir = upload_root / f"{normalized_workspace_id.replace(':', '_')}-{session_id}"
-        source_lease = self._create_upload_session(session_dir)
+        direct_files = not any(self._archive_suffix(path) for _, _, path in upload_items)
+        source_lease = self._create_upload_session(session_dir, direct_files=direct_files)
 
         total_bytes = 0
         saved_count = 0
@@ -571,15 +587,14 @@ class DicomUploadService:
                 archive_path.unlink(missing_ok=True)
 
             logger.info(
-                "web dicom upload session=%s files=%s extracted=%s skipped=%s bytes=%s root=%s",
+                "web dicom upload session=%s files=%s extracted=%s skipped=%s bytes=%s",
                 session_id,
                 saved_count,
                 extracted_count,
                 skipped_count,
                 total_bytes,
-                session_dir,
             )
-            return self._load_uploaded_session(session_dir, normalized_workspace_id, source_lease)
+            return self._load_uploaded_session(session_dir, normalized_workspace_id, source_lease, registration)
         except BaseException:
             source_lease.close_if_unpublished()
             self._delete_upload_dir(session_dir)

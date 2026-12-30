@@ -92,8 +92,11 @@ def test_copy_storage_never_overwrites_an_existing_file(tmp_path):
         service._executor.shutdown()
 
 
-def test_clear_during_copy_does_not_run_queued_jobs_in_another_workspace(tmp_path, monkeypatch):
-    service = DicomDeidentifyJobService(temp_root=tmp_path)
+def test_clear_during_copy_does_not_run_queued_jobs_in_another_workspace(tmp_path, monkeypatch, named_sources):
+    paths, _ = named_sources
+    original = [path.read_bytes() for path in paths]
+    spool = tmp_path / "spool"
+    service = DicomDeidentifyJobService(temp_root=spool)
     started, resume = Event(), Event()
     workspaces = []
 
@@ -101,17 +104,23 @@ def test_clear_during_copy_does_not_run_queued_jobs_in_another_workspace(tmp_pat
         workspaces.append(workspace_id)
         started.set()
         assert resume.wait(timeout=5)
-        return DicomDeidentifyArtifact(b"test", "copy.zip", "application/zip", 1, "zip", "copy")
+        return DicomDeidentifyArtifact(b"test", "copy.zip", "application/zip", 1, "zip", "copy",
+                                      data_version=payload.expected_data_version)
 
     monkeypatch.setattr("app.services.dicom_deidentify_job_service.dicom_deidentify_service.deidentify_series", create_copy)
-    payload = DicomDeidentifyRequest(seriesId="same-id", fieldKeys=["datesAndTimes"])
+
+    def request(workspace):
+        row = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)), workspace)
+        return DicomDeidentifyRequest(seriesId=row.series_id, fieldKeys=["datesAndTimes"])
+
     try:
-        service.create_job(payload, workspace_id="first")
+        service.create_job(request("first"), workspace_id="first")
         assert started.wait(timeout=5)
-        service.create_job(payload, workspace_id="second")
+        service.create_job(request("second"), workspace_id="second")
         service.clear()
     finally:
         resume.set()
         service._executor.shutdown(wait=True)
     assert workspaces == ["first"]
-    assert list(tmp_path.iterdir()) == []
+    assert list(spool.iterdir()) == []
+    assert [path.read_bytes() for path in paths] == original

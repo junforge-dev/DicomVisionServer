@@ -127,3 +127,57 @@ def test_remote_window_only_reset_restores_table_without_resetting_view(lut_view
     assert view.zoom == 1.25
     view.zoom = 1
     assert rendered(view) == [12, 12, 12, 23, 201, 231, 231, 231]
+
+
+@pytest.mark.parametrize("turnaround", [False, True])
+def test_zero_window_delta_keeps_the_original_lut_selection(lut_view, turnaround):
+    view = lut_view
+
+    def drag(action, dx=0):
+        payload = ViewOperationRequest(viewId=view.view_id, opType="window", actionType=action,
+                                       interactionId="window-drag", canvasWidth=64, canvasHeight=64, x=dx, y=0)
+        viewer_service.handle_view_operation(payload, workspace_id=view.workspace_id)
+
+    initial = rendered(view)
+    drag("start")
+    if turnaround:
+        drag("move", 100)
+        assert rendered(view) != initial
+    drag("end")
+    assert rendered(view) == initial
+    meta = snapshot_for(view)[0].header.metadata
+    assert meta["windowFunction"] == "LUT"
+    assert meta["sourceWindow"] == {"ww": 7, "wl": 3.5, "windowFunction": "LINEAR_EXACT"}
+    assert "declaredWindow" not in meta
+
+    # An explicitly chosen window, even with the same numbers, exits the LUT.
+    viewer_service.handle_view_operation(
+        ViewOperationRequest(viewId=view.view_id, opType="window", ww=7, wl=3.5),
+        workspace_id=view.workspace_id,
+    )
+    manual = rendered(view)
+    assert manual != initial
+    drag("start")
+    drag("move", 100)
+    drag("end")
+    assert rendered(view) == manual
+    assert "voiLut" not in snapshot_for(view)[0].header.metadata
+
+
+def test_selecting_the_same_manual_template_after_window_reset_exits_the_table(lut_view):
+    view = lut_view
+    initial = rendered(view)
+    original = snapshot_for(view)[0].header.metadata
+    assert original["windowFunction"] == "LUT"
+    template = original["window_info"]
+    for restore in (False, True, False):
+        viewer_service.handle_view_operation(
+            ViewOperationRequest(viewId=view.view_id, opType="window", **template,
+                                 subOpType="restoreSourceWindow" if restore else None), workspace_id=view.workspace_id,
+        )
+        current = snapshot_for(view)[0].header.metadata
+        assert current["window_info"] == template
+        assert current["sourceWindow"] == original["sourceWindow"]
+        assert current["windowFunction"] == ("LUT" if restore else "LINEAR_EXACT")
+        assert ("voiLut" in current) is restore
+        assert (rendered(view) == initial) is restore

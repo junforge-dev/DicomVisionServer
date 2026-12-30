@@ -1,12 +1,12 @@
 # Experimental 3D WebRTC transport
 
-The `feature/webrtc-3d` branch keeps Socket.IO for viewer operations, progress,
-metadata, errors, and settled lossless stills. Interactive 3D RGB previews move
-to a WebRTC video track.
-The transport is selected once when the server starts; it is not a viewer UI
-preference and cannot be hot-switched.
+The server uses WebP over Socket.IO by default. Enabling WebRTC moves
+interactive 3D previews to a video track. Viewer operations, progress,
+metadata, errors and settled lossless stills stay on Socket.IO.
 
-Copy `.env.example` to `.env` and select one transport:
+The server selects the transport at startup. For a new installation, copy
+`.env.example` to `.env` in the server working directory. The example selects
+`webp`. To try WebRTC, set the following values in `.env` and restart the server.
 
 ```bash
 DICOMVISION_3D_TRANSPORT=webrtc
@@ -44,30 +44,41 @@ rate controller spends more of that bitrate on each rendered frame. RTP timestam
 still follow actual render arrival time rather than pretending frames are evenly
 spaced.
 
-For local/LAN testing, host ICE candidates are normally sufficient. Public cloud
-deployments should configure STUN and TURN using a JSON array:
+For local testing, host ICE candidates are usually sufficient. If your WebRTC
+deployment needs STUN or TURN, export `DICOMVISION_WEBRTC_ICE_SERVERS` in the
+server process environment before launch. The server's `.env` reader ignores
+this variable. With WebP, including when an unrecognized transport falls back
+to WebP at startup, the server skips the variable and returns `iceServers: []`.
+
+**Browsers can read the ICE configuration.** When WebRTC is enabled, the
+`webrtc_3d_config` reply includes TURN usernames and credentials. Supply only
+short-lived, restricted credentials intended for clients. Never include a
+long-lived password or a TURN signing secret. Replace the placeholders below
+with values supplied by your deployment environment.
 
 ```bash
 export DICOMVISION_WEBRTC_ICE_SERVERS='[
-  {"urls":"stun:stun.example.com:3478"},
+  {"urls":"stun:stun.example.invalid:3478"},
   {
-    "urls":["turn:turn.example.com:3478?transport=udp","turns:turn.example.com:5349?transport=tcp"],
-    "username":"dicomvision",
-    "credential":"replace-me"
+    "urls":["turn:turn.example.invalid:3478?transport=udp","turns:turn.example.invalid:5349?transport=tcp"],
+    "username":"<temporary-user>",
+    "credential":"<short-lived-client-credential>"
   }
 ]'
 ```
 
-Run the same benchmark for both transports before changing the default:
+Run each benchmark with the server already started in the matching mode.
+The script's `--transport` option does not switch the server. These examples
+assume a loopback service on port 8000 and a synthetic DICOM folder.
 
 ```bash
 uv run python scripts/benchmark_3d_transport.py \
-  --server http://127.0.0.1:8100 \
+  --server http://127.0.0.1:8000 \
   --folder /path/to/dicom \
   --transport webp
 
 uv run python scripts/benchmark_3d_transport.py \
-  --server http://127.0.0.1:8100 \
+  --server http://127.0.0.1:8000 \
   --folder /path/to/dicom \
   --transport webrtc
 ```

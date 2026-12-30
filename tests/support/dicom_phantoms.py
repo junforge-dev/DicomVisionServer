@@ -12,6 +12,8 @@ from pydicom.uid import (
     generate_uid,
 )
 
+CT_PATIENT_ID = "SYNTHETIC-TRUTH"
+
 
 @dataclass(frozen=True)
 class SyntheticDicomSeries:
@@ -108,7 +110,7 @@ def write_ct_series(
         if temporal_position_identifier is not None:
             dataset.TemporalPositionIdentifier = temporal_position_identifier
         dataset.PatientName = "Synthetic^Truth"
-        dataset.PatientID = "SYNTHETIC-TRUTH"
+        dataset.PatientID = CT_PATIENT_ID
         dataset.Modality = "CT"
         dataset.SeriesDescription = series_description
         dataset.InstanceNumber = int(stored_volume.shape[0] - slice_index)
@@ -178,6 +180,7 @@ def write_pet_bqml_series(
     volume_bqml: np.ndarray,
     *,
     spacing_zyx_mm: tuple[float, float, float] = (2.0, 2.0, 2.0),
+    patient_id: str = "SYNTHETIC-PET",
     patient_weight_kg: float = 70.0,
     patient_height_m: float = 1.75,
     patient_sex: str = "M",
@@ -221,7 +224,7 @@ def write_pet_bqml_series(
         dataset.StudyInstanceUID = study_uid
         dataset.SeriesInstanceUID = series_uid
         dataset.PatientName = "Synthetic^PET"
-        dataset.PatientID = "SYNTHETIC-PET"
+        dataset.PatientID = patient_id
         dataset.PatientWeight = float(patient_weight_kg)
         dataset.PatientSize = float(patient_height_m)
         dataset.PatientSex = str(patient_sex)

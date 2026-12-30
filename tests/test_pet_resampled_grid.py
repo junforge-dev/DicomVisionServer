@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import fastapi_app
-from tests.support.dicom_phantoms import write_ct_series, write_pet_bqml_series
+from tests.support.dicom_phantoms import CT_PATIENT_ID, write_ct_series, write_pet_bqml_series
 
 
 def numeric(response, volume=False):
@@ -38,6 +38,7 @@ def write_pair(folder, *, padding=False, origin_offsets=(0, 0.04, 0.06, 0.03, 0)
         folder / "pet",
         np.broadcast_to(np.arange(5)[:, None, None] * 100, shape),
         spacing_zyx_mm=(2, 1, 1),
+        patient_id=CT_PATIENT_ID,
     )
     for k, path in enumerate(pet.paths):
         ds = pydicom.dcmread(path)

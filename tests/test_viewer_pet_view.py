@@ -83,7 +83,6 @@ def _patch_pet_render_dependencies(
     monkeypatch.setattr(service, "_get_indexed_instance_and_cache", lambda _series, index: (series.instances[index], cached))
     monkeypatch.setattr(service, "_get_stack_spacing_xy", lambda _dataset: (1.0, 1.0))
     monkeypatch.setattr(service, "_build_scale_bar_info", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(service, "_build_visible_measurements", lambda _view: ())
     monkeypatch.setattr(service, "_build_visible_presentation_measurements", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(service, "_build_visible_presentation_annotations", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(service, "_build_stack_orientation_overlay", lambda *_args, **_kwargs: None)
@@ -133,10 +132,12 @@ def test_pet_3d_rejects_surface_and_remove_bed_operations(monkeypatch) -> None:
     assert view.render_3d_mode == "volume"
     assert view.surface_render_config is None
 
-    service._handle_volume_render_options(
-        view,
-        ViewOperationRequest(viewId=view.view_id, opType="volumeRenderOptions", removeBed=True),
-    )
+    with pytest.raises(HTTPException) as failure:
+        service._handle_volume_render_options(
+            view,
+            ViewOperationRequest(viewId=view.view_id, opType="volumeRenderOptions", removeBed=True),
+        )
+    assert failure.value.status_code == 422
     assert view.volume_remove_bed is False
 
 
@@ -340,6 +341,8 @@ def test_pet_auto_fit_keeps_a_safe_margin_for_standalone_and_mpr_views(monkeypat
     )
     mpr_result = service._render_mpr_view(mpr)
     assert mpr.zoom == pytest.approx(9.8)
+    assert mpr_result.meta.transform.fit_zoom == pytest.approx(9.8)
+    assert "Zoom:1x" in mpr_result.meta.corner_info.bottom_right
     assert group.pet_unit == "SUVbw"
     assert mpr_result.meta.pet_info is not None
     assert mpr_result.meta.pet_info.pet_unit == "SUVbw"
@@ -417,8 +420,6 @@ def test_settled_stack_render_keeps_the_full_viewport_canvas(monkeypatch) -> Non
     monkeypatch.setattr("app.services.viewer_service.series_registry.get", lambda *_args, **_kwargs: series)
     monkeypatch.setattr("app.services.viewer_service.dicom_cache.get", lambda *_args, **_kwargs: cached)
     monkeypatch.setattr(service, "_build_scale_bar_info", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(service, "_build_visible_measurements", lambda _view: ())
-    monkeypatch.setattr(service, "_build_visible_annotations", lambda _view: ())
     monkeypatch.setattr(service, "_build_visible_presentation_measurements", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(service, "_build_visible_presentation_annotations", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(service, "_build_stack_orientation_overlay", lambda *_args, **_kwargs: None)

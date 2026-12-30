@@ -10,7 +10,7 @@ from app.schemas.view import ViewCreateRequest
 from app.services.series_registry import series_registry
 from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
-from tests.support.dicom_phantoms import write_ct_series, write_pet_bqml_series
+from tests.support.dicom_phantoms import CT_PATIENT_ID, write_ct_series, write_pet_bqml_series
 from tests.test_dicom_calculation_truth import clear_viewer_state
 
 
@@ -30,7 +30,7 @@ def landmark_series(tmp_path, clear_viewer_state):
         volume[(axis == d) & (lps[d] <= -8)] = HU[neg]
     write_ct_series(tmp_path / "ct", volume, spacing_zyx_mm=(1, 1, 1),
                     orientation=(0, 1, 0, -1, 0, 0), origin_patient_mm=(32, 0, 0))
-    write_pet_bqml_series(tmp_path / "pet", np.ones_like(volume), spacing_zyx_mm=(1, 1, 1))
+    write_pet_bqml_series(tmp_path / "pet", np.ones_like(volume), spacing_zyx_mm=(1, 1, 1), patient_id=CT_PATIENT_ID)
     loaded = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
     return {series.modality: series.series_id for series in loaded.series_list}
 

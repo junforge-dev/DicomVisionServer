@@ -165,3 +165,15 @@ def test_zoom_anchor_keeps_the_image_point_under_the_cursor_stationary() -> None
 
     assert projected[0] == pytest.approx(anchor_canvas[0])
     assert projected[1] == pytest.approx(anchor_canvas[1])
+
+
+@pytest.mark.parametrize("view_type", ["Stack", "PET", "AX", "FusionOverlayAxial", "3D"])
+def test_zoom_at_the_visible_center_does_not_pan(view_type):
+    service = ViewerService()
+    view = ViewRecord(view_id="view-1", series_id="series-1", view_type=view_type, width=500, height=250)
+    # 2D pointing coordinates are sample centers. VTK receives logical viewport edges.
+    shift = 0 if view_type == "3D" else .5
+    payload = _drag_request(op_type="zoom", action_type="move", x=0, y=-25,
+                            anchor_x=250-shift, anchor_y=125-shift)
+    service._apply_zoom_anchor_offset(view, payload, 1., 3.)
+    assert (view.offset_x, view.offset_y) == (0., 0.)

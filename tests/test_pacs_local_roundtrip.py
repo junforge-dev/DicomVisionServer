@@ -46,6 +46,8 @@ def _dicom_bytes(
     dataset.StudyDate = "20260719"
     dataset.StudyDescription = "Local mock PACS study"
     dataset.Modality = "CT"
+    dataset.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    dataset.RescaleType = "HU"
     dataset.SeriesDescription = "Downloaded physical CT"
     dataset.SeriesNumber = 7
     dataset.InstanceNumber = instance_number

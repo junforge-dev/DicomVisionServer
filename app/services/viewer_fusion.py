@@ -12,6 +12,7 @@ from app.core import (
     FUSION_PANE_PET_CORONAL_MIP,
 )
 from app.models.viewer import FusionRegistrationState, MprFrameState
+from app.services.mr_display import apply_scalar_window, finite_pixel_range
 from app.services.mpr import (
     MipConfig,
     PlanePose,
@@ -82,6 +83,11 @@ def _axis_direction_and_spacing(geometry: VolumeGeometry, axis_index: int) -> tu
 
 def clamp_fusion_axial_index(index: int, ct_shape: tuple[int, int, int]) -> int:
     return max(0, min(int(index), int(ct_shape[0]) - 1))
+
+
+def pet_reference_label(index: int, total: int) -> str:
+    """The centre's nearest source slice is a reference, not the sampled plane."""
+    return f"Im: PET ~{index + 1}/{total}"
 
 
 def _map_plane_center_to_volume_axis_index(
@@ -251,12 +257,6 @@ def _resize_plane_to_cover_extent(
     return replace(plane, output_shape=(next_height, next_width))
 
 
-def _window_background_value(pixels: np.ndarray, ww: float | None, wl: float | None) -> float:
-    if ww is not None and wl is not None and float(ww) > 0.0:
-        return float(wl) - float(ww) / 2.0 - 1.0
-    return float(np.nanmin(pixels)) - 1.0 if pixels.size else 0.0
-
-
 def _center_slice_in_output(
     source: np.ndarray,
     output_shape: tuple[int, int],
@@ -402,18 +402,13 @@ def transform_pet_sampling_plane(plane: PlanePose, registration: FusionRegistrat
     )
 
 
-def window_to_uint8(pixels: np.ndarray, ww: float | None, wl: float | None) -> np.ndarray:
-    source = np.asarray(pixels, dtype=np.float32)
+def window_to_uint8(
+    pixels: np.ndarray, ww: float | None, wl: float | None, *, dataset=None, is_pet: bool = False,
+) -> np.ndarray:
     if ww is None or wl is None or float(ww) <= 0.0:
-        pixel_min = float(np.nanmin(source)) if source.size else 0.0
-        pixel_max = float(np.nanmax(source)) if source.size else 1.0
-        ww = max(pixel_max - pixel_min, 1.0)
-        wl = (pixel_min + pixel_max) / 2.0
-    low = float(wl) - float(ww) / 2.0
-    high = float(wl) + float(ww) / 2.0
-    if high <= low:
-        high = low + 1.0
-    return np.clip((source - low) / (high - low) * 255.0, 0.0, 255.0).astype(np.uint8)
+        low, high = finite_pixel_range(pixels)
+        ww, wl = max(high - low, 1.0), (low + high) / 2
+    return apply_scalar_window(pixels, dataset, float(ww), float(wl), is_pet=is_pet)
 
 
 def render_fusion_pixels(
@@ -439,6 +434,7 @@ def render_fusion_pixels(
     interpolation_order: int = 1,
     overlay_pet_layer_only: bool = False,
     overlay_plane_override: PlanePose | None = None,
+    ct_dataset=None,
 ) -> FusionRenderResult:
     ct_shape = tuple(int(value) for value in ct_volume.shape)
     pet_shape = tuple(int(value) for value in pet_volume.shape)
@@ -460,11 +456,12 @@ def render_fusion_pixels(
     reference_world = np.asarray(plane.cursor_center_world, dtype=np.float64)
 
     if pane_role == FUSION_PANE_PET_CORONAL_MIP:
-        pet_mip = np.max(np.asarray(pet_volume, dtype=np.float32), axis=1)
+        pet_mip = np.fmax.reduce(np.asarray(pet_volume, dtype=np.float32), axis=1)
         pet_mip = np.flipud(pet_mip)
-        pet_uint8 = window_to_uint8(pet_mip, pet_window_width, pet_window_center)
+        pet_uint8 = window_to_uint8(pet_mip, pet_window_width, pet_window_center, is_pet=True)
         pet_display_preset = normalize_pseudocolor_preset(pet_mip_pseudocolor_preset)
         pet_rgb = apply_pseudocolor(pet_uint8, pet_display_preset)
+        pet_rgb[~np.isfinite(pet_mip)] = 0
         row_world, row_spacing = _axis_direction_and_spacing(pet_geometry, 0)
         col_world, col_spacing = _axis_direction_and_spacing(pet_geometry, 2)
         return FusionRenderResult(
@@ -495,7 +492,7 @@ def render_fusion_pixels(
             _center_slice_in_output(
                 ct_source_slice,
                 plane.output_shape,
-                fill_value=_window_background_value(ct_source_slice, ct_window_width, ct_window_center),
+                fill_value=np.nan,
             )
             if pane_role in {FUSION_PANE_CT_AXIAL, FUSION_PANE_OVERLAY_AXIAL}
             else ct_source_slice
@@ -506,11 +503,6 @@ def render_fusion_pixels(
         else plane
     )
     pet_slice_index = _map_plane_center_to_volume_axis_index(pet_plane, pet_geometry, pet_shape)
-    pet_background_value = _window_background_value(
-        np.asarray(pet_volume, dtype=np.float32),
-        pet_window_width,
-        pet_window_center,
-    )
     pet_slice = reslice_plane(
         pet_volume,
         pet_geometry,
@@ -518,10 +510,10 @@ def render_fusion_pixels(
         MipConfig(enabled=False),
         interpolation_order=interpolation_order,
         boundary_mode="constant",
-        boundary_cval=pet_background_value,
+        boundary_cval=np.nan,
     )
     if pane_role == FUSION_PANE_CT_AXIAL:
-        ct_uint8 = window_to_uint8(ct_slice, ct_window_width, ct_window_center)
+        ct_uint8 = window_to_uint8(ct_slice, ct_window_width, ct_window_center, dataset=ct_dataset)
         ct_display_preset = normalize_pseudocolor_preset(ct_pseudocolor_preset)
         return FusionRenderResult(
             pixels=apply_pseudocolor(ct_uint8, ct_display_preset),
@@ -543,10 +535,11 @@ def render_fusion_pixels(
             ct_window_center=ct_window_center,
         )
 
-    pet_uint8 = window_to_uint8(pet_slice, pet_window_width, pet_window_center)
+    pet_uint8 = window_to_uint8(pet_slice, pet_window_width, pet_window_center, is_pet=True)
     if pane_role == FUSION_PANE_PET_AXIAL:
         pet_display_preset = normalize_pseudocolor_preset(pet_standalone_pseudocolor_preset)
         pet_rgb = apply_pseudocolor(pet_uint8, pet_display_preset)
+        pet_rgb[~np.isfinite(pet_slice)] = 0
         return FusionRenderResult(
             pixels=pet_rgb,
             spacing_xy=(plane.pixel_spacing_col_mm, plane.pixel_spacing_row_mm),
@@ -601,7 +594,7 @@ def render_fusion_pixels(
 
     if ct_slice is None:
         ct_slice = np.asarray(ct_volume[axial_index, :, :], dtype=np.float32)
-    ct_uint8 = window_to_uint8(ct_slice, ct_window_width, ct_window_center)
+    ct_uint8 = window_to_uint8(ct_slice, ct_window_width, ct_window_center, dataset=ct_dataset)
     ct_rgb = apply_pseudocolor(ct_uint8, ct_pseudocolor_preset)
     pet_alpha = np.clip(float(alpha), 0.0, 1.0)
     pet_mask = (pet_uint8.astype(np.float32) / 255.0)[..., None]

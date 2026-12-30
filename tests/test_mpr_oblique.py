@@ -226,6 +226,30 @@ def test_mpr_render_by_id_uses_view_state_snapshot(monkeypatch) -> None:
     assert snapshot.view_group.mpr_revision == 7
 
 
+@pytest.mark.parametrize("view_type", ["MPR", "COR", "SAG"])
+@pytest.mark.parametrize("canvas", [(240, 240), (129, 100)])
+def test_mpr_fit_reads_only_plane_geometry_and_preserves_axial_index(monkeypatch, view_type, canvas):
+    service, series, volume = _build_service_with_stubbed_series(monkeypatch)
+    group, view = _build_axial_view(service, series, volume)
+    view.view_type = view_type
+    view.current_index = 1
+    width, height = canvas
+
+    def fail_reslice(*args, **kwargs):
+        raise AssertionError("fitting an MPR view must not sample or cache pixel data")
+
+    monkeypatch.setattr(service, "_extract_mpr_plane", fail_reslice)
+    zoom = service._calculate_mpr_fit_zoom_for_size(
+        view, series, volume, canvas_width=width, canvas_height=height,
+    )
+    # Independent dimensions of the three orthogonal views of a 5 x 6 x 7 grid.
+    rows, columns = {"MPR": (6, 7), "COR": (5, 7), "SAG": (5, 6)}[view_type]
+    assert zoom == pytest.approx(min(width / columns, height / rows))
+    assert view.current_index == (2 if view_type == "MPR" else 1)
+    assert (view.width, view.height) == (240, 240)
+    assert group.mpr_cursor is not None
+
+
 def test_mpr_state_update_payload_builds_crosshair_metadata_without_reslice(monkeypatch) -> None:
     service, series, volume = _build_service_with_stubbed_series(monkeypatch)
     group, axial_view = _build_axial_view(service, series, volume)
@@ -2051,7 +2075,10 @@ def test_mpr_fast_preview_includes_backend_corner_state(monkeypatch) -> None:
     assert result.meta.scale_bar.label == "10 cm"
     assert result.meta.orientation is not None
     assert "W: 512 L: 42" in result.meta.corner_info.bottom_left
-    assert "Zoom:1.5x" in result.meta.corner_info.bottom_right
+    # Full 7 by 6 plane on a 240 by 240 viewport, even if the preview is sampled smaller.
+    assert result.meta.transform.zoom == 1.5
+    assert result.meta.transform.fit_zoom == pytest.approx(240 / 7)
+    assert "Zoom:0.04x" in result.meta.corner_info.bottom_right
     assert all(not line.startswith("X:") for line in result.meta.corner_info.bottom_right)
     assert "coordinates" not in result.meta.corner_info.tags
 

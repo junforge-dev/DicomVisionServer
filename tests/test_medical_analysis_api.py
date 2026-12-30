@@ -288,6 +288,75 @@ def test_mtf_invalid_spacing_cannot_produce_physical_frequency(tmp_path: Path, r
     assert metrics["nyquistW"] == metrics["nyquistH"] == .5
 
 
+@pytest.mark.parametrize(("rotation", "flip", "linear"), [
+    (0, False, [[4, 0], [0, 6]]),
+    (90, True, [[0, -6], [-4, 0]]),
+])
+@pytest.mark.parametrize("width,height", [(480, 320), (481, 321), (480, 321), (481, 320)])
+def test_mtf_displayed_source_edges_address_the_original_point_source(
+        tmp_path, rotation, flip, linear, width, height):
+    from app.services.viewer_service import viewer_service
+
+    path = tmp_path / "source-edges.dcm"
+    pixels = np.zeros((65, 65), dtype=np.uint16)
+    pixels[24, 40] = 1200
+    _write_ct_dicom(path, pixels, pixel_spacing=(.75, .5))
+    view = _register_stack_view(path)
+    view.width, view.height = width, height
+    view.zoom, view.offset_x, view.offset_y = 8, 13, -9
+    view.rotation_degrees, view.hor_flip = rotation, flip
+    view.window_width, view.window_center = 1201, 600.5
+    rendered = viewer_service.render_view_by_id(view.view_id, image_format="png")
+    plane = rendered.meta.mtf_plane
+    assert plane is not None
+    assert plane.spacing_xy_mm == (.5, .75)
+    canvas = np.array([width, height])
+    size = np.array([plane.width, plane.height])
+
+    # Locate the peak on the decoded bitmap independently of the published ROI matrix.
+    image = np.asarray(Image.open(BytesIO(rendered.image_bytes)).convert("L"))
+    # Source coordinates name sample centers. Canvas edge coordinates put the
+    # central sample at W/2, H/2, halfway between pixels for even dimensions.
+    center = canvas / 2 + [13, -9]
+    point = np.array([40., 24.])
+    source_center = (size - 1) / 2
+    expected_edge = np.asarray(linear) @ (point - source_center) + center
+    # Nearest raster centers straddle the marker for each even dimension.
+    x, y = expected_edge - .5
+    expected_peaks = {(row, col)
+                      for row in [int(np.floor(y)), int(np.ceil(y))]
+                      for col in [int(np.floor(x)), int(np.ceil(x))]}
+    peaks = np.argwhere(image == image.max())
+    assert set(map(tuple, peaks)) == expected_peaks
+    # Bilinear sampling of a single bright source has separable tent weights.
+    pitch = np.abs(linear).sum(axis=1)
+    distance = np.abs(expected_edge - .5 - np.rint(expected_edge - .5))
+    # This manual LINEAR_EXACT window spans [0, 1201], with byte truncation.
+    peak = 1200 * np.prod(1 - distance / pitch)
+    assert image.max() == int(255 * peak / 1201)
+    measured_edge = peaks.mean(axis=0)[::-1] + .5
+    a, b, c, d, e, f = plane.matrix
+
+    def to_source_pixel(edge):
+        source = np.linalg.solve([[a, c], [b, d]], (edge / canvas) - [e, f])
+        return source * size - .5
+
+    corners = np.array([[32.125, 16.875], [48.875, 32.125]])
+    canvas_edges = (corners - source_center) @ np.transpose(linear) + center
+    source = [to_source_pixel(point).tolist() for point in canvas_edges]
+    result = TestClient(fastapi_app).post("/api/v1/view/mtf/analyze", json={
+        "viewId": view.view_id, "viewportKey": "single", "points": [],
+        "expectedFrameId": rendered.meta.frame_id, "sourceSliceIndex": plane.slice_index,
+        "sourceRegion": {"sopInstanceUid": plane.sop_instance_uid, "pixelCorners": source},
+    })
+    assert result.status_code == 200
+    assert result.json()["metrics"]["peakValue"] == 1200
+    assert result.json()["metrics"]["sampleCount"] == 16 * 16
+    np.testing.assert_allclose(source, corners, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(to_source_pixel(measured_edge), point, rtol=0, atol=1e-10)
+    assert plane.model_dump(by_alias=True)["pixelOrigin"] == "edge"
+
+
 def test_mtf_explicit_source_box_is_not_reprojected_by_the_server(tmp_path: Path) -> None:
     pixels = np.zeros((65, 65), dtype=np.uint16)
     pixels[24, 40] = 1200

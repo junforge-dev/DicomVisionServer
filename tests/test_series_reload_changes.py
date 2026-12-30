@@ -1,3 +1,6 @@
+from functools import partial
+from io import BytesIO
+
 import numpy as np
 import pydicom
 import pytest
@@ -8,6 +11,148 @@ from app.main import fastapi_app
 from app.services.series_registry import series_registry
 from tests.support.dicom_phantoms import write_ct_series
 from tests.test_gsps_import import _create_gsps
+
+
+def _register(client, path, sequence, revision="0"):
+    result = client.post("/api/v1/dicom/loadFolder", json={"folderPath": str(path)},
+                         headers={"X-DicomVision-Registration": f"viewer:{sequence}:{revision}"})
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
+def test_missed_registration_recovers_detached_gsps_without_reloading_other_series(tmp_path):
+    from tests.test_patient_authority import _qualify, A, B
+
+    owner = "retry-standalone-gsps"
+    load = partial(_register, TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": owner}))
+
+    try:
+        paths = write_ct_series(tmp_path / "image", np.ones((3, 5, 6))).paths
+        source = [_qualify(path, A) for path in paths]
+        doc = paths[0].parent / "state.dcm"
+        _create_gsps(doc, source[0])
+        other = write_ct_series(tmp_path / "other", np.ones((2, 5, 6))).paths[0]
+        first = load(paths[0].parent, 1)
+        image_id = first["seriesId"]
+        assert series_registry.get(image_id, owner).presentation_states_by_sop_uid
+        before = load(other, 2, first["registrationRevision"])
+        assert not before.get("registrationRecovery")
+        applied = before["registrationRevision"]
+        _qualify(doc, B)
+        lost = load(doc, 3, applied)
+        assert lost["changedSeriesIds"] == [image_id]
+        assert not series_registry.get(image_id, owner).presentation_states_by_sop_uid
+        # The client never received this response. Repeating the import alone has no new delta.
+        retry = load(doc, 4, applied)
+        assert retry["changedSeriesIds"] == [image_id]
+        assert image_id not in retry["retiredMaskSeriesIds"]
+        recovery = retry["registrationRecovery"]
+        assert set(recovery["activeSeriesIds"]) == {image_id, before["seriesId"], retry["seriesId"]}
+        assert [(s["seriesId"], s["instanceCount"]) for s in recovery["seriesList"]] == [(image_id, 3)]
+        assert retry["seriesId"] == lost["seriesId"]
+        repeat = load(doc, 5, retry["registrationRevision"])
+        assert not repeat["changedSeriesIds"] and not repeat.get("registrationRecovery")
+
+        # Losing the reverse change must also retire the prior unattached document's tag tab.
+        _qualify(doc, A)
+        load(doc, 6, repeat["registrationRevision"])
+        attached = load(doc, 7, repeat["registrationRevision"])
+        assert retry["seriesId"] not in attached["registrationRecovery"]["activeSeriesIds"]
+        assert image_id in attached["changedSeriesIds"]
+    finally:
+        series_registry.clear(owner)
+
+
+def test_missed_registration_before_first_acknowledgement_and_shared_import_paths(tmp_path, monkeypatch):
+    from app.api.routes import dicom as routes
+    from app.services.dicom_upload_service import DicomUploadService
+
+    owner = "retry-unacknowledged"
+    client = TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": owner})
+    monkeypatch.setattr(routes, "dicom_upload_service", DicomUploadService(upload_root=tmp_path / "files"))
+    path = write_ct_series(tmp_path / "image", np.ones((1, 4, 5))).paths[0]
+    doc = tmp_path / "state.dcm"
+    _create_gsps(doc, pydicom.dcmread(path))
+    folder = "/api/v1/dicom/loadFolder"
+    try:
+        # A previous registration through another entry point, e.g. a PACS download.
+        legacy = client.post(folder, json={"folderPath": str(path)}).json()
+        assert "registrationRevision" not in legacy and "registrationRecovery" not in legacy
+        image = legacy["seriesId"]
+        assert _register(client, doc, 1)["changedSeriesIds"] == [image]
+        monkeypatch.setattr(routes, "_resolve_sample_dicom_path", lambda: str(doc))
+        sample = client.post("/api/v1/dicom/loadSample", headers={"X-DicomVision-Registration": "viewer:2:0"}).json()
+        assert sample["changedSeriesIds"] == [image]
+        revision = sample["registrationRevision"]
+        # An identical image rescan retires mask state only. A separate new series must
+        # not be treated as a replacement if the caller has since opened it for editing.
+        rescan = client.post(folder, json={"folderPath": str(path)})
+        assert rescan.json()["retiredMaskSeriesIds"] == [image]
+        other = write_ct_series(tmp_path / "other", np.zeros((1, 4, 5))).paths[0]
+        added = client.post(folder, json={"folderPath": str(other)}).json()
+        upload = write_ct_series(tmp_path / "upload", np.zeros((1, 4, 5))).paths[0]
+        result = client.post("/api/v1/dicom/upload", files={"files": ("i.dcm", upload.read_bytes())},
+                             headers={"X-DicomVision-Registration": f"viewer:3:{revision}"}).json()
+        assert image in result["retiredMaskSeriesIds"]
+        assert not result["changedSeriesIds"]
+        assert not result["registrationRecovery"]["seriesList"]
+        assert added["seriesId"] in result["registrationRecovery"]["activeSeriesIds"]
+    finally:
+        series_registry.clear(owner)
+
+
+def test_registration_order_and_recovery_are_scoped_to_one_live_workspace(tmp_path):
+    owners = ("retry-owner", "retry-independent")
+    path = write_ct_series(tmp_path, np.ones((1, 4, 5))).paths[0]
+    client = TestClient(fastapi_app)
+
+    def load(owner, sequence, revision="0"):
+        return client.post("/api/v1/dicom/loadFolder", json={"folderPath": str(path)}, headers={
+            "X-DicomVision-Workspace-Id": owner, "X-DicomVision-Registration": f"viewer:{sequence}:{revision}"})
+
+    try:
+        previous = load(owners[0], 3).json()
+        old = series_registry.get(previous["seriesId"], owners[0])
+        assert load(owners[0], 2).status_code == 409
+        assert series_registry.get(old.series_id, owners[0]) is old
+        revision = previous["registrationRevision"]
+        other = load(owners[1], 2, revision).json()
+        assert other["registrationRevision"] != revision
+        assert old.series_id not in other["registrationRecovery"]["activeSeriesIds"]
+        assert load(owners[0], 4, revision).json().get("registrationRecovery") is None
+        series_registry.clear(owners[0])
+        reopened = load(owners[0], 1, revision).json()
+        assert reopened["registrationRevision"] != revision
+        assert old.series_id not in reopened["registrationRecovery"]["activeSeriesIds"]
+        assert not load(owners[1], 3, other["registrationRevision"]).json().get("registrationRecovery")
+    finally:
+        for owner in owners:
+            series_registry.clear(owner)
+
+
+def test_missed_registration_invalidates_a_reappearing_tag_under_its_existing_id(tmp_path):
+    owner = "retry-reappearing-tag"
+    load = partial(_register, TestClient(fastapi_app, headers={"X-DicomVision-Workspace-Id": owner}))
+    image = write_ct_series(tmp_path, np.ones((1, 4, 5))).paths[0]
+    doc = tmp_path / "state.dcm"
+    _create_gsps(doc, pydicom.dcmread(image))
+
+    try:
+        first = load(doc, 1)
+        tag_id = first["seriesId"]
+        revision = first["registrationRevision"]
+        hidden = load(image, 2, revision)
+        assert hidden["removedSeriesIds"] == [tag_id]
+        # The hidden state was never seen by the viewer. Its tag tab is still open.
+        state = pydicom.dcmread(doc)
+        state.ReferencedSeriesSequence[0].SeriesInstanceUID = generate_uid()
+        state.save_as(doc, enforce_file_format=True)
+        visible = load(doc, 3, revision)
+        assert visible["seriesId"] == tag_id
+        assert tag_id in visible["changedSeriesIds"]
+        assert tag_id not in load(doc, 4, visible["registrationRevision"])["changedSeriesIds"]
+    finally:
+        series_registry.clear(owner)
 
 
 @pytest.mark.parametrize("conflict", ["PatientID", "IssuerOfPatientID", "StudyInstanceUID", "Modality"])
@@ -378,7 +523,20 @@ def test_tag_operations_never_use_a_new_patient_under_the_old_registration(tmp_p
         response = client.post(f"/api/v1/dicom/{entry}", json=payload)
         assert response.status_code == 409
         assert "REPLACED-PATIENT" not in response.text
-        assert client.post("/api/v1/dicom/loadFolder", json=folder).status_code == 200
-        assert client.post(f"/api/v1/dicom/{entry}", json=payload).status_code == 200
+        reloaded = client.post("/api/v1/dicom/loadFolder", json=folder)
+        assert reloaded.status_code == 200
+        new_id = reloaded.json()["seriesId"]
+        assert new_id and new_id != sid and reloaded.json()["removedSeriesIds"] == [sid]
+        stale = client.post(f"/api/v1/dicom/{entry}", json=payload)
+        assert stale.status_code == 404 and "REPLACED-PATIENT" not in stale.text
+        # Only a new selection may access a replacement patient.
+        result = client.post(f"/api/v1/dicom/{entry}", json={**payload, "seriesId": new_id})
+        assert result.status_code == 200
+        if entry == "tags":
+            assert result.json()["seriesId"] == new_id
+            assert next(t["value"] for t in result.json()["items"] if t["keyword"] == "PatientID") == "REPLACED-PATIENT"
+        else:
+            assert pydicom.dcmread(BytesIO(result.content)).PatientID == "TEST-ID"
+            assert pydicom.dcmread(source).PatientID == "REPLACED-PATIENT"
     finally:
         series_registry.clear(owner)

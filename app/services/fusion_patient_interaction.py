@@ -6,7 +6,29 @@ import numpy as np
 from fastapi import HTTPException
 
 from app.models.viewer import FusionRegistrationState
+from app.services.mpr import PlanePose
 from app.services.viewer_fusion import build_ct_axial_plane
+
+
+class ManualRegistrationRejected(HTTPException):
+    def __init__(self, *, disabled: bool) -> None:
+        super().__init__(409, detail={
+            "code": "manual-registration-disabled" if disabled else "registration-gesture-expired",
+            "message": "Manual fusion registration is disabled." if disabled else "Restart the registration gesture.",
+        })
+
+
+def registration_drag_key(payload):
+    return payload.view_id, (payload.sub_op_type or "translate").strip().lower(), payload.interaction_id
+
+
+def expired_canvas_drag(group, payload) -> bool:
+    return (
+        getattr(group, "fusion_manual_registration", None) is True
+        and payload.coordinate_space != "patient-lps"
+        and payload.action_type in {"move", "end"}
+        and group.fusion_manual_drag != registration_drag_key(payload)
+    )
 
 
 @dataclass
@@ -23,6 +45,7 @@ class PatientFusionDrag:
     col: np.ndarray
     origin: tuple[float, float, float]
     last_angle: float | None
+    sampling_sign: int
     angle: float = 0.0
 
 
@@ -37,6 +60,36 @@ def _angle(point, pivot, row, col):
     delta = point - pivot
     x, y = float(delta @ col), float(delta @ row)
     return float(np.arctan2(y, x)) if np.hypot(x, y) > 1e-6 else None
+
+
+def sampling_angle_sign(plane: PlanePose) -> int:
+    """Convert displayed column-to-row turns to the existing .br sampling convention."""
+    # The stored rotation maps CT output samples into PET, so its effect on
+    # visible landmarks is the inverse rotation around the slice axis. The
+    # slice direction may point either way relative to the two in-plane axes.
+    orientation = float(np.cross(plane.col_world, plane.row_world) @ plane.normal_world)
+    if not np.isfinite(orientation) or abs(orientation) < 1e-6:
+        raise HTTPException(422, "Fusion registration requires a valid CT plane")
+    return -1 if orientation > 0 else 1
+
+
+def rotate_around_registration_pivot(
+    origin: tuple[float, float, float],
+    pivot_row: float,
+    pivot_col: float,
+    turn_degrees: float,
+    sampling_sign: int,
+) -> tuple[float, float, float]:
+    """Rotate translation in the displayed CT plane, but store the inverse sampling angle."""
+    row, col, rotation = origin
+    angle = np.deg2rad(turn_degrees)
+    cos, sin = float(np.cos(angle)), float(np.sin(angle))
+    dx, dy = col - pivot_col, row - pivot_row
+    return (
+        pivot_row + sin * dx + cos * dy,
+        pivot_col + cos * dx - sin * dy,
+        rotation + sampling_sign * turn_degrees,
+    )
 
 
 def apply_patient_fusion_registration(service, view, payload):
@@ -62,6 +115,7 @@ def apply_patient_fusion_registration(service, view, payload):
             plane.row_world.copy(), plane.col_world.copy(),
             (registration.translate_row_mm, registration.translate_col_mm, registration.rotation_degrees),
             _angle(anchor, pivot, plane.row_world, plane.col_world),
+            sampling_angle_sign(plane),
         )
         # Numeric previews resample the registered layer; never build a legacy canvas cache.
         service._fusion_registration_preview_drags.pop(group.group_id, None)
@@ -86,12 +140,9 @@ def apply_patient_fusion_registration(service, view, payload):
         drag.last_angle = angle
         pivot_delta = drag.pivot - drag.center
         pivot_row, pivot_col = float(pivot_delta @ drag.row), float(pivot_delta @ drag.col)
-        cos, sin = np.cos(drag.angle), np.sin(drag.angle)
-        row, col = (
-            pivot_row + sin * (col - pivot_col) + cos * (row - pivot_row),
-            pivot_col + cos * (col - pivot_col) - sin * (row - pivot_row),
+        row, col, rotation = rotate_around_registration_pivot(
+            drag.origin, pivot_row, pivot_col, float(np.rad2deg(drag.angle)), drag.sampling_sign,
         )
-        rotation += float(np.rad2deg(drag.angle))
     group.fusion_registration = FusionRegistrationState(
         translate_row_mm=float(row), translate_col_mm=float(col), rotation_degrees=float(rotation), saved=False,
     )

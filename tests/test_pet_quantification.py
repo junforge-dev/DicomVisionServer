@@ -161,6 +161,7 @@ def test_real_world_value_mapping_controls_explicit_percent_id_per_gram() -> Non
     mapping.RealWorldValueIntercept = 3.0
     unit = Dataset()
     unit.CodeValue = "%ID/g"
+    unit.CodingSchemeDesignator = "UCUM"
     unit.CodeMeaning = "Percent Injected Dose per Gram"
     mapping.MeasurementUnitsCodeSequence = [unit]
     dataset.RealWorldValueMappingSequence = [mapping]

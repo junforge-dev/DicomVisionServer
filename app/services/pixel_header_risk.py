@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
+from isotome_core.image_facts import pixel_identity_flag
 from pydicom.filereader import read_partial
 
 from app.core.source_file import FileStamp
@@ -68,8 +69,11 @@ def _instance_risk(path: Path, expected_uid: str) -> PixelHeaderRisk:
             if length != 0xFFFFFFFF and stream.tell() + length > size:
                 raise HeaderUnavailable
             if tag in _PIXELS:
-                reached_pixels = length != 0
-                return True
+                if not length or reached_pixels:
+                    raise HeaderUnavailable
+                reached_pixels = True
+            if tag in (0x00280301, 0x00280302):
+                unsafe |= vr not in (None, "CS")
             if tag.group in _GROUPS and tag.element != 0:
                 groups.add(tag.group)
                 if tag.element == 0x3000:
@@ -87,13 +91,16 @@ def _instance_risk(path: Path, expected_uid: str) -> PixelHeaderRisk:
                     unsafe |= vr not in (None, "US") or length != 2
             return False
 
-        ds = read_partial(_HeaderReader(stream), stop_when=inspect, specific_tags=_TAGS)
-        if not reached_pixels:
+        # Inspect the whole top-level dataset, including declarations after
+        # Pixel Data. Skip native samples and defer encapsulated fragments.
+        ds = read_partial(_HeaderReader(stream), stop_when=inspect, specific_tags=_TAGS, defer_size=64)
+        # A top-level item delimiter can stop pydicom before the callback.
+        if not reached_pixels or stream.tell() != size:
             raise HeaderUnavailable
         if not expected_uid or ds.get("SOPInstanceUID") != expected_uid:
             raise HeaderSourceChanged
         sop = ds.get("SOPClassUID")
-        burned = str(ds.get("BurnedInAnnotation", "")).strip().upper()
+        burned = pixel_identity_flag(ds, "BurnedInAnnotation")
         features = str(ds.get("RecognizableVisualFeatures", "")).strip().upper()
         if (unsafe or not sop or sop.type != "SOP Class" or "Image Storage" not in sop.name
                 or burned == "YES" or features not in {"", "NO"}):

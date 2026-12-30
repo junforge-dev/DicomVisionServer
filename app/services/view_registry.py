@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from threading import RLock
 from uuid import uuid4
@@ -19,8 +20,9 @@ from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.models.viewer import SeriesRecord, ViewRecord
 from app.schemas.view import ViewCreateRequest, ViewCreateResponse
 from app.services.dicom_compatibility import get_series_volume_compatibility
-from app.services.four_d_service import four_d_service
+from app.services.four_d_service import four_d_service, require_phase_source
 from app.services.legacy_export_frames import ExportFrame, ExportFrameCache
+from app.services.series_references import require_compatible_fusion_sources
 from app.services.series_registry import series_registry
 from app.services.view_group_registry import view_group_registry
 
@@ -74,11 +76,12 @@ def _is_pet_series(series) -> bool:
 def _resolve_fusion_pair(primary_series_id: str, secondary_series_id: str, workspace_id: str):
     primary = series_registry.get(primary_series_id, workspace_id=workspace_id)
     secondary = series_registry.get(secondary_series_id, workspace_id=workspace_id)
-    if _is_ct_series(primary) and _is_pet_series(secondary):
-        return primary, secondary
     if _is_pet_series(primary) and _is_ct_series(secondary):
-        return secondary, primary
-    raise HTTPException(status_code=400, detail="PET/CT fusion requires one CT series and one PT/PET series")
+        primary, secondary = secondary, primary
+    if not _is_ct_series(primary) or not _is_pet_series(secondary):
+        raise HTTPException(status_code=400, detail="PET/CT fusion requires one CT series and one PT/PET series")
+    require_compatible_fusion_sources(primary, secondary)
+    return primary, secondary
 
 
 def _require_volume_compatible(series: SeriesRecord) -> None:
@@ -127,22 +130,34 @@ class ViewRegistry:
 
         root_owner = member_owner = None
         key = None
-        if (payload.view_type in {"MPR", "AX", "COR", "SAG"}
-                and payload.four_d_source_series_id and payload.expected_stable_phase_key):
+        phase_view = payload.view_type in {"MPR", "AX", "COR", "SAG"} and bool(
+            payload.four_d_source_series_id or payload.expected_stable_phase_key)
+        if phase_view:
+            require_phase_source(series)
+        if phase_view and payload.four_d_source_series_id:
             version, records = series_registry.registration_snapshot(normalized_workspace_id)
             root = next((r for r in records if r.series_id == payload.four_d_source_series_id), None)
-            if root is not None and any(r is series for r in records):
+            if root is not None:
+                require_phase_source(root)
+            if root is not None and payload.expected_stable_phase_key and any(r is series for r in records):
                 key = four_d_service.resolve_stable_phase_key(root.series_id, series.series_id, records)
                 root_owner = _registration_owner(root, records)
                 member_owner = _registration_owner(series, records)
 
-        with self._publication_lock, self._lock:
+        with (series_registry.publication_guard() if is_fusion_view else nullcontext()), self._publication_lock, self._lock:
+            if is_fusion_view and any(
+                series_registry.get(record.series_id, workspace_id=normalized_workspace_id) is not record
+                for record in (ct_series, pet_series)
+            ):
+                raise HTTPException(409, "Fusion source changed. Reopen the fusion view.")
             view = ViewRecord(
                 view_id=str(uuid4()),
                 series_id=create_series_id,
                 view_type=payload.view_type,
                 workspace_id=normalized_workspace_id,
                 secondary_series_id=create_secondary_series_id,
+                source_revision=0,
+                uses_four_d_source=phase_view,
                 fusion_pane_role=payload.fusion_pane_role
                 or FUSION_VIEW_TYPE_TO_PANE_ROLE.get(payload.view_type),
             )

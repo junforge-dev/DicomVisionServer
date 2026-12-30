@@ -23,6 +23,8 @@ from isotome_pacs.dimse_client import (
     suboperation_total,
 )
 
+from app.core.logging import get_logger
+from app.services.pacs_selection import checked_series, checked_studies, patient_fields
 from app.schemas.pacs import (
     PacsDimseProfile,
     PacsDimseSeriesQueryRequest,
@@ -33,6 +35,9 @@ from app.schemas.pacs import (
     PacsSeriesItem,
     PacsStudyItem,
 )
+
+
+logger = get_logger(__name__)
 
 
 class PacsDimseError(RuntimeError):
@@ -56,17 +61,20 @@ class PacsDimseService:
 
     def test_connection(self, profile: PacsDimseProfile) -> PacsDicomwebTestResponse:
         ok, code, message = dimse_c_echo(_to_endpoint(profile), ae_factory=self._ae_factory)
+        if not ok and code is None:
+            message = "DIMSE connection failed."
         return PacsDicomwebTestResponse(ok=ok, statusCode=code, message=message)
 
     def query_studies(self, payload: PacsDimseStudyQueryRequest) -> PacsQidoStudyQueryResponse:
         dataset = self._study_query_dataset(payload)
         records = self._send_c_find(payload.profile, dataset, limit=payload.limit, offset=payload.offset)
-        return PacsQidoStudyQueryResponse(items=[self._parse_study(record) for record in records])
+        return PacsQidoStudyQueryResponse(items=checked_studies([self._parse_study(record) for record in records]))
 
     def query_series(self, payload: PacsDimseSeriesQueryRequest) -> PacsQidoSeriesQueryResponse:
         dataset = self._series_query_dataset(payload)
         records = self._send_c_find(payload.profile, dataset, limit=payload.limit, offset=payload.offset)
-        return PacsQidoSeriesQueryResponse(items=[self._parse_series(record, payload.study_instance_uid) for record in records])
+        items = [self._parse_series(record, payload.study_instance_uid) for record in records]
+        return PacsQidoSeriesQueryResponse(items=checked_series(items, payload))
 
     def retrieve_series(
         self,
@@ -79,7 +87,7 @@ class PacsDimseService:
         should_cancel: Callable[[], bool] | None = None,
     ) -> int:
         try:
-            return dimse_c_get_series(
+            count = dimse_c_get_series(
                 _to_endpoint(profile),
                 study_instance_uid=study_instance_uid,
                 series_instance_uid=series_instance_uid,
@@ -88,8 +96,10 @@ class PacsDimseService:
                 should_cancel=should_cancel,
                 ae_factory=self._ae_factory,
             )
-        except PacsError as exc:
-            raise PacsDimseError(str(exc)) from exc
+        except PacsError:
+            raise PacsDimseError("DIMSE series retrieval failed.") from None
+        logger.info("DIMSE operation=C-GET received=%d", count)
+        return count
 
     def _send_c_find(
         self,
@@ -100,15 +110,18 @@ class PacsDimseService:
         offset: int,
     ) -> list[Dataset]:
         try:
-            return dimse_c_find(
+            records = dimse_c_find(
                 _to_endpoint(profile),
                 dataset,
                 limit=limit,
                 offset=offset,
                 ae_factory=self._ae_factory,
             )
-        except PacsError as exc:
-            raise PacsDimseError(str(exc)) from exc
+        except (PacsError, OSError, ValueError) as exc:
+            logger.warning("DIMSE operation=C-FIND category=%s", type(exc).__name__)
+            raise PacsDimseError("DIMSE query failed.") from None
+        logger.info("DIMSE operation=C-FIND records=%d", len(records))
+        return records
 
     @staticmethod
     def _store_c_get_dataset(event: Any, output_dir: Path, index: int) -> Path:
@@ -131,7 +144,7 @@ class PacsDimseService:
         PacsDimseService._set_value(dataset, "StudyDate", PacsDimseService._dicom_date_range(payload.study_date_from, payload.study_date_to))
         PacsDimseService._ensure_return_keys(
             dataset,
-            ["StudyTime", "NumberOfStudyRelatedSeries", "NumberOfStudyRelatedInstances"],
+            ["StudyTime", "NumberOfStudyRelatedSeries", "NumberOfStudyRelatedInstances", "IssuerOfPatientID"],
         )
         return dataset
 
@@ -184,8 +197,7 @@ class PacsDimseService:
     def _parse_study(record: Dataset) -> PacsStudyItem:
         return PacsStudyItem(
             studyInstanceUid=PacsDimseService._text_value(record, "StudyInstanceUID") or "",
-            patientName=PacsDimseService._text_value(record, "PatientName"),
-            patientId=PacsDimseService._text_value(record, "PatientID"),
+            **patient_fields(record),
             studyDate=PacsDimseService._text_value(record, "StudyDate"),
             studyTime=PacsDimseService._text_value(record, "StudyTime"),
             accessionNumber=PacsDimseService._text_value(record, "AccessionNumber"),
@@ -199,6 +211,7 @@ class PacsDimseService:
     @staticmethod
     def _parse_series(record: Dataset, fallback_study_uid: str) -> PacsSeriesItem:
         return PacsSeriesItem(
+            **patient_fields(record),
             studyInstanceUid=PacsDimseService._text_value(record, "StudyInstanceUID") or fallback_study_uid,
             seriesInstanceUid=PacsDimseService._text_value(record, "SeriesInstanceUID") or "",
             seriesNumber=PacsDimseService._text_value(record, "SeriesNumber"),

@@ -63,7 +63,7 @@ def collect_vtk_render_diagnostics() -> dict[str, Any]:
         if callable(reporter):
             capabilities = str(reporter() or "")
     except Exception as exc:  # pragma: no cover - depends on the host OpenGL stack
-        error = f"{type(exc).__name__}: {exc}"
+        error = type(exc).__name__
     finally:
         window.Finalize()
 

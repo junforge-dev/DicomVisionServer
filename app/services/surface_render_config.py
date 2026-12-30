@@ -68,6 +68,9 @@ def create_adaptive_surface_render_config(
     modality_value = str(modality or "").strip().upper()
     hu_range_is_plausible = stats.source_min <= -500.0 or stats.source_max >= 300.0
     use_hu_anchors = stats.is_ct_hu and hu_range_is_plausible and modality_value not in {"MR", "CBCT"}
+    span = stats.p99 - stats.p10
+    if span <= 0.0:
+        span = stats.source_max - stats.source_min
     if use_hu_anchors:
         if preset == "softTissue":
             low_anchor = (stats.p10 + stats.p25) / 2.0
@@ -82,7 +85,6 @@ def create_adaptive_surface_render_config(
         else:
             iso_value = _clamp(max(220.0, min(520.0, max(stats.p90, stats.p75 + 90.0))), 160.0, 650.0)
     else:
-        span = max(stats.p99 - stats.p10, 1.0)
         if preset == "softTissue":
             iso_value = _clamp(stats.p50, stats.source_min, stats.source_max)
         elif preset == "highDensity":
@@ -90,13 +92,17 @@ def create_adaptive_surface_render_config(
         else:
             iso_value = _clamp(stats.p75 + span * 0.05, stats.source_min, stats.source_max)
 
-    config["isoValue"] = round(float(iso_value), 3)
+    config["isoValue"] = (
+        float(iso_value) if not use_hu_anchors and span < 1.0 else round(float(iso_value), 3)
+    )
     return config
 
 
 def normalize_surface_render_config(
     value: SurfaceRenderConfig | dict[str, object] | None,
     fallback_preset: str = "bone",
+    *,
+    source_units: bool = False,
 ) -> dict[str, object]:
     fallback = create_default_surface_render_config(fallback_preset)
     if value is None:
@@ -109,7 +115,15 @@ def normalize_surface_render_config(
 
     preset = normalize_surface_preset_name(str(payload.get("preset") or fallback["preset"]))
     normalized = create_default_surface_render_config(preset)
-    normalized["isoValue"] = _normalize_numeric(payload.get("isoValue"), float(normalized["isoValue"]), -2000.0, 4000.0)
+    if source_units:
+        # These values were computed from the source or checked at input.
+        # A second HU clamp would put the rendered mesh at the wrong level.
+        iso = float(payload.get("isoValue", normalized["isoValue"]))
+        if not np.isfinite(iso) or abs(iso) > float(np.finfo(np.float32).max):
+            raise ValueError("Invalid surface threshold")
+        normalized["isoValue"] = iso
+    else:
+        normalized["isoValue"] = _normalize_numeric(payload.get("isoValue"), float(normalized["isoValue"]), -2000.0, 4000.0)
     normalized["smoothing"] = _normalize_numeric(payload.get("smoothing"), float(normalized["smoothing"]), 0.0, 1.0)
     normalized["decimation"] = _normalize_numeric(payload.get("decimation"), float(normalized["decimation"]), 0.0, 0.9)
     normalized["color"] = _normalize_hex_color(str(payload.get("color") or normalized["color"]), str(normalized["color"]))

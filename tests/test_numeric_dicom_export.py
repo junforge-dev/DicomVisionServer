@@ -112,8 +112,9 @@ def test_structured_export_rechecks_source_conflicts_after_encoding(volume_serie
         return encoded
 
     monkeypatch.setattr(module, name, import_during_export)
+    view.width, view.height = 4, 12  # Native physical extent, no letterbox in the live path.
     overlays = ViewExportOverlaysPayload(measurements=[dict(measurementId="line", toolType="line",
-        points=[dict(x=0., y=0.), dict(x=1., y=1.)], labelLines=["Length 2 mm"])])
+        points=[dict(x=.25, y=.25), dict(x=.75, y=.75)], labelLines=["Length 2 mm"])])
     with pytest.raises(HTTPException) as caught:
         viewer_service.export_view_by_id(view.view_id, kind, workspace_id=view.workspace_id,
             client_snapshot=snapshot if numeric else None, overlays=None if numeric else overlays)

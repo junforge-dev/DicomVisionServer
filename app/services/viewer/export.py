@@ -3,18 +3,26 @@ from __future__ import annotations
 """Viewer exports and registration artifacts."""
 
 from copy import deepcopy
+from dataclasses import replace
+from tempfile import TemporaryDirectory
 
 from app.services.viewer.shared import *  # noqa: F403
+from app.services.view_reanchor import copy_display_view
 from app.core.source_file import FileStamp
-from app.schemas.view import NumericViewExportSnapshot, PngGuides
-from app.schemas.view import ExportMeasurementQuantity
+from app.services.drawing_source import checked_export_drawings
+from app.schemas.view import ExpectedFusionPetDisplay, ExpectedFusionRegistration, NumericViewExportSnapshot, PngGuides
 from app.services.measurement_geometry import freeform_pixel_boundary
 from app.services.legacy_export_frames import FrameOverlays
+from app.services.mpr_projection import label_png
+from app.services.remote_structured import measurement_quantities, original_image_overlays
+from app.services.dicom_sr_export_service import with_volume_evidence
+from app.services.series_references import fusion_source_fingerprint
+from app.services.fusion_registration_grid import RegistrationGrid, invalid_grid, registration_grid, require_export_frame
+from app.services.bitmap_export_layout import draw_corners, guide_labels, guide_marks
 from app.services.bitmap_overlay_fonts import BitmapOverlayFonts
 from app.services.png_export_size import qt_fit_square, resize_composed_png
 from threading import BoundedSemaphore
-from pydicom.config import IGNORE
-from pydicom.uid import UID
+from app.core.patient_identity import is_linkable_uid
 
 
 # One 8192-square RGB Pillow image alone can occupy 256 MiB.
@@ -25,12 +33,19 @@ _CANVAS_PIXEL_BUDGET = 16 * 1024 * 1024
 def _require_mpr_report_frame(series: SeriesRecord, sampled_uid: str | None) -> None:
     # The reconstructed plane may contain samples from any instance, not just the reference slice.
     frames = {instance.frame_of_reference_uid for instance in series.instances}
-    if not frames or any(not uid or not UID(uid, validation_mode=IGNORE).is_valid for uid in frames):
+    if not frames or not all(map(is_linkable_uid, frames)):
         raise HTTPException(422, "MPR SR requires a valid FrameOfReferenceUID on every source slice.")
     if len(frames) != 1:
         raise HTTPException(422, "MPR SR cannot combine source slices with different FrameOfReferenceUID values.")
     if sampled_uid not in frames:
         raise HTTPException(422, "MPR SR sampling geometry does not match the registered FrameOfReferenceUID.")
+
+
+def _fusion_report_error() -> HTTPException:
+    return HTTPException(422, detail={
+        "code": "fusion-sr-requires-derived-reference",
+        "message": "PET/CT fusion measurements require a derived image reference. Export DICOM Secondary Capture instead.",
+    })
 
 
 class ViewerExportMixin:
@@ -43,9 +58,12 @@ class ViewerExportMixin:
         workspace_id: str | None = None,
         client_snapshot: NumericViewExportSnapshot | None = None,
         export_frame_token: str | None = None,
+        expected_frame_id: str | None = None,
         png_long_edge: int | None = None,
         png_guides: PngGuides | None = None,
     ) -> ExportedFileResult:
+        if expected_frame_id is not None and (client_snapshot is not None or export_frame_token is not None):
+            raise HTTPException(422, "expectedFrameId is only valid for a live export")
         if png_guides is not None:
             if export_format != "png" or (client_snapshot is None and export_frame_token is None):
                 raise HTTPException(422, "PNG guides require a captured bitmap")
@@ -70,23 +88,76 @@ class ViewerExportMixin:
             headers = {"Cache-Control": "no-store"}
             if png_guides is not None:
                 headers["X-DicomVision-Png-Guides"] = "1"
-            return ExportedFileResult(data, f"{view_id}-{view_type.lower()}.png", "image/png",
+            return ExportedFileResult(label_png(data, frame.slab), f"{view_id}-{view_type.lower()}.png", "image/png",
                                       extra_headers=headers)
         if client_snapshot is not None:
             return self._export_numeric_snapshot(view_id, export_format, client_snapshot, overlays, workspace_id,
                                                  png_long_edge, png_guides)
         view = compat.view_registry.get(view_id, workspace_id=workspace_id)
-        safe_view_type = str(view.view_type or "view").lower()
-
-        if export_format != "png":
-            view = deepcopy(view)
+        sources = ()
+        if export_format != "png" or expected_frame_id is not None:
+            view = copy_display_view(view)
             sources = self._dicom_export_sources(view)
+        elif self._is_mpr_view_type(view.view_type):
+            # A concurrent projection change must not relabel an unbound PNG.
+            view = copy_display_view(view)
+        if expected_frame_id is not None:
+            self._check_presented_frame(expected_frame_id, self._build_remote_frame_identity(view, sources[0])[0])
+        if overlays and (overlays.measurements or overlays.annotations):
+            view = checked_export_drawings(self, view, sources[0] if sources else None, overlays)
+
+        # A checked export uses a private snapshot. Keep registry locks out of rendering.
+        exported = self._export_live_view(view, sources, export_format, overlays, png_long_edge, expected_frame_id)
+        if expected_frame_id is None:
+            return exported
+        if export_format == "png":
+            reference = self._get_export_reference_dataset(view)
+            self._check_dicom_export_sources(sources, reference, view.view_type, structured=False)
+        current = compat.view_registry.get(view_id, workspace_id=workspace_id)
+        active_sources = self._dicom_export_sources(current)
+        if len(active_sources) != len(sources) or any(a is not b for a, b in zip(sources, active_sources)):
+            raise HTTPException(409, "Export source was replaced; reopen the current frame.")
+        frame_id, _ = self._build_remote_frame_identity(current, active_sources[0])
+        self._check_presented_frame(expected_frame_id, frame_id)
+        headers = {**(exported.extra_headers or {}), "Cache-Control": "no-store",
+                   "X-DicomVision-Export-Frame-Id": frame_id}
+        return replace(exported, extra_headers=headers)
+
+    @staticmethod
+    def _check_presented_frame(expected: str, actual: str | None) -> None:
+        if not actual or actual != expected:
+            raise HTTPException(409, "Displayed frame changed; wait for the current image and retry.")
+
+    def _export_live_view(
+        self, view: ViewRecord, sources: tuple[SeriesRecord, ...], export_format: str,
+        overlays: ViewExportOverlaysPayload | None, png_long_edge: int | None, expected_frame_id: str | None,
+    ) -> ExportedFileResult:
+        safe_view_type = str(view.view_type or "view").lower()
+        if export_format == "dicom-sr" and self._is_fusion_view_type(view.view_type):
+            # Canvas coordinates are not evidence for an individual source SOP.
+            raise _fusion_report_error()
+        if export_format == "dicom-sr" and (
+            self._is_3d_view_type(view.view_type)
+            or (self._is_mpr_view_type(view.view_type) and (
+                view.mpr_mip.enabled or not overlays or not overlays.measurements
+                or any(item.tool_type != "freeform" for item in overlays.measurements)
+            ))
+        ):
+            raise HTTPException(422, detail={
+                "code": "sr-requires-derived-reference",
+                "message": "This reconstruction requires a derived image reference. Export DICOM Secondary Capture instead.",
+            })
         if export_format in {"dicom-sr", "dicom-gsps"}:
             reference_dataset = self._get_export_reference_dataset(view)
             self._check_dicom_export_sources(sources, reference_dataset, view.view_type)
             overlays = self._resolve_freeform_dicom_overlays(view, overlays, reference_dataset, export_format)
+            if view.view_type in {"Stack", "PET"}:
+                overlays = original_image_overlays(self, view, overlays, reference_dataset, export_format)
         if export_format == "dicom-sr":
             dicom_sr_bytes = build_measurement_sr_dicom_bytes(view, overlays, reference_dataset)
+            if self._is_mpr_view_type(view.view_type):
+                # Use the view's phase record, never its unsplit 4D parent series.
+                dicom_sr_bytes = with_volume_evidence(dicom_sr_bytes, sources[0])
             self._check_dicom_export_sources(sources, reference_dataset, view.view_type)
             return ExportedFileResult(
                 file_bytes=dicom_sr_bytes,
@@ -103,26 +174,27 @@ class ViewerExportMixin:
                 media_type="application/dicom",
             )
 
+        if export_format not in {"png", "dicom"}:
+            raise HTTPException(status_code=400, detail="Unsupported export format")
+        rendered = self._render_by_view_type(view, image_format="png", fast_preview=False)
+        if expected_frame_id is not None:
+            self._check_presented_frame(expected_frame_id, rendered.meta.frame_id)
         if export_format == "png":
-            rendered = self._render_by_view_type(view, image_format="png", fast_preview=False)
             try:
-                rendered_bytes = self._rendered_png(rendered.image_bytes, "png", png_long_edge,
+                rendered_bytes = self._rendered_png(rendered.export_image_bytes, "png", png_long_edge,
                                                     overlays, rendered.meta.measurements)
             except HTTPException:
                 raise
             except Exception as exc:  # pragma: no cover - defensive
                 raise HTTPException(status_code=500, detail="Failed to render export PNG") from exc
             return ExportedFileResult(
-                file_bytes=rendered_bytes,
+                file_bytes=label_png(rendered_bytes, self._capture_slab(view)),
                 file_name=f"{view.view_id}-{safe_view_type}.png",
                 media_type="image/png",
             )
-        if export_format != "dicom":
-            raise HTTPException(status_code=400, detail="Unsupported export format")
 
-        rendered = self._render_by_view_type(view, image_format="png", fast_preview=False)
         try:
-            image = Image.open(io.BytesIO(rendered.image_bytes)).convert("RGB")
+            image = Image.open(io.BytesIO(rendered.export_image_bytes)).convert("RGB")
         except Exception as exc:  # pragma: no cover - defensive
             raise HTTPException(status_code=500, detail="Failed to decode rendered image for DICOM export") from exc
 
@@ -155,10 +227,10 @@ class ViewerExportMixin:
             raise HTTPException(503, "Another large PNG is being resized; retry shortly", headers={"Retry-After": "1"})
         try:
             if overlays and (overlays.measurements or overlays.annotations or overlays.corner_info):
-                if snapshot is None:
-                    image = self._apply_export_overlays(image, overlays, frame_measurements=frame_measurements)
-                else:
-                    image = self._apply_export_overlays(image, overlays, snapshot=snapshot)
+                options = {"frame_measurements": frame_measurements} if snapshot is None else {"snapshot": snapshot}
+                if png_guides is not None:
+                    options["png_guides"] = png_guides
+                image = self._apply_export_overlays(image, overlays, **options)
             if png_guides and (png_guides.directions or png_guides.scale):
                 image = self._draw_png_guides(image, png_guides)
             if not resizing:
@@ -174,31 +246,20 @@ class ViewerExportMixin:
         canvas = image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB")
         width, height = canvas.size
         draw = ImageDraw.Draw(canvas)
-        labels = list(guides.directions)
-        if guides.scale:
-            for mark in guides.scale.marks:
-                # Capture rectangles describe half-open edges; Pillow's endpoint is inclusive.
-                x = min(width - 1, int(mark.x * width + .5))
-                y = min(height - 1, int(mark.y * height + .5))
-                right = min(width, max(x + 1, int((mark.x + mark.width) * width + .5)))
-                bottom = min(height, max(y + 1, int((mark.y + mark.height) * height + .5)))
-                draw.rectangle((x, y, right - 1, bottom - 1), fill=mark.color)
-            labels.append(guides.scale.label)
 
-        fonts = BitmapOverlayFonts()
-        for label in labels:
-            size = max(1, round(label.font_size * height))
-            if size > 1024:
-                raise HTTPException(422, "PNG guide font exceeds the raster size limit")
-            font = fonts.for_line(label.text).font_variant(size=size)
-            stroke = max(1, min(6, round(size / 12)))
-            left, top, right, bottom = font.getbbox(label.text, stroke_width=stroke)
-            if (right - left) * (bottom - top) > 4 * 1024 * 1024:
-                raise HTTPException(422, "PNG guide label exceeds the raster size limit")
-            point = (label.x * width - (left + right) / 2, label.y * height - (top + bottom) / 2)
-            red, green, blue = bytes.fromhex(label.color[1:])
-            outline = "white" if 299 * red + 587 * green + 114 * blue < 96000 else "black"
-            draw.text(point, label.text, font=font, fill=label.color, stroke_width=stroke, stroke_fill=outline)
+        def outline_for(color: str) -> str:
+            red, green, blue = bytes.fromhex(color[1:])
+            return "white" if 299 * red + 587 * green + 114 * blue < 96000 else "black"
+
+        marks = list(guide_marks(guides, width, height))
+        for _, outline, color in marks:
+            draw.rectangle(outline, fill=outline_for(color))
+        # Draw all strokes last so a tick's outline never erases the baseline.
+        for rect, _, color in marks:
+            draw.rectangle(rect, fill=color)
+        for label, font, stroke, point in guide_labels(guides, width, height):
+            draw.text(point, label.text, font=font, fill=label.color, stroke_width=stroke,
+                      stroke_fill=outline_for(label.color))
         return canvas
 
     def _resolve_freeform_dicom_overlays(self, view, overlays, reference, export_format):
@@ -251,15 +312,7 @@ class ViewerExportMixin:
                 coordinates = {"patient_points":patient.tolist(), "graphic_points":None, "frame_of_reference_uid":frame_uid}
             metrics, labels = build_measurement_metrics("freeform",points,pixels,spacing,
                                                        intensity_unit=unit,freeform_mode=record.freeform_mode)
-            quantities = [
-                ExportMeasurementQuantity(name=name,value=value,unit=units) for name,value,units in (
-                    ("Width",metrics.width,metrics.unit), ("Height",metrics.height,metrics.unit),
-                    ("Perimeter",metrics.perimeter,metrics.unit),
-                    ("Area",metrics.area,metrics.area_unit), ("Sample count",metrics.sample_count,"1"),
-                    ("Mean",metrics.mean,unit or ""), ("SD",metrics.standard_deviation,unit or ""),
-                    ("Min",metrics.minimum,unit or ""), ("Max",metrics.maximum,unit or "")
-                ) if value is not None
-            ]
+            quantities = measurement_quantities(metrics, unit, "freeform")
             resolved.append(item.model_copy(update={
                 **coordinates,"quantities":quantities,"label_lines":list(labels)
             }))
@@ -283,6 +336,14 @@ class ViewerExportMixin:
                 instances = [i for i in instances if i.sop_instance_uid == sop]
                 if not instances and any(i.registered_stamp for i in series.instances):
                     raise HTTPException(409, "Export reference differs from the registered source.")
+            if (reference is not None and any(i.registered_stamp for i in instances)
+                    and not series.matches_source_patient(reference)):
+                raise HTTPException(409, "Export patient identity differs from the registered source.")
+            if structured and any(i.registered_stamp for i in instances):
+                if not all(is_linkable_uid(getattr(reference, key, None)) for key in (
+                    "StudyInstanceUID", "SeriesInstanceUID", "SOPClassUID", "SOPInstanceUID",
+                )):
+                    raise HTTPException(422, "DICOM GSPS/SR requires valid study, series and instance identifiers.")
             try:
                 current_files = all(i.registered_stamp is None or FileStamp.from_path(i.path) == i.registered_stamp
                                     for i in instances)
@@ -358,7 +419,20 @@ class ViewerExportMixin:
             series = sources[0]
             if export_format == "dicom-sr" and self._is_mpr_view_type(view.view_type):
                 _require_mpr_report_frame(series, frame.header.geometry.frame_of_reference_uid)
-            reference = self._get_export_reference_dataset(view)
+            if export_format == "dicom-sr" and self._is_fusion_view_type(view.view_type):
+                if not frame.header.metadata.get("supportsSourceGeometryExport"):
+                    raise _fusion_report_error()
+                # SCOORD3D describes a plane in one patient frame. For a registered
+                # PET plane, even an equal CT index is not a PET source reference.
+                series = sources[1] if frame.header.layers[0].key == "pet" else sources[0]
+                _require_mpr_report_frame(series, frame.header.geometry.frame_of_reference_uid)
+                _, cached = self._get_reference_instance_and_cache(series)
+                reference = cached.dataset if cached is not None else None
+                if (reference is None or getattr(reference, "FrameOfReferenceUID", None)
+                        != frame.header.geometry.frame_of_reference_uid):
+                    raise _fusion_report_error()
+            else:
+                reference = self._get_export_reference_dataset(view)
             self._check_dicom_export_sources(sources, reference, view.view_type)
             content = export_numeric_dicom(view, frame, snapshot, reference, export_format, series=series)
             self._check_dicom_export_sources(sources, reference, view.view_type)
@@ -377,8 +451,9 @@ class ViewerExportMixin:
             raise HTTPException(422, "Invalid numeric export bitmap") from exc
         view.width, view.height = image.size
         if export_format == "png":
-            return ExportedFileResult(file_bytes=self._encode_final_png(image, png_long_edge, overlays=overlays,
-                                                                        snapshot=snapshot, png_guides=png_guides),
+            encoded = self._encode_final_png(image, png_long_edge, overlays=overlays,
+                                             snapshot=snapshot, png_guides=png_guides)
+            return ExportedFileResult(file_bytes=label_png(encoded, self._capture_slab(view)),
                                       file_name=f"{view_id}-slice.png", media_type="image/png",
                                       extra_headers={"X-DicomVision-Png-Guides": "1"} if png_guides is not None else None)
         if overlays:
@@ -392,34 +467,58 @@ class ViewerExportMixin:
         *,
         workspace_id: str | None = None,
     ) -> FusionRegistrationExportResponse:
-        output_directory = self._resolve_fusion_registration_output_directory(payload.output_directory)
         context = self._build_fusion_registration_export_context(
-            payload.view_id,
-            payload.series_description,
-            workspace_id=workspace_id,
+            payload.view_id, payload.series_description, workspace_id=workspace_id,
+            expected=payload.expected_registration,
+            expected_display=payload.expected_pet_display,
+            local_display=payload.displayed_pet_settings,
+            require_dicom_grid=payload.mode == "newDicom",
+        )
+        grid = self._require_fusion_export_mode(payload.mode, context, confirmed=payload.expected_registration is not None)
+        # Validate full coverage and finish resampling before creating a destination directory.
+        datasets = self._build_fusion_registration_dicom_datasets(grid=grid, context=context) if grid else None
+        directory = self._resolve_fusion_registration_output_directory(payload.output_directory)
+        is_br = datasets is None
+        try:
+            # Stage beside the destination so publication is one rename, even for a DICOM series.
+            with TemporaryDirectory(prefix=".dv-fusion-", dir=directory) as temp:
+                if is_br:
+                    staged = self._write_fusion_registration_sidecar(
+                        Path(temp), group=context.group, ct_series=context.ct_series,
+                        pet_series=context.pet_series, pet_display=context.pet_display,
+                        series_description=context.series_description,
+                    )
+                    count = 1
+                else:
+                    staged, count = self._write_fusion_registration_dicom_series(
+                        Path(temp), datasets=datasets, series_description=context.series_description,
+                    )
+                with self._commit_fusion_registration(
+                    context.view, context.registered_group, context.ct_series, context.pet_series,
+                ) as live:
+                    unique = self._resolve_unique_path if is_br else self._resolve_unique_directory
+                    target = unique(directory / staged.name)
+                    staged.rename(target)
+                    compat.view_group_registry.save_fusion_registration(live, captured=context.group.fusion_registration)
+        except OSError as exc:
+            raise HTTPException(400, "Unable to publish fusion registration. Check the destination.") from exc
+        return FusionRegistrationExportResponse(
+            mode=payload.mode,
+            directoryPath=str(directory if is_br else target),
+            filePath=str(target) if is_br else None,
+            fileCount=count,
+            seriesDescription=context.series_description,
+            petUnit=context.pet_display.unit,
+            petUnitLabel=context.pet_display.unit_label,
         )
 
-        if payload.mode == "br":
-            file_path = self._write_fusion_registration_sidecar(
-                output_directory,
-                group=context.group,
-                ct_series=context.ct_series,
-                pet_series=context.pet_series,
-                pet_display=context.pet_display,
-                series_description=context.series_description,
-            )
-            compat.view_group_registry.save_fusion_registration(context.group)
-            return FusionRegistrationExportResponse(
-                mode="br",
-                directoryPath=str(file_path.parent),
-                filePath=str(file_path),
-                fileCount=1,
-                seriesDescription=context.series_description,
-                petUnit=context.pet_display.unit,
-                petUnitLabel=context.pet_display.unit_label,
-            )
-
-        if payload.mode != "newDicom":
+    @staticmethod
+    def _require_fusion_export_mode(
+        mode: str, context: FusionRegistrationExportContext, *, confirmed: bool,
+    ) -> RegistrationGrid | None:
+        if mode == "br":
+            return None
+        if mode != "newDicom":
             raise HTTPException(status_code=400, detail="Unsupported fusion registration export mode")
         if context.pet_display.unit != PET_UNIT_SOURCE:
             raise HTTPException(
@@ -429,28 +528,16 @@ class ViewerExportMixin:
                     "Use a screenshot/Secondary Capture export or switch to Source before exporting."
                 ),
             )
+        return registration_grid(context, confirmed=confirmed)
 
-        directory_path, file_count = self._write_fusion_registration_dicom_series(
-            output_directory,
-            group=context.group,
-            ct_series=context.ct_series,
-            pet_series=context.pet_series,
-            ct_volume=context.ct_volume,
-            ct_geometry=context.ct_geometry,
-            pet_geometry=context.pet_geometry,
-            pet_display=context.pet_display,
-            series_description=context.series_description,
-        )
-        compat.view_group_registry.save_fusion_registration(context.group)
-        return FusionRegistrationExportResponse(
-            mode="newDicom",
-            directoryPath=str(directory_path),
-            filePath=None,
-            fileCount=file_count,
-            seriesDescription=context.series_description,
-            petUnit=context.pet_display.unit,
-            petUnitLabel=context.pet_display.unit_label,
-        )
+    def _finish_fusion_artifact(
+        self, context: FusionRegistrationExportContext, result: ExportedFileResult,
+    ) -> ExportedFileResult:
+        with self._commit_fusion_registration(
+            context.view, context.registered_group, context.ct_series, context.pet_series,
+        ) as live:
+            compat.view_group_registry.save_fusion_registration(live, captured=context.group.fusion_registration)
+        return result
 
     def export_fusion_registration_artifact(
         self,
@@ -462,7 +549,12 @@ class ViewerExportMixin:
             payload.view_id,
             payload.series_description,
             workspace_id=workspace_id,
+            expected=payload.expected_registration,
+            expected_display=payload.expected_pet_display,
+            local_display=payload.displayed_pet_settings,
+            require_dicom_grid=payload.mode == "newDicom",
         )
+        grid = self._require_fusion_export_mode(payload.mode, context, confirmed=payload.expected_registration is not None)
         if payload.mode == "br":
             file_name = f"{self._safe_fusion_file_name_part(context.series_description)}.br"
             sidecar_payload = self._build_fusion_registration_sidecar_payload(
@@ -472,8 +564,7 @@ class ViewerExportMixin:
                 pet_display=context.pet_display,
                 series_description=context.series_description,
             )
-            compat.view_group_registry.save_fusion_registration(context.group)
-            return ExportedFileResult(
+            return self._finish_fusion_artifact(context, ExportedFileResult(
                 file_bytes=json.dumps(sidecar_payload, ensure_ascii=False, indent=2).encode("utf-8"),
                 file_name=file_name,
                 media_type="application/json",
@@ -481,30 +572,11 @@ class ViewerExportMixin:
                     "x-dicomvision-artifact-kind": "br",
                     "x-dicomvision-file-count": "1",
                 },
-            )
-
-        if payload.mode != "newDicom":
-            raise HTTPException(status_code=400, detail="Unsupported fusion registration export mode")
-        if context.pet_display.unit != PET_UNIT_SOURCE:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "Quantitative DICOM export is currently limited to the original PET Source unit. "
-                    "Use a screenshot/Secondary Capture export or switch to Source before exporting."
-                ),
-            )
+            ))
 
         series_folder = self._safe_fusion_file_name_part(context.series_description)
-        datasets = self._build_fusion_registration_dicom_datasets(
-            group=context.group,
-            ct_series=context.ct_series,
-            pet_series=context.pet_series,
-            ct_volume=context.ct_volume,
-            ct_geometry=context.ct_geometry,
-            pet_geometry=context.pet_geometry,
-            pet_display=context.pet_display,
-            series_description=context.series_description,
-        )
+        assert grid is not None
+        datasets = self._build_fusion_registration_dicom_datasets(grid=grid, context=context)
         archive = io.BytesIO()
         try:
             with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zip_file:
@@ -513,10 +585,9 @@ class ViewerExportMixin:
                     dcmwrite(buffer, dataset, write_like_original=False)
                     zip_file.writestr(f"{series_folder}/IM{index:06d}.dcm", buffer.getvalue())
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to package DICOM export artifact: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Failed to package DICOM export artifact.") from exc
 
-        compat.view_group_registry.save_fusion_registration(context.group)
-        return ExportedFileResult(
+        return self._finish_fusion_artifact(context, ExportedFileResult(
             file_bytes=archive.getvalue(),
             file_name=f"{series_folder}.zip",
             media_type="application/zip",
@@ -524,7 +595,7 @@ class ViewerExportMixin:
                 "x-dicomvision-artifact-kind": "zip",
                 "x-dicomvision-file-count": str(len(datasets)),
             },
-        )
+        ))
 
     def _build_fusion_registration_export_context(
         self,
@@ -532,12 +603,23 @@ class ViewerExportMixin:
         series_description: str | None,
         *,
         workspace_id: str | None = None,
+        expected: ExpectedFusionRegistration | None = None,
+        expected_display: ExpectedFusionPetDisplay | None = None,
+        local_display: ExpectedFusionPetDisplay | None = None,
+        require_dicom_grid: bool = False,
     ) -> FusionRegistrationExportContext:
         view = compat.view_registry.get(view_id, workspace_id=workspace_id)
         if not self._is_fusion_view_type(view.view_type):
             raise HTTPException(status_code=400, detail="viewId does not refer to a PET/CT fusion view")
 
-        group, ct_series, pet_series = self._resolve_fusion_group_series(view)
+        live, ct_series, pet_series = self._resolve_fusion_group_series(view)
+        group = self._registration_snapshot(live)
+        self._require_registration_pose(group, expected)
+        fusion_source_fingerprint(ct_series)
+        fusion_source_fingerprint(pet_series)
+        if require_dicom_grid:
+            require_export_frame(ct_series)
+            require_export_frame(pet_series)
         resolved_description = self._resolve_fusion_registration_series_description(
             series_description,
             pet_series,
@@ -547,8 +629,35 @@ class ViewerExportMixin:
         ct_geometry = self._get_series_volume_geometry(ct_series, ct_volume.shape)
         pet_geometry = self._get_series_volume_geometry(pet_series, pet_volume.shape)
         pet_display = self._build_fusion_pet_display_volume(pet_series, pet_volume, group.fusion_pet_unit)
-        group.fusion_pet_unit = pet_display.unit
+        if expected_display is not None:
+            window = group.fusion_pet_window
+            if pet_display.unit != expected_display.pet_unit or not all(
+                actual is not None and abs(actual - wanted) <= 1e-7 for actual, wanted in (
+                    (self._resolve_window_min(window.window_width, window.window_center), expected_display.pet_window_min),
+                    (self._resolve_window_max(window.window_width, window.window_center), expected_display.pet_window_max),
+                )
+            ):
+                raise HTTPException(409, "PET display changed. Reopen the fusion view and review registration.")
+        # Numeric viewports can adjust the displayed PET transfer function without
+        # updating the server. Keep the original snapshot for the final commit.
+        registered_group = group
+        if local_display is not None:
+            if expected_display is None:
+                raise HTTPException(422, "Local PET settings require the original PET display.")
+            low, high = local_display.pet_window_min, local_display.pet_window_max
+            width = high - low
+            center = low + width / 2
+            if not np.isfinite(width) or not np.isfinite(center) or width < 1e-6:
+                raise HTTPException(422, "Invalid local PET window.")
+            if local_display.pet_unit != pet_display.unit:
+                pet_display = self._build_fusion_pet_display_volume(pet_series, pet_volume, local_display.pet_unit)
+                if pet_display.unit != local_display.pet_unit:
+                    raise HTTPException(422, "The requested PET unit is not available.")
+            window = replace(group.fusion_pet_window, window_width=width, window_center=center)
+            group = replace(group, fusion_pet_unit=pet_display.unit, fusion_pet_window=window)
         return FusionRegistrationExportContext(
+            view=view,
+            registered_group=registered_group,
             group=group,
             ct_series=ct_series,
             pet_series=pet_series,
@@ -571,7 +680,7 @@ class ViewerExportMixin:
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to create output directory: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Failed to create output directory.") from exc
         return directory
 
     @classmethod
@@ -593,7 +702,7 @@ class ViewerExportMixin:
 
     @classmethod
     def _resolve_unique_path(cls, path: Path) -> Path:
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             return path
         stem = path.stem
         suffix = path.suffix
@@ -601,20 +710,20 @@ class ViewerExportMixin:
         index = 1
         while True:
             candidate = parent / f"{stem}-{index}{suffix}"
-            if not candidate.exists():
+            if not candidate.exists() and not candidate.is_symlink():
                 return candidate
             index += 1
 
     @classmethod
     def _resolve_unique_directory(cls, directory: Path) -> Path:
-        if not directory.exists():
+        if not directory.exists() and not directory.is_symlink():
             return directory
         parent = directory.parent
         stem = directory.name
         index = 1
         while True:
             candidate = parent / f"{stem}-{index}"
-            if not candidate.exists():
+            if not candidate.exists() and not candidate.is_symlink():
                 return candidate
             index += 1
 
@@ -635,17 +744,19 @@ class ViewerExportMixin:
         registration = group.fusion_registration
         return {
             "format": "DicomVisionFusionRegistration",
-            "version": 1,
+            "version": 2,
             "createdAt": datetime.now().isoformat(timespec="seconds"),
             "seriesDescription": series_description,
             "ct": {
                 "seriesId": ct_series.series_id,
                 "seriesInstanceUid": ct_series.series_instance_uid,
+                "sourceFingerprint": fusion_source_fingerprint(ct_series),
                 "seriesDescription": ct_series.series_description,
             },
             "pet": {
                 "seriesId": pet_series.series_id,
                 "seriesInstanceUid": pet_series.series_instance_uid,
+                "sourceFingerprint": fusion_source_fingerprint(pet_series),
                 "seriesDescription": pet_series.series_description,
                 "unit": pet_display.unit,
                 "unitLabel": pet_display.unit_label,
@@ -691,7 +802,7 @@ class ViewerExportMixin:
         try:
             file_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to write .br file: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Failed to write .br file.") from exc
         return file_path
 
     @staticmethod
@@ -722,36 +833,33 @@ class ViewerExportMixin:
                 pet_plane,
                 ResliceMipConfig(enabled=False),
                 interpolation_order=1,
+                boundary_mode="constant",
+                boundary_cval=float("nan"),
             )
             slices.append((plane, np.asarray(pet_slice, dtype=np.float32)))
         return slices
 
     @staticmethod
-    def _resolve_dicom_rescale_for_slices(slices: list[np.ndarray]) -> tuple[float, float]:
-        finite_arrays: list[np.ndarray] = []
+    def _resolve_dicom_rescale_for_slices(slices: list[np.ndarray]) -> tuple[float, float, bool]:
+        low, high, padding = float("inf"), -float("inf"), False
         for item in slices:
             array = np.asarray(item, dtype=np.float32)
             finite = array[np.isfinite(array)]
+            padding |= finite.size != array.size
             if finite.size:
-                finite_arrays.append(finite)
-        if not finite_arrays:
-            return (1.0, 0.0)
-        finite_values = np.concatenate(finite_arrays)
-        low = float(np.min(finite_values))
-        high = float(np.max(finite_values))
-        if not np.isfinite(low) or not np.isfinite(high) or high <= low:
-            return (1.0, low if np.isfinite(low) else 0.0)
-        return ((high - low) / 65535.0, low)
+                low = min(low, float(finite.min()))
+                high = max(high, float(finite.max()))
+        if not np.isfinite(low):
+            raise invalid_grid()
+        return ((high - low) / (65534 if padding else 65535) if high > low else 1., low, padding)
 
     @staticmethod
-    def _encode_dicom_uint16_pixels(pixels: np.ndarray, *, slope: float, intercept: float) -> np.ndarray:
-        source = np.asarray(pixels, dtype=np.float32)
-        source = np.where(np.isfinite(source), source, intercept)
-        if abs(float(slope)) <= 1e-12:
-            encoded = np.zeros(source.shape, dtype=np.uint16)
-        else:
-            encoded = np.clip(np.rint((source - float(intercept)) / float(slope)), 0, 65535).astype(np.uint16)
-        return np.ascontiguousarray(encoded)
+    def _encode_dicom_uint16_pixels(pixels: np.ndarray, *, slope: float, intercept: float, padding: bool) -> np.ndarray:
+        source = np.asarray(pixels, dtype=np.float64)
+        encoded = np.full(source.shape, 65535, dtype="<u2")
+        valid = np.isfinite(source)
+        encoded[valid] = np.clip(np.rint((source[valid] - intercept) / slope), 0, 65534 if padding else 65535)
+        return encoded
 
     def _apply_fusion_registration_private_tags(
         self,
@@ -784,6 +892,8 @@ class ViewerExportMixin:
     def _build_fusion_registration_dicom_dataset(
         self,
         *,
+        grid: RegistrationGrid,
+        padding: bool,
         reference_dataset: Dataset | None,
         plane: PlanePose,
         pixels: np.ndarray,
@@ -815,6 +925,7 @@ class ViewerExportMixin:
             pixels,
             slope=rescale_slope,
             intercept=rescale_intercept,
+            padding=padding,
         )
         rows, columns = encoded_pixels.shape
         top_left_world = (
@@ -825,6 +936,10 @@ class ViewerExportMixin:
 
         for keyword in (
             "NumberOfFrames",
+            "PixelPaddingValue", "PixelPaddingRangeLimit", "SmallestImagePixelValue", "LargestImagePixelValue",
+            "ReferencedImageSequence", "ReferencedSeriesSequence", "DerivationCodeSequence", "SourceImageSequence",
+            "RealWorldValueMappingSequence", "ModalityLUTSequence", "VOILUTSequence",
+            "ExtendedOffsetTable", "ExtendedOffsetTableLengths", "EncapsulatedPixelDataValueTotalLength",
             "SharedFunctionalGroupsSequence",
             "PerFrameFunctionalGroupsSequence",
             "FloatPixelData",
@@ -840,9 +955,21 @@ class ViewerExportMixin:
         dataset.SeriesDescription = series_description
         dataset.SeriesNumber = self._resolve_derived_series_number(dataset)
         dataset.InstanceNumber = instance_number
+        dataset.FrameOfReferenceUID = grid.ct.frame_uid
+        dataset.PositionReferenceIndicator = ""
+        dataset.NumberOfSlices = grid.depth
+        dataset.SpacingBetweenSlices = self._format_dicom_ds(grid.step)
+        target_slices = grid.ct.support(plane)
+        original = grid.ct.instances[target_slices]
+        if not original:
+            raise invalid_grid()
+        thickness = original[0].slice_thickness if len(original) == 1 else None
+        dataset.SliceThickness = self._format_dicom_ds(thickness) if thickness and thickness > 0 else ""
+        contributors = grid.pet.support(transform_pet_sampling_plane(plane, group.fusion_registration))
+        dataset.SourceImageSequence = [*grid.ct.references[target_slices], *grid.pet.references[contributors]]
         dataset.ImageType = ["DERIVED", "SECONDARY", "REGISTRATION"]
         dataset.DerivationDescription = (
-            "DicomVision PET/CT registration export; "
+            "DicomVision PET resampled by linear interpolation onto the CT grid; "
             f"unit={pet_display.unit}; "
             f"translateRowMm={self._format_dicom_ds(group.fusion_registration.translate_row_mm)}; "
             f"translateColMm={self._format_dicom_ds(group.fusion_registration.translate_col_mm)}; "
@@ -865,7 +992,8 @@ class ViewerExportMixin:
         dataset.RescaleType = pet_display.unit
         dataset.Units = self._resolve_pet_dicom_units(pet_display)
         dataset.WindowWidth = self._format_dicom_ds(group.fusion_pet_window.window_width or 1.0)
-        dataset.WindowCenter = self._format_dicom_ds(group.fusion_pet_window.window_center or 0.5)
+        center = group.fusion_pet_window.window_center
+        dataset.WindowCenter = self._format_dicom_ds(center if center is not None else 0.5)
         dataset.PixelSpacing = [
             self._format_dicom_ds(plane.pixel_spacing_row_mm),
             self._format_dicom_ds(plane.pixel_spacing_col_mm),
@@ -877,22 +1005,23 @@ class ViewerExportMixin:
         dataset.ImagePositionPatient = [self._format_dicom_ds(float(value)) for value in top_left_world]
         dataset.SliceLocation = self._format_dicom_ds(float(np.dot(plane.normal_world, plane.center_world)))
         dataset.PixelData = encoded_pixels.tobytes()
+        dataset["PixelData"].VR = "OW"
+        dataset["PixelData"].is_undefined_length = False
+        if padding:
+            dataset.add_new((0x0028, 0x0120), "US", 65535)
         self._apply_fusion_registration_private_tags(dataset, group=group, pet_display=pet_display)
         return dataset
 
     def _build_fusion_registration_dicom_datasets(
-        self,
-        *,
-        group: ViewGroupRecord,
-        ct_series: SeriesRecord,
-        pet_series: SeriesRecord,
-        ct_volume: np.ndarray,
-        ct_geometry: VolumeGeometry,
-        pet_geometry: VolumeGeometry,
-        pet_display: FusionPetDisplayVolume,
-        series_description: str,
+        self, *, grid: RegistrationGrid, context: FusionRegistrationExportContext,
     ) -> list[Dataset]:
-        _, reference_cached = self._get_reference_instance_and_cache(pet_series)
+        group, ct_volume = context.group, context.ct_volume
+        ct_geometry, pet_geometry = context.ct_geometry, context.pet_geometry
+        pet_display, series_description = context.pet_display, context.series_description
+        _, reference_cached = self._get_reference_instance_and_cache(context.pet_series)
+        if (reference_cached is None or
+                getattr(reference_cached.dataset, "SOPClassUID", None) != grid.pet.instances[0].sop_class_uid):
+            raise invalid_grid()
         series_instance_uid = generate_uid()
         resampled_slices = self._resample_fusion_pet_volume_to_ct_grid(
             group=group,
@@ -901,12 +1030,15 @@ class ViewerExportMixin:
             pet_geometry=pet_geometry,
             pet_display=pet_display,
         )
-        rescale_slope, rescale_intercept = self._resolve_dicom_rescale_for_slices([pixels for _, pixels in resampled_slices])
+        rescale_slope, rescale_intercept, padding = self._resolve_dicom_rescale_for_slices(
+            [pixels for _, pixels in resampled_slices]
+        )
 
         datasets: list[Dataset] = []
         for index, (plane, pixels) in enumerate(resampled_slices, start=1):
             dataset = self._build_fusion_registration_dicom_dataset(
-                reference_dataset=reference_cached.dataset if reference_cached is not None else None,
+                grid=grid, padding=padding,
+                reference_dataset=reference_cached.dataset,
                 plane=plane,
                 pixels=pixels,
                 group=group,
@@ -921,53 +1053,34 @@ class ViewerExportMixin:
         return datasets
 
     def _write_fusion_registration_dicom_series(
-        self,
-        output_directory: Path,
-        *,
-        group: ViewGroupRecord,
-        ct_series: SeriesRecord,
-        pet_series: SeriesRecord,
-        ct_volume: np.ndarray,
-        ct_geometry: VolumeGeometry,
-        pet_geometry: VolumeGeometry,
-        pet_display: FusionPetDisplayVolume,
-        series_description: str,
+        self, output_directory: Path, *, datasets: list[Dataset], series_description: str,
     ) -> tuple[Path, int]:
         series_folder = self._safe_fusion_file_name_part(series_description)
         directory_path = self._resolve_unique_directory(output_directory / series_folder)
         try:
             directory_path.mkdir(parents=True, exist_ok=False)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to create DICOM output directory: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Failed to create DICOM output directory.") from exc
 
-        datasets = self._build_fusion_registration_dicom_datasets(
-            group=group,
-            ct_series=ct_series,
-            pet_series=pet_series,
-            ct_volume=ct_volume,
-            ct_geometry=ct_geometry,
-            pet_geometry=pet_geometry,
-            pet_display=pet_display,
-            series_description=series_description,
-        )
         for index, dataset in enumerate(datasets, start=1):
             file_path = directory_path / f"IM{index:06d}.dcm"
             try:
                 dcmwrite(str(file_path), dataset, write_like_original=False)
             except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Failed to write DICOM file: {exc}") from exc
+                raise HTTPException(status_code=400, detail="Failed to write DICOM file.") from exc
 
         return (directory_path, len(datasets))
 
     def _apply_export_overlays(self, image: Image.Image, overlays: ViewExportOverlaysPayload | FrameOverlays, *,
-                               snapshot: NumericViewExportSnapshot | None = None, frame_measurements=()) -> Image.Image:
+                               snapshot: NumericViewExportSnapshot | None = None, frame_measurements=(),
+                               png_guides: PngGuides | None = None) -> Image.Image:
         canvas = image.convert("RGBA")
         draw = ImageDraw.Draw(canvas)
         font = BitmapOverlayFonts()
         width, height = canvas.size
 
         if overlays.corner_info is not None:
-            self._draw_export_corner_info(draw, font, overlays.corner_info, width, height)
+            draw_corners(draw, font, overlays.corner_info, width, height, png_guides)
 
         records = {m.measurement_id: m for m in snapshot.measurements} if snapshot else {}
         frame_paths = {m.measurement_id:m for m in frame_measurements if m.tool_type == "freeform"}
@@ -995,9 +1108,10 @@ class ViewerExportMixin:
                         for segment in segments:
                             draw.line(segment, fill=color, width=weight)
                     if segments and measurement.label_lines:
-                        right = max(max(p[0] for p in segment) for segment in segments)
-                        top = min(min(p[1] for p in segment) for segment in segments)
-                        self._draw_export_label(draw, font, measurement.label_lines, right + 12, top - 24, width, height)
+                        xs, ys = zip(*(p for segment in segments for p in segment))
+                        bounds = (min(xs), min(ys), max(xs), max(ys))
+                        self._draw_export_label(draw, font, measurement.label_lines,
+                                                bounds[2] + 12, bounds[1] - 24, width, height, avoid=bounds)
                     continue
             points = tuple((point.x * width, point.y * height) for point in measurement.points)
             self._draw_export_measurement(draw, font, measurement.tool_type, points, measurement.label_lines, width, height)
@@ -1007,45 +1121,6 @@ class ViewerExportMixin:
             self._draw_export_annotation(draw, font, points, annotation.text, annotation.color, annotation.size, width, height)
 
         return canvas.convert("RGB")
-
-    @staticmethod
-    def _draw_export_corner_info(
-        draw: ImageDraw.ImageDraw,
-        font: BitmapOverlayFonts,
-        corner_info: CornerInfoPayload,
-        width: int,
-        height: int,
-    ) -> None:
-        padding = max(10, int(round(min(width, height) * 0.018)))
-        line_gap = 4
-        blocks = (
-            (corner_info.top_left, "left", "top"),
-            (corner_info.top_right, "right", "top"),
-            (corner_info.bottom_left, "left", "bottom"),
-            (corner_info.bottom_right, "right", "bottom"),
-        )
-        for lines, horizontal, vertical in blocks:
-            visible_lines = [line.strip() for line in lines if line.strip()]
-            if not visible_lines:
-                continue
-            line_fonts = [font.for_line(line) for line in visible_lines]
-            line_boxes = [draw.textbbox((0, 0), line, font=face, stroke_width=2)
-                          for line, face in zip(visible_lines, line_fonts, strict=True)]
-            line_heights = [max(1, box[3] - box[1]) for box in line_boxes]
-            total_height = sum(line_heights) + line_gap * max(0, len(visible_lines) - 1)
-            cursor_y = padding if vertical == "top" else height - padding - total_height
-            for line, face, box, line_height in zip(visible_lines, line_fonts, line_boxes, line_heights, strict=True):
-                line_width = max(1, box[2] - box[0])
-                x = padding if horizontal == "left" else width - padding - line_width
-                draw.text(
-                    (x, cursor_y),
-                    line,
-                    font=face,
-                    fill=(234, 243, 251, 255),
-                    stroke_width=2,
-                    stroke_fill=(3, 15, 24, 235),
-                )
-                cursor_y += line_height + line_gap
 
     def _draw_export_measurement(
         self,
@@ -1060,6 +1135,7 @@ class ViewerExportMixin:
         if not points:
             return
 
+        outline = points
         if tool_type in {"line", "alignment-horizontal", "alignment-vertical"} and len(points) >= 2:
             self._draw_export_polyline(draw, points[:2])
         elif tool_type == "rect" and len(points) >= 2:
@@ -1079,15 +1155,19 @@ class ViewerExportMixin:
         elif tool_type == "polyline" and len(points) >= 2:
             self._draw_export_polyline(draw, points)
         elif tool_type == "curve" and len(points) >= 2:
-            self._draw_export_polyline(draw, build_smooth_path_points(points))
+            outline = build_smooth_path_points(points)
+            self._draw_export_polyline(draw, outline)
         elif tool_type == "freeform" and len(points) >= 3:
-            self._draw_export_polyline(draw, build_smooth_path_points(points, close_path=True))
+            outline = build_smooth_path_points(points, close_path=True)
+            self._draw_export_polyline(draw, outline)
         else:
             return
 
         if label_lines:
             anchor = points[-1] if tool_type == "curve" else points[1] if len(points) >= 2 else points[0]
-            self._draw_export_label(draw, font, label_lines, anchor[0] + 12, anchor[1] - 32, width, height)
+            xs, ys = zip(*outline)
+            self._draw_export_label(draw, font, label_lines, anchor[0] + 12, anchor[1] - 32, width, height,
+                                    avoid=(min(xs), min(ys), max(xs), max(ys)))
 
     @staticmethod
     def _draw_export_polyline(draw: ImageDraw.ImageDraw, points: tuple[tuple[float, float], ...]) -> None:
@@ -1157,6 +1237,7 @@ class ViewerExportMixin:
         height: int,
         *,
         text_fill: tuple[int, int, int, int] = (235, 245, 255, 255),
+        avoid: tuple[float, float, float, float] | None = None,
     ) -> None:
         visible_lines = [line.strip() for line in lines if line.strip()]
         if not visible_lines:
@@ -1164,7 +1245,8 @@ class ViewerExportMixin:
 
         padding_x = 8
         padding_y = 6
-        line_gap = 3
+        default_gap = 3
+        line_gap = default_gap
         line_fonts = [font.for_line(line) for line in visible_lines]
         line_sizes = [draw.textbbox((0, 0), line, font=face)
                       for line, face in zip(visible_lines, line_fonts, strict=True)]
@@ -1175,11 +1257,31 @@ class ViewerExportMixin:
         right = left + text_width + padding_x * 2
         bottom = top + text_height + padding_y * 2
 
+        # Preserve user-positioned annotations and automatic labels that already fit.
+        if avoid is not None:
+            x0, y0, x1, y1 = avoid
+            if left < x1 + 5 and right > x0 - 5 and top < y1 + 5 and bottom > y0 - 5:
+                box_width = right - left
+                for gap in range(line_gap, 0, -1):
+                    box_height = bottom - top - (line_gap - gap) * (len(visible_lines) - 1)
+                    candidates = (
+                        (int(x0) - 6 - box_width, top), (int(x1) + 6, top),
+                        (left, int(y0) - 6 - box_height), (left, int(y1) + 6),
+                    )
+                    clear = [(px, py) for px, py in candidates
+                             if 6 <= px <= width - 6 - box_width and 6 <= py <= height - 6 - box_height]
+                    if clear:
+                        left, top = min(clear, key=lambda p: (p[0] - left) ** 2 + (p[1] - top) ** 2)
+                        right, bottom = left + box_width, top + box_height
+                        line_gap = gap
+                        break
+
         draw.rounded_rectangle((left, top, right, bottom), radius=7, fill=(7, 16, 28, 232), outline=(108, 201, 255, 188), width=1)
         cursor_y = top + padding_y
         for index, line in enumerate(visible_lines):
             bbox = line_sizes[index]
-            draw.text((left + padding_x, cursor_y), line, fill=text_fill, font=line_fonts[index])
+            text_y = cursor_y - bbox[1] if line_gap < default_gap else cursor_y
+            draw.text((left + padding_x, text_y), line, fill=text_fill, font=line_fonts[index])
             cursor_y += (bbox[3] - bbox[1]) + line_gap
 
     @staticmethod

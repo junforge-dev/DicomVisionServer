@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from app.schemas.slice import VolumeHeader, VolumeRequest
 from app.services.mr_display import scalar_unit
 from app.services.series_registry import series_registry
+from app.services.volume_rendering.volume_dtype import exact_16bit_volume
 
 if TYPE_CHECKING:
     from app.services.viewer_service import ViewerService
@@ -56,14 +57,11 @@ def _encode_payload(
     volume_kji: np.ndarray,
     preferred_dtype: Literal["float32", "int16"],
 ) -> tuple[Literal["float32", "int16"], np.ndarray]:
-    if preferred_dtype == "int16" and np.all(np.isfinite(volume_kji)):
-        min_val = float(np.min(volume_kji))
-        max_val = float(np.max(volume_kji))
-        if min_val >= -32768.0 and max_val <= 32767.0:
-            rounded = np.rint(volume_kji)
-            if np.allclose(volume_kji, rounded, atol=1e-6, rtol=0.0):
-                return "int16", np.ascontiguousarray(rounded.astype("<i2"))
-    return "float32", np.ascontiguousarray(np.asarray(volume_kji, dtype="<f4"))
+    if preferred_dtype == "int16":
+        compact = exact_16bit_volume(volume_kji, allow_unsigned=False)
+        if compact is not None:
+            return "int16", np.ascontiguousarray(compact, dtype="<i2")
+    return "float32", np.ascontiguousarray(volume_kji, dtype="<f4")
 
 
 def request_volume(
@@ -74,7 +72,8 @@ def request_volume(
     series = series_registry.get(payload.series_id, workspace_id=workspace_id)
     if not series.instances:
         raise HTTPException(status_code=404, detail="Series has no instances")
-    raw_volume = np.asarray(service._get_series_volume(series), dtype=np.float32)
+    # Subsample before converting: a small preview should not expand the entire CT.
+    raw_volume = np.asarray(service._get_series_volume(series))
     entries = [service._get_indexed_instance_and_cache(series, idx)[1] for idx in range(len(series.instances))]
     full_shape = (int(raw_volume.shape[0]), int(raw_volume.shape[1]), int(raw_volume.shape[2]))
     geometry = service._get_series_volume_geometry(series, full_shape)

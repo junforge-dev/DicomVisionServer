@@ -112,7 +112,13 @@ def test_virtual_manifest_key_survives_rematerialization_and_is_pinned_at_public
     payload = dict(payload_for(confirmed, frame), view_id=view.view_id,
                    expected_collection_revision=mod.mask_sampling.store.list(source).revision,
                    expected_source_revision=source.data_revision)
-    series_registry.ensure_four_d_phase_series(root, workspace)
+    def republish():
+        # Ordinary reads retain the child records. Force the publication path
+        # here to exercise the old-view guard during an actual replacement.
+        with series_registry.publication_guard(), series_registry._lock:
+            series_registry._register_virtual_four_d_phase_series([series_registry.get(root, workspace)])
+
+    republish()
     response = request(confirmed, payload)
     assert response.status_code == 200, response.text
     assert response.json()["stable_phase_key"] == key
@@ -121,11 +127,11 @@ def test_virtual_manifest_key_survives_rematerialization_and_is_pinned_at_public
     resolve = four_d_service.resolve_stable_phase_key
     def race(*args):
         result = resolve(*args)
-        series_registry.ensure_four_d_phase_series(root, workspace)
+        republish()
         return result
 
     monkeypatch.setattr(four_d_service, "resolve_stable_phase_key", race)
-    series_registry.ensure_four_d_phase_series(root, workspace)
+    republish()
     response = request(confirmed, payload)
     assert response.status_code == 200, response.text
     assert "stable_phase_key" not in response.json()

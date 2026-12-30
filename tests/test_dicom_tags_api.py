@@ -169,7 +169,7 @@ def test_montage_tile_renders_requested_stack_slice_without_mutating_order(tmp_p
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/webp"
-    assert response.headers["cache-control"] == "private, max-age=300"
+    assert response.headers["cache-control"] == "no-store"
     with Image.open(BytesIO(response.content)) as image:
         assert image.size == (128, 128)
         assert image.mode == "RGB"

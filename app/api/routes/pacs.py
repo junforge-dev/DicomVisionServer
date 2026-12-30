@@ -1,7 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
-from app.api.workspace import get_request_workspace_id
-from app.core.workspace import DEFAULT_WORKSPACE_ID
+from app.api.workspace import RegistrationHeader, get_request_workspace_id
+from app.core.config import get_settings
 from app.schemas.pacs import (
     PacsDimseSeriesDownloadJobStatusResponse,
     PacsDimseSeriesDownloadRequest,
@@ -19,20 +21,41 @@ from app.schemas.pacs import (
     PacsWadoSeriesDownloadJobStatusResponse,
     PacsWadoSeriesDownloadRequest,
 )
+from app.services.pacs_selection import PacsSelectionError
 from app.services.pacs_dimse_job_service import pacs_dimse_download_job_service
 from app.services.pacs_dimse_service import PacsDimseError, pacs_dimse_service
 from app.services.pacs_dicomweb_service import PacsDicomwebError, pacs_dicomweb_service
 from app.services.pacs_wado_job_service import pacs_wado_download_job_service
+from app.services.registration_recovery import RegistrationRequest
 
-router = APIRouter(prefix="/pacs", tags=["pacs"])
+
+class _PacsRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def redact_invalid_request(request: Request):
+            if not get_settings().web_pacs_enabled:
+                raise HTTPException(403, "PACS access is disabled on this site")
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                # FastAPI can echo the entire parent object, including its credentials.
+                raise HTTPException(422, detail=[{
+                    "loc": ["body"], "msg": "Invalid PACS request.", "type": "value_error",
+                }]) from None
+
+        return redact_invalid_request
 
 
-def _pacs_gateway_error(exc: PacsDicomwebError) -> HTTPException:
+router = APIRouter(prefix="/pacs", tags=["pacs"], route_class=_PacsRoute)
+
+
+def _pacs_gateway_error(exc: PacsDicomwebError | PacsSelectionError) -> HTTPException:
     detail = {"message": str(exc), "statusCode": exc.status_code}
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
-def _pacs_dimse_gateway_error(exc: PacsDimseError) -> HTTPException:
+def _pacs_dimse_gateway_error(exc: PacsDimseError | PacsSelectionError) -> HTTPException:
     detail = {"message": str(exc), "statusCode": None}
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
@@ -51,7 +74,7 @@ def test_dimse_connection(payload: PacsDimseTestRequest) -> PacsDicomwebTestResp
 def query_dimse_studies(payload: PacsDimseStudyQueryRequest) -> PacsQidoStudyQueryResponse:
     try:
         return pacs_dimse_service.query_studies(payload)
-    except PacsDimseError as exc:
+    except (PacsDimseError, PacsSelectionError) as exc:
         raise _pacs_dimse_gateway_error(exc) from exc
 
 
@@ -59,7 +82,7 @@ def query_dimse_studies(payload: PacsDimseStudyQueryRequest) -> PacsQidoStudyQue
 def query_dimse_series(payload: PacsDimseSeriesQueryRequest) -> PacsQidoSeriesQueryResponse:
     try:
         return pacs_dimse_service.query_series(payload)
-    except PacsDimseError as exc:
+    except (PacsDimseError, PacsSelectionError) as exc:
         raise _pacs_dimse_gateway_error(exc) from exc
 
 
@@ -74,11 +97,12 @@ def query_dimse_series(payload: PacsDimseSeriesQueryRequest) -> PacsQidoSeriesQu
 )
 def create_dimse_series_download_job(
     payload: PacsDimseSeriesDownloadRequest,
+    registration: RegistrationHeader = None,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> PacsDimseSeriesDownloadJobStatusResponse:
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        return pacs_dimse_download_job_service.create_job(payload)
-    return pacs_dimse_download_job_service.create_job(payload, workspace_id=workspace_id)
+    return pacs_dimse_download_job_service.create_job(
+        payload, workspace_id=workspace_id, registration=RegistrationRequest.parse(registration),
+    )
 
 
 @router.get(
@@ -109,7 +133,7 @@ def cancel_dimse_series_download_job(
 def query_dicomweb_studies(payload: PacsQidoStudyQueryRequest) -> PacsQidoStudyQueryResponse:
     try:
         return pacs_dicomweb_service.query_studies(payload)
-    except PacsDicomwebError as exc:
+    except (PacsDicomwebError, PacsSelectionError) as exc:
         raise _pacs_gateway_error(exc) from exc
 
 
@@ -117,7 +141,7 @@ def query_dicomweb_studies(payload: PacsQidoStudyQueryRequest) -> PacsQidoStudyQ
 def query_dicomweb_series(payload: PacsQidoSeriesQueryRequest) -> PacsQidoSeriesQueryResponse:
     try:
         return pacs_dicomweb_service.query_series(payload)
-    except PacsDicomwebError as exc:
+    except (PacsDicomwebError, PacsSelectionError) as exc:
         raise _pacs_gateway_error(exc) from exc
 
 
@@ -125,7 +149,7 @@ def query_dicomweb_series(payload: PacsQidoSeriesQueryRequest) -> PacsQidoSeries
 def preview_dicomweb_series(payload: PacsSeriesPreviewRequest) -> PacsSeriesPreviewResponse:
     try:
         return pacs_dicomweb_service.preview_series(payload)
-    except PacsDicomwebError as exc:
+    except (PacsDicomwebError, PacsSelectionError) as exc:
         raise _pacs_gateway_error(exc) from exc
 
 
@@ -140,11 +164,12 @@ def preview_dicomweb_series(payload: PacsSeriesPreviewRequest) -> PacsSeriesPrev
 )
 def create_dicomweb_series_download_job(
     payload: PacsWadoSeriesDownloadRequest,
+    registration: RegistrationHeader = None,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> PacsWadoSeriesDownloadJobStatusResponse:
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        return pacs_wado_download_job_service.create_job(payload)
-    return pacs_wado_download_job_service.create_job(payload, workspace_id=workspace_id)
+    return pacs_wado_download_job_service.create_job(
+        payload, workspace_id=workspace_id, registration=RegistrationRequest.parse(registration),
+    )
 
 
 @router.get(
