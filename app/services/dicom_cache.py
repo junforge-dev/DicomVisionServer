@@ -2,6 +2,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 from math import isfinite
+import os
 from pathlib import Path
 from threading import RLock
 
@@ -195,9 +196,12 @@ class DicomCache:
 
     def discard_removed_upload(self, directory: Path) -> None:
         """Forget the resolved session directory after its managed deletion succeeded."""
+        # Both paths are resolved. Include the separator so a sibling sharing the
+        # name prefix stays live, without constructing every ancestor under the lock.
+        prefix = os.path.normcase(directory) + os.sep
         with self._lock:
             self._removals += 1
-            retired = {path for path in self._fingerprints_by_path if path.is_relative_to(directory)}
+            retired = {path for path in self._fingerprints_by_path if os.path.normcase(path).startswith(prefix)}
             for path in retired:
                 del self._fingerprints_by_path[path]
             # The same SOP and file bytes may be in use via a different upload or local source.

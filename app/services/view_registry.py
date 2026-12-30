@@ -94,6 +94,12 @@ def _require_volume_compatible(series: SeriesRecord) -> None:
         raise HTTPException(422, compatibility.blocked_reason or "The series cannot be used for volume display.")
 
 
+def _source_changed(view: ViewRecord) -> bool:
+    # Registration bumps this counter for changed pixels on either source,
+    # including removal and withdrawal of a member of a 4D acquisition.
+    return view.pin_source and bool(view.source_revision)
+
+
 class ViewRegistry:
     def publication_guard(self):
         """Pin target ownership after the series guard, never during rendering."""
@@ -171,6 +177,7 @@ class ViewRegistry:
                 workspace_id=normalized_workspace_id,
                 secondary_series_id=create_secondary_series_id,
                 source_revision=0,
+                pin_source=payload.expected_data_version is not None or payload.expected_secondary_data_version is not None,
                 uses_four_d_source=phase_view,
                 fusion_pane_role=payload.fusion_pane_role
                 or FUSION_VIEW_TYPE_TO_PANE_ROLE.get(payload.view_type),
@@ -179,6 +186,7 @@ class ViewRegistry:
                 view.view_group = view_group_registry.get_or_create_mpr_group_for_series(
                     payload.series_id,
                     active_viewport=_resolve_mpr_active_viewport(payload.view_type),
+                    source_version=payload.expected_data_version,
                     view_group_key=payload.view_group_key,
                     workspace_id=normalized_workspace_id,
                 )
@@ -231,6 +239,14 @@ class ViewRegistry:
 
     def get(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
         with self._lock:
+            view = self.get_for_close(view_id, workspace_id)
+            if _source_changed(view):
+                raise HTTPException(409, {"code": "source-changed"})
+            return view
+
+    def get_for_close(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
+        """An obsolete view still belongs to its workspace until explicitly closed."""
+        with self._lock:
             view = self._view_by_id.get(view_id)
             normalized_workspace_id = normalize_workspace_id(workspace_id) if workspace_id is not None else None
             if view is None or (
@@ -243,7 +259,8 @@ class ViewRegistry:
         # create() allocates a fresh UUID per view. A late render cannot
         # repopulate a closed view or attach to a replacement view.
         with self._lock:
-            if frame.view_id not in self._view_by_id:
+            view = self._view_by_id.get(frame.view_id)
+            if view is None or _source_changed(view):
                 return None
             return self._export_frames.put(frame)
 
@@ -252,13 +269,13 @@ class ViewRegistry:
         with self._lock:
             frame = self._export_frames.frames.get(token)
             view = self._view_by_id.get(view_id)
-            if frame is None or frame.view_id != view_id or view is None or view.workspace_id != workspace:
+            if frame is None or frame.view_id != view_id or view is None or view.workspace_id != workspace or _source_changed(view):
                 raise HTTPException(409, "Export frame unavailable; present a new settled frame")
             return frame, view.view_type
 
     def delete(self, view_id: str, workspace_id: str | None = None) -> ViewRecord:
         with self._publication_lock, self._lock:
-            view = self.get(view_id, workspace_id=workspace_id)
+            view = self.get_for_close(view_id, workspace_id=workspace_id)
             self._view_by_id.pop(view_id, None)
             self._phase_bindings.pop(view_id, None)
             self._export_frames.discard_view(view_id)
@@ -280,6 +297,7 @@ class ViewRegistry:
                 view
                 for view in self._view_by_id.values()
                 if view.view_group is not None
+                and not _source_changed(view)
                 and view.view_group.group_id == group_id
                 and (normalized_workspace_id is None or view.workspace_id == normalized_workspace_id)
             ]

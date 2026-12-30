@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import numpy as np
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydicom import dcmread
 
@@ -112,3 +113,63 @@ def test_invalid_version_cannot_downgrade_to_unchecked_legacy_request(field, val
     client = TestClient(fastapi_app)
     response = client.post(OPEN, json={"seriesId": "not-registered", "viewType": "Stack", field: value})
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(("modality", "kind"), [
+    ("CT", "Stack"), ("PT", "PET"), ("CT", "AX"), ("CT", "COR"), ("CT", "SAG"),
+    ("PT", "AX"), ("PT", "COR"), ("PT", "SAG"), ("CT", "MPR"), ("CT", "3D"),
+    ("CT", "FusionOverlayAxial"), ("PT", "FusionOverlayAxial"),
+])
+def test_open_checked_view_never_follows_a_new_registration_silently(registered, modality, kind):
+    workspace, client, register = registered
+    rows = {name: register(name) for name in (("CT", "PT") if kind.startswith("Fusion") else (modality,))}
+
+    def create():
+        main = next(iter(rows.values()))
+        payload = dict(seriesId=main["seriesId"], viewType=kind, expectedDataVersion=main["dataVersion"])
+        if len(rows) == 2:
+            payload.update(secondarySeriesId=rows["PT"]["seriesId"], expectedSecondaryDataVersion=rows["PT"]["dataVersion"])
+        reply = client.post(OPEN, json=payload)
+        assert reply.status_code == 200
+        return reply.json()["viewId"]
+
+    vid = create()
+    assert register(modality)["dataVersion"] == rows[modality]["dataVersion"]
+    assert view_registry.get(vid, workspace).view_type == kind
+    rows[modality] = register(modality, change=True)
+    # A resize would normally start a render with the new pixels on the old view.
+    resize = dict(viewId=vid, opType="setSize", size=dict(width=64, height=64))
+    response = client.post("/api/v1/view/setSize", json=resize)
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": "source-changed"}}
+    with pytest.raises(HTTPException) as failure:
+        view_registry.get(vid, workspace)
+    assert failure.value.status_code == 409
+    other = {"X-DicomVision-Workspace-Id": str(uuid4())}
+    assert client.post("/api/v1/view/setSize", json=resize, headers=other).status_code == 404
+    assert client.post("/api/v1/view/close", json={"viewId": vid}, headers=other).status_code == 404
+    fresh = create()
+    current = view_registry.get(fresh, workspace)
+    if current.view_group:
+        group = view_registry.list_view_group(current.view_group.group_id, workspace)
+        assert [v.view_id for v in group] == [fresh]
+    for view_id in (vid, fresh):
+        assert client.post("/api/v1/view/close", json={"viewId": view_id}).status_code == 200
+    assert not view_registry.list_all(workspace)
+
+
+def test_legacy_view_can_still_use_the_explicit_reanchor_contract(registered):
+    workspace, client, register = registered
+    old = register("CT")
+    vid = client.post(OPEN, json=dict(seriesId=old["seriesId"], viewType="AX")).json()["viewId"]
+    register("CT", change=True)
+    assert view_registry.get(vid, workspace).source_revision == 1
+    assert client.post("/api/v1/view/close", json={"viewId": vid}).status_code == 200
+
+
+def test_source_conflict_has_a_machine_readable_socket_code_and_a_text_message():
+    from app.sockets.handlers import _build_error_payload
+
+    result = _build_error_payload(HTTPException(409, {"code": "source-changed"}))
+    assert result["code"] == "source-changed"
+    assert isinstance(result["message"], str)

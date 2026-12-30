@@ -44,6 +44,7 @@ from app.schemas.dicom import (
 )
 from app.schemas.view import ViewHoverRequest, ViewOperationRequest, ViewSetSizeRequest, normalize_image_format
 from app.sockets.four_d_playback import four_d_playback_hub
+from app.sockets.runtime import build_view_error_payload as _build_error_payload
 from app.sockets.runtime import view_socket_hub
 from app.services.view_registry import view_registry
 from app.services.series_registry import series_registry
@@ -143,10 +144,6 @@ _mpr_crosshair_state_queues: dict[str, _MprOperationQueueState] = {}
 def _log_operation_failure(stage: str, exc: Exception, *, count: int = 1) -> None:
     # Raw validation errors and chained decoder exceptions can include input data.
     logger.error("socket %s failed count=%d error_type=%s", stage, count, type(exc.__cause__ or exc).__name__)
-
-
-def _build_error_payload(exc: Exception) -> dict[str, object]:
-    return {"message": getattr(exc, "detail", str(exc))}
 
 
 def _request_view_id(data: object) -> str | None:

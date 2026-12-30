@@ -27,6 +27,13 @@ _RECENT_VIEW_LIMIT = 16
 logger = get_logger(__name__)
 
 
+def build_view_error_payload(exc: Exception) -> dict[str, object]:
+    detail = getattr(exc, "detail", str(exc))
+    if detail == {"code": "source-changed"}:
+        return {"code": "source-changed", "message": "View source changed. Reload the series."}
+    return {"message": detail}
+
+
 def _resolve_mpr_batch_viewport_key(view_id: str) -> str | None:
     try:
         view_type = str(view_registry.get(view_id).view_type).upper()
@@ -1075,7 +1082,7 @@ class ViewSocketHub:
             return
 
         error: dict[str, object] = {
-            "message": getattr(exc, "detail", str(exc)),
+            **build_view_error_payload(exc),
             "viewId": view_id,
         }
         if request.interaction_id is not None:

@@ -14,7 +14,7 @@ _FusionKey = tuple[str, str, str, str]
 class ViewGroupRegistry:
     def __init__(self) -> None:
         self._view_groups_by_id: dict[str, ViewGroupRecord] = {}
-        self._mpr_group_id_by_series_id: dict[str, str] = {}
+        self._mpr_group_id_by_series_id: dict[tuple[str, str | None], str] = {}
         self._fusion_group_id_by_pair_key: dict[_FusionKey, str] = {}
         self._saved_fusion_registration_by_pair_key: dict[_FusionKey, FusionRegistrationState] = {}
         self._lock = RLock()
@@ -35,12 +35,15 @@ class ViewGroupRegistry:
         series_id: str,
         *,
         active_viewport: str,
+        source_version: str | None = None,
         view_group_key: str | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> ViewGroupRecord:
         with self._lock:
             normalized_workspace_id = normalize_workspace_id(workspace_id)
-            registry_key = self._get_mpr_registry_key(normalized_workspace_id, series_id, view_group_key)
+            # A new checked opening must not inherit the old cursor, mask or window
+            # while its predecessor is still displayed or waiting to close.
+            registry_key = (self._get_mpr_registry_key(normalized_workspace_id, series_id, view_group_key), source_version)
             group_id = self._mpr_group_id_by_series_id.get(registry_key)
             if group_id is not None:
                 group = self._view_groups_by_id.get(group_id)

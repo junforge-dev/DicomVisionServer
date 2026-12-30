@@ -237,7 +237,7 @@ async def close_view(
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> OperationAcceptedResponse:
     """Close a view and remove any realtime bindings for it."""
-    view = view_registry.get(payload.view_id, workspace_id=workspace_id)
+    view = view_registry.get_for_close(payload.view_id, workspace_id=workspace_id)
     view_socket_hub.close_view(payload.view_id)
     if get_settings().defer_desktop_vtk and view.view_type == "3D":
         # Session disposal may wait for the first GPU frame or its startup.

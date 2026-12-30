@@ -697,6 +697,7 @@ class ViewRecord:
     numeric_navigation_generation: int = 0
     # Live registrations and their queued copies share a number, not an image owner.
     source_revision: int | None = field(default=None, repr=False, compare=False)
+    pin_source: bool = field(default=False, kw_only=True, repr=False, compare=False)
     uses_four_d_source: bool = field(default=False, kw_only=True, repr=False, compare=False)
     transform: ViewTransformState = field(default_factory=ViewTransformState)
     window: WindowState = field(default_factory=WindowState)
