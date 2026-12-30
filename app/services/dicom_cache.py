@@ -54,16 +54,31 @@ class DicomCache:
         self.max_entries = max_entries
         self.max_bytes = max_bytes
         self._cache: OrderedDict[str, CachedDicom] = OrderedDict()
-        self._fingerprints_by_path: dict[str, tuple[FileStamp, str]] = {}
+        self._fingerprints_by_path: dict[Path, tuple[FileStamp, str]] = {}
+        self._paths_by_key: dict[str, set[Path]] = {}
+        self._removals = 0
         self._current_bytes = 0
         self._lock = RLock()
 
+    def _lookup(self, key: str, path: Path, fingerprint: str) -> CachedDicom | None:
+        # Called under the cache lock, both before decoding and before publication.
+        # A reader finishing after cleanup must not repopulate a removed source.
+        current = self._fingerprints_by_path.get(path)
+        if current is None or current[1] != fingerprint:
+            raise HTTPException(409, "DICOM source changed during reading; reload the series.")
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._paths_by_key[key].add(path)
+            self._cache.move_to_end(key)
+        return cached
+
     def get(self, instance_uid: str | None, path: Path) -> CachedDicom:
-        cache_key = self._build_cache_key(instance_uid, path)
+        resolved = path.resolve()
+        fingerprint = self._get_file_fingerprint(resolved)
+        cache_key = f"{instance_uid or resolved.as_posix()}::{fingerprint}"
         with self._lock:
-            cached = self._cache.get(cache_key)
+            cached = self._lookup(cache_key, resolved, fingerprint)
             if cached is not None:
-                self._cache.move_to_end(cache_key)
                 logger.debug("dicom cache hit entries=%d bytes=%d", len(self._cache), cached.byte_size)
                 return cached
             entries = len(self._cache)
@@ -105,7 +120,7 @@ class DicomCache:
             source_instance_content_key=cache_key if instance_uid else None,
             # No SOP UID means the internal key contains a local path. Check
             # the bytes without exposing that path in slice metadata.
-            source_fingerprint=cache_key.rsplit("::", 1)[-1],
+            source_fingerprint=fingerprint,
             source_pixels=source_pixels,
             window_width=window_width,
             window_center=window_center,
@@ -118,12 +133,12 @@ class DicomCache:
             pet_stored_range=pet_stored_range,
         )
         with self._lock:
-            existing = self._cache.get(cache_key)
+            existing = self._lookup(cache_key, resolved, fingerprint)
             if existing is not None:
-                self._cache.move_to_end(cache_key)
                 return existing
 
             self._cache[cache_key] = cached
+            self._paths_by_key[cache_key] = {resolved}
             self._current_bytes += cached.byte_size
             self._evict_if_needed()
         return cached
@@ -164,7 +179,8 @@ class DicomCache:
 
     def _evict_if_needed(self) -> None:
         while len(self._cache) > self.max_entries or (self._current_bytes > self.max_bytes and len(self._cache) > 1):
-            _, evicted = self._cache.popitem(last=False)
+            key, evicted = self._cache.popitem(last=False)
+            del self._paths_by_key[key]
             self._current_bytes = max(0, self._current_bytes - evicted.byte_size)
             logger.debug("dicom cache evict bytes=%d entries=%d", evicted.byte_size, len(self._cache))
 
@@ -177,8 +193,24 @@ class DicomCache:
                 "max_bytes": self.max_bytes,
             }
 
+    def discard_removed_upload(self, directory: Path) -> None:
+        """Forget the resolved session directory after its managed deletion succeeded."""
+        with self._lock:
+            self._removals += 1
+            retired = {path for path in self._fingerprints_by_path if path.is_relative_to(directory)}
+            for path in retired:
+                del self._fingerprints_by_path[path]
+            # The same SOP and file bytes may be in use via a different upload or local source.
+            for key, paths in list(self._paths_by_key.items()):
+                paths.difference_update(retired)
+                if not paths:
+                    del self._paths_by_key[key]
+                    self._current_bytes -= self._cache.pop(key).byte_size
+
     def clear(self) -> None:
         with self._lock:
+            self._removals += 1
+            self._paths_by_key.clear()
             self._cache.clear()
             self._fingerprints_by_path.clear()
             self._current_bytes = 0
@@ -230,7 +262,7 @@ class DicomCache:
         """Last observed content of this registration, if it is still memoized."""
         resolved = path.resolve()
         with self._lock:
-            entry = self._fingerprints_by_path.get(resolved.as_posix())
+            entry = self._fingerprints_by_path.get(resolved)
             if entry is None or entry[0] != registered_stamp:
                 return None
             return f"{instance_uid or resolved.as_posix()}::{entry[1]}"
@@ -245,9 +277,9 @@ class DicomCache:
 
     def _get_file_fingerprint(self, path: Path) -> str:
         stamp = FileStamp.from_path(path)
-        path_key = path.as_posix()
         with self._lock:
-            cached = self._fingerprints_by_path.get(path_key)
+            removals = self._removals
+            cached = self._fingerprints_by_path.get(path)
             if cached is not None and cached[0] == stamp:
                 return cached[1]
 
@@ -256,9 +288,16 @@ class DicomCache:
             if FileStamp.from_stream(path, input_file) != stamp or FileStamp.from_path(path) != stamp:
                 raise HTTPException(409, "DICOM source changed during reading; reload the series.")
         fingerprint = f"{stamp.size}:{digest}"
-        with self._lock:
-            self._fingerprints_by_path[path_key] = (stamp, fingerprint)
-        return fingerprint
+        while True:
+            with self._lock:
+                if removals == self._removals:
+                    self._fingerprints_by_path[path] = (stamp, fingerprint)
+                    return fingerprint
+                removals = self._removals
+            # Cleanup also covers paths still being hashed, with no memoized entry yet.
+            # Recheck only on overlap, outside the lock, so unrelated readers can finish.
+            if FileStamp.from_path(path) != stamp:
+                raise HTTPException(409, "DICOM source changed during reading; reload the series.")
 
     @staticmethod
     def _get_first_number(value: object) -> float | None:

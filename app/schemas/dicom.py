@@ -228,7 +228,7 @@ def _validate_source_version(value: str | None) -> str:
     return value
 
 
-_ExpectedSourceVersion = Annotated[
+ExpectedSourceVersion = Annotated[
     Annotated[str, Field(min_length=1, max_length=256)] | SkipJsonSchema[None],
     AfterValidator(_validate_source_version),
     Field(alias="expectedDataVersion", exclude_if=lambda value: value is None,
@@ -238,7 +238,7 @@ _ExpectedSourceVersion = Annotated[
 
 class DicomTagsRequest(BaseModel):
     series_id: str = Field(alias="seriesId", description="Registered series ID.")
-    expected_data_version: _ExpectedSourceVersion = None
+    expected_data_version: ExpectedSourceVersion = None
     index: int = Field(default=0, description="Zero-based instance index inside the series.")
 
     model_config = {"populate_by_name": True}
@@ -314,7 +314,7 @@ DicomDeidentifyFieldKey = Literal[
 
 class DicomDeidentifyRequest(BaseModel):
     series_id: str = Field(alias="seriesId", description="Registered series ID.")
-    expected_data_version: _ExpectedSourceVersion = None
+    expected_data_version: ExpectedSourceVersion = None
     field_keys: list[DicomDeidentifyFieldKey] = Field(
         default_factory=list,
         alias="fieldKeys",

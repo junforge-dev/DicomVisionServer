@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from threading import RLock
 from uuid import uuid4
@@ -84,6 +83,11 @@ def _resolve_fusion_pair(primary_series_id: str, secondary_series_id: str, works
     return primary, secondary
 
 
+def _check_selected_source(series: SeriesRecord, expected: str | None) -> None:
+    if expected is not None and series.registered_version != expected:
+        raise HTTPException(409, {"code": "source-changed"})
+
+
 def _require_volume_compatible(series: SeriesRecord) -> None:
     compatibility = get_series_volume_compatibility(series)
     if not compatibility.supported:
@@ -113,12 +117,20 @@ class ViewRegistry:
                 payload.secondary_series_id,
                 normalized_workspace_id,
             )
+            records_to_open = (ct_series, pet_series)
+            first, second = records_to_open if ct_series.series_id == payload.series_id else (pet_series, ct_series)
+            _check_selected_source(first, payload.expected_data_version)
+            _check_selected_source(second, payload.expected_secondary_data_version)
             _require_volume_compatible(ct_series)
             _require_volume_compatible(pet_series)
             create_series_id = ct_series.series_id
             create_secondary_series_id = pet_series.series_id
         else:
             series = series_registry.get(payload.series_id, workspace_id=normalized_workspace_id)
+            if payload.expected_secondary_data_version is not None:
+                raise HTTPException(422, "A secondary version requires a paired view.")
+            records_to_open = (series,)
+            _check_selected_source(series, payload.expected_data_version)
             if payload.view_type == "PET" and not _is_pet_series(series):
                 raise HTTPException(status_code=400, detail="PET view requires a PT/PET series")
             if payload.view_type in VOLUME_VIEW_TYPES:
@@ -144,12 +156,14 @@ class ViewRegistry:
                 root_owner = _registration_owner(root, records)
                 member_owner = _registration_owner(series, records)
 
-        with (series_registry.publication_guard() if is_fusion_view else nullcontext()), self._publication_lock, self._lock:
-            if is_fusion_view and any(
+        # Registration and publication use the same lock order. Keep the
+        # potentially expensive compatibility checks outside these locks.
+        with series_registry.publication_guard(), self._publication_lock, self._lock:
+            if any(
                 series_registry.get(record.series_id, workspace_id=normalized_workspace_id) is not record
-                for record in (ct_series, pet_series)
+                for record in records_to_open
             ):
-                raise HTTPException(409, "Fusion source changed. Reopen the fusion view.")
+                raise HTTPException(409, {"code": "source-changed"})
             view = ViewRecord(
                 view_id=str(uuid4()),
                 series_id=create_series_id,

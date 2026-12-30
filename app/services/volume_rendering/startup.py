@@ -32,12 +32,14 @@ def report_vtk_diagnostics(diagnostics: dict[str, object], *, process_mode: bool
 def initialize_rendering() -> None:
     from app.services.volume_rendering.diagnostics import collect_vtk_render_diagnostics
     from app.services.volume_rendering.gpu_render_process import start_gpu_render_process_if_enabled
+    from app.services.volume_rendering.vtk_threading import call_local_vtk
 
     diagnostics = start_gpu_render_process_if_enabled()
     if diagnostics is not None:
         report_vtk_diagnostics(diagnostics, process_mode=True)
     else:
-        report_vtk_diagnostics(collect_vtk_render_diagnostics(), process_mode=False)
+        # The startup probe itself opens a Cocoa context, even when offscreen.
+        report_vtk_diagnostics(call_local_vtk(collect_vtk_render_diagnostics), process_mode=False)
 
 
 def ensure_local_diagnostics() -> None:

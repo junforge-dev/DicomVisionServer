@@ -17,6 +17,7 @@ from app.core.logging import get_logger
 from app.core.upload_lease import UPLOAD_GATE_NAME, UPLOAD_LEASE_NAME, UploadLease
 from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.schemas.dicom import LoadFolderRequest, LoadFolderResponse
+from app.services.dicom_cache import dicom_cache
 from app.services.registration_recovery import RegistrationRequest
 from app.services.series_registry import SeriesRegistry, series_registry
 
@@ -147,6 +148,7 @@ class DicomUploadService:
                 with UploadLease(resolved_path / UPLOAD_LEASE_NAME):
                     pass
                 shutil.rmtree(resolved_path)
+                dicom_cache.discard_removed_upload(resolved_path)
             return True
         except OSError as exc:
             logger.debug("failed to delete upload directory error_type=%s", type(exc).__name__)

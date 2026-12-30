@@ -92,3 +92,27 @@ def test_worker_owned_event_loop_cannot_enter_native_vtk(monkeypatch):
         with pytest.raises(RuntimeError, match="main-thread event loop"):
             worker.submit(asyncio.run, check()).result(timeout=3)
     assert not calls
+
+
+def test_startup_probe_never_creates_a_cocoa_window_off_main(monkeypatch):
+    from app.services.volume_rendering import diagnostics, gpu_render_process, startup
+
+    probes = []
+    monkeypatch.setattr(vtk_threading, "vtk_requires_main_thread", lambda: True)
+    monkeypatch.setattr(gpu_render_process, "start_gpu_render_process_if_enabled", lambda: None)
+    monkeypatch.setattr(diagnostics, "collect_vtk_render_diagnostics", lambda: probes.append(current_thread()) or {})
+
+    # A server hosted on a non-main event loop has no Cocoa context. Fail
+    # before touching VTK so the lifespan can report it and still serve 2D.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with pytest.raises(RuntimeError):
+            worker.submit(startup.initialize_rendering).result(timeout=3)
+    assert not probes
+
+    # A worker owned by the main event loop can dispatch the same probe there.
+    async def check():
+        await anyio.to_thread.run_sync(startup.initialize_rendering)
+
+    asyncio.run(check())
+    startup.initialize_rendering()
+    assert probes == [main_thread(), main_thread()]

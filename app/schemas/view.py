@@ -5,7 +5,7 @@ from pydantic import BaseModel, BeforeValidator, Field, FiniteFloat, field_valid
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
-from app.schemas.dicom import CornerInfoPayload
+from app.schemas.dicom import CornerInfoPayload, ExpectedSourceVersion
 from app.schemas.mtf_sensitivity import MtfSensitivityRow
 from app.schemas.segmentation import MaskPlaneReference
 
@@ -55,6 +55,12 @@ class ViewCreateRequest(BaseModel):
         default=None,
         alias="secondarySeriesId",
         description="Optional second series ID for paired views such as PET/CT fusion.",
+    )
+    expected_data_version: ExpectedSourceVersion = None
+    expected_secondary_data_version: ExpectedSourceVersion = Field(
+        default=None,
+        alias="expectedSecondaryDataVersion",
+        description="Version of secondarySeriesId in the request, before PET/CT ordering.",
     )
     fusion_pane_role: str | None = Field(
         default=None,
