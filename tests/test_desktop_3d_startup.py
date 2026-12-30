@@ -207,7 +207,13 @@ def test_closing_a_busy_3d_session_does_not_hold_the_event_loop(monkeypatch):
         assert release.wait(3)
         return "done"
     monkeypatch.setattr(view, "get_settings", lambda: SimpleNamespace(defer_desktop_vtk=True))
-    monkeypatch.setattr(view.view_registry, "get", lambda *a, **k: SimpleNamespace(view_type="3D"))
+    from app.models.viewer import ViewRecord
+
+    # A changed registration prevents further rendering but must not prevent
+    # the owner from releasing the old GPU session off the event loop.
+    record = ViewRecord(view_id="gpu", series_id="ct", view_type="3D", workspace_id="test",
+                        source_revision=1, pin_source=True)
+    monkeypatch.setitem(view.view_registry._view_by_id, record.view_id, record)
     monkeypatch.setattr(view.view_socket_hub, "close_view", lambda *a: None)
     monkeypatch.setattr(view.viewer_service, "close_view_by_id", close)
 
