@@ -279,10 +279,14 @@ def load_sample_folder(
 )
 def get_corner_info(
     payload: CornerInfoRequest,
+    response: Response,
     workspace_id: str = Depends(get_request_workspace_id),
 ) -> CornerInfoResponse:
     """Return corner overlay metadata for the selected series."""
-    return viewer_service.get_series_corner_info(payload, workspace_id=workspace_id)
+    series = series_registry.get(payload.series_id, workspace_id=workspace_id)
+    result = viewer_service.get_series_corner_info(payload, workspace_id=workspace_id)
+    response.headers.update(_registered_series_headers(series))
+    return result
 
 
 @router.get(
@@ -301,11 +305,11 @@ def get_series_thumbnail(
     )
 
 
-def _montage_headers(series: SeriesRecord, index: int | None = None) -> dict[str, str]:
+def _registered_series_headers(series: SeriesRecord, index: int | None = None) -> dict[str, str]:
     # An append or reorder can reuse the logical ID. Never label already
-    # rendered pixels with the version from a later registration.
+    # rendered pixels or text with the version from a later registration.
     if series_registry.get(series.series_id, workspace_id=series.workspace_id) is not series:
-        raise HTTPException(409, "Montage source changed. Reload the series.")
+        raise HTTPException(409, "Source changed. Reload the series.")
     # The same workspace, series ID and tile URL can now refer to a different slice.
     headers = {"Cache-Control": "no-store"}
     if series.registered_version:
@@ -337,7 +341,7 @@ def get_montage_corner_info(
         window_center=wl,
         workspace_id=workspace_id,
     )
-    response.headers.update(_montage_headers(series, sliceIndex))
+    response.headers.update(_registered_series_headers(series, sliceIndex))
     return result
 
 
@@ -358,7 +362,7 @@ def get_montage_display_config(
         pet_unit=petUnit,
         workspace_id=workspace_id,
     )
-    response.headers.update(_montage_headers(series))
+    response.headers.update(_registered_series_headers(series))
     return result
 
 
@@ -402,7 +406,7 @@ def get_montage_tile(
         render_intent=renderIntent,
         workspace_id=workspace_id,
     )
-    return Response(content=content, media_type="image/webp", headers=_montage_headers(series, sliceIndex))
+    return Response(content=content, media_type="image/webp", headers=_registered_series_headers(series, sliceIndex))
 
 
 @router.post(

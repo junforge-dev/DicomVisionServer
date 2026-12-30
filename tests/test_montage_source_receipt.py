@@ -1,4 +1,4 @@
-"""Keep the pixel, the label and the mark for a montage slot on one registration."""
+"""Keep the pixel, the label and the mark for a stack or montage slot on one registration."""
 
 from io import BytesIO
 
@@ -42,6 +42,8 @@ def reload_series(tmp_path):
 
 def read(client, name, series_id):
     params = {"seriesId": series_id}
+    if name == "series-corner-info":
+        return client.post("/api/v1/dicom/cornerInfo", json=params)
     if name != "display-config":
         params["sliceIndex"] = 1
     if name in ("tile", "preview"):
@@ -52,7 +54,7 @@ def read(client, name, series_id):
     return client.get(f"/api/v1/dicom/montage/{name}", params=params)
 
 
-@pytest.mark.parametrize("name", ["display-config", "corner-info", "tile", "preview"])
+@pytest.mark.parametrize("name", ["display-config", "corner-info", "series-corner-info", "tile", "preview"])
 def test_montage_identifies_the_ordered_source_across_a_front_insert(reload_series, name):
     client = TestClient(fastapi_app)
     first = reload_series(2, 3)
@@ -69,7 +71,7 @@ def test_montage_identifies_the_ordered_source_across_a_front_insert(reload_seri
             assert response.headers["cache-control"] == "no-store"
             assert response.headers.get("X-DicomVision-Data-Version") == row.data_version
             index = response.headers.get("X-DicomVision-Slice-Index")
-            assert index == (None if name == "display-config" else "1")
+            assert index == (None if name in ("display-config", "series-corner-info") else "1")
             if name in ("tile", "preview"):
                 with Image.open(BytesIO(response.content)) as tile:
                     assert tile.format == "WEBP"
@@ -81,6 +83,7 @@ def test_montage_identifies_the_ordered_source_across_a_front_insert(reload_seri
 @pytest.mark.parametrize(("name", "method"), [
     ("display-config", "get_montage_display_config"),
     ("corner-info", "get_montage_corner_info"),
+    ("series-corner-info", "get_series_corner_info"),
     ("tile", "get_montage_tile_webp"),
     ("preview", "get_montage_tile_webp"),
 ])
