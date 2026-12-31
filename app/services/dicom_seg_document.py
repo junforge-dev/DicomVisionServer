@@ -393,6 +393,18 @@ def export_document(data, payload: SegExport, *, software_version: str):
         software_version=software_version,
         max_voxels=MAX_MASK_VOXELS,
     )
+    # highdicom 0.28.2 appends ASCII "0" to odd-length native Pixel Data.
+    # PS3.5 sections 6.2 and 8.1 require a NULL byte for OB. Count all frames
+    # together because adjacent 1-bit frames may share a byte.
+    if (
+        dataset.BitsAllocated == 1
+        and not dataset.file_meta.TransferSyntaxUID.is_encapsulated
+    ):
+        samples = dataset.Rows * dataset.Columns * int(dataset.NumberOfFrames)
+        packed = (samples + 7) // 8
+        pixels = dataset.PixelData
+        if packed % 2 and len(pixels) == packed + 1 and pixels[-1] != 0:
+            dataset.PixelData = b"".join((memoryview(pixels)[:packed], b"\x00"))
     body = BytesIO()
     dataset.save_as(body, enforce_file_format=True)
     return body.getvalue()

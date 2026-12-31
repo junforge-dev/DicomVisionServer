@@ -508,3 +508,54 @@ def test_seg_budget_covers_sparse_native_crops_and_dense_export(phantom, monkeyp
     assert client.get(url + "/open").status_code == 413
     monkeypatch.setattr(service, "MAX_MASK_VOXELS", 4 * plane_size)
     assert client.get(url + "/open").status_code == 200
+
+
+@pytest.mark.parametrize("frames", [2, 3, 6])
+def test_export_binary_seg_pixel_data_padding(phantom, frames):
+    root, _, masks = phantom
+    client, url = register(root, f"seg-padding-{frames}")
+    rev = client.get(url + "/open").json()["revision"]
+    edits = []
+
+    def paint(segment, layer, row=8, start=10, end=11, value=True):
+        edits.append(
+            {
+                "segmentNumber": segment,
+                "sliceIndex": layer,
+                "row": row,
+                "start": start,
+                "end": end,
+                "value": value,
+            }
+        )
+        masks[layer, row, start:end, segment - 1] = value
+
+    if frames == 2:
+        paint(2, 2, 3, 4, 8, False)
+    elif frames == 6:
+        paint(1, 0)
+        paint(1, 2)
+        paint(2, 3)
+    # Mark the last sample of every retained plane, independent of frame order.
+    for layer, segment in np.argwhere(masks.any(axis=(1, 2))):
+        paint(int(segment) + 1, int(layer))
+    response = client.post(url + "/export", json={"revision": rev, "edits": edits})
+    assert response.status_code == 200
+    ds = pydicom.dcmread(BytesIO(response.content))
+    assert ds["PixelData"].VR == "OB" and ds.BitsAllocated == 1
+    assert ds.NumberOfFrames == frames
+    samples = frames * 9 * 11
+    packed_bytes = (samples + 7) // 8
+    assert len(ds.PixelData) == packed_bytes + packed_bytes % 2
+    bits = np.unpackbits(np.frombuffer(ds.PixelData, dtype=np.uint8), bitorder="little")
+    assert bits[samples - 1] == 1
+    ordered = sorted(
+        (pydicom.dcmread(p, stop_before_pixels=True) for p in (root / "source").glob("*.dcm")),
+        key=lambda src: src.ImagePositionPatient[2],
+    )
+    got = hd.seg.Segmentation.from_dataset(ds).get_pixels_by_source_instance(
+        [s.SOPInstanceUID for s in ordered],
+        assert_missing_frames_are_empty=True,
+    )
+    np.testing.assert_array_equal(got, masks)
+    assert ds.PixelData[packed_bytes:] == bytes(packed_bytes % 2)
