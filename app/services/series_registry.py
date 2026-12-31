@@ -152,6 +152,9 @@ SCAN_HEADER_TAGS = (
     "InversionTime",
     "FlipAngle",
     "TemporalPositionIdentifier",
+    "NominalPercentageOfRespiratoryPhase",
+    "TriggerTime",
+    "NominalRespiratoryTriggerDelayTime",
     "ComplexImageComponent",
     "MRDiffusionSequence",
     "RescaleType",
@@ -547,6 +550,9 @@ class SeriesRegistry:
         else:
             instance.name_with_patient_id = name
         instance.registered_stamp = registered_stamp
+        if registered_stamp is not None and series.is_image_series:
+            instance.dataset_phase = four_d_service._extract_phase_from_dataset(dataset)
+            instance.phase_checked = True
         instance.instance_key = instance_key
         series.instances.append(instance)
 

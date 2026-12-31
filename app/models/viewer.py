@@ -13,6 +13,7 @@ from app.core.upload_lease import UploadLease
 from app.models.measurement import DrawingScope, FusionDrawingFrame, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
 
 if TYPE_CHECKING:
+    from app.services.four_d_service import PhaseValue
     from app.services.volume_render_config import RegisteredVolumeStats
 
 
@@ -76,6 +77,10 @@ class InstanceRecord:
     # Keep names with an ID separate from the existing no-ID source verification.
     name_with_patient_id: str | None = field(default=None, repr=False, compare=False)
     slice_thickness: float | None = field(default=None, repr=False, compare=False)
+    # An absent phase is also a scan result. Manually composed records can
+    # still request a header lookup until registration has checked it.
+    dataset_phase: "PhaseValue | None" = field(default=None, repr=False, compare=False)
+    phase_checked: bool = field(default=False, repr=False, compare=False)
 
     @property
     def window_unit(self) -> str | None:

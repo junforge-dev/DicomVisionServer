@@ -21,6 +21,7 @@ from pydicom.multival import MultiValue
 
 from app.core.logging import get_logger
 from app.core.patient_identity import is_linkable_uid
+from app.core.source_file import FileStamp
 from app.core.workspace import DEFAULT_WORKSPACE_ID, WORKSPACE_QUERY_PARAM, normalize_workspace_id
 from app.models.viewer import InstanceRecord, SeriesRecord
 from app.schemas.dicom import FourDPhaseItem, FourDPhasesResponse, SeriesSummary, SeriesViewCapability
@@ -693,10 +694,7 @@ class FourDService:
         if self._gated_ct_description(series) and source_signature(series.instances) is None:
             return grouped
         for instance in series.instances:
-            header = self._read_header(instance.path)
-            if header is None:
-                continue
-            phase = self._extract_phase_from_dataset(header)
+            phase = self._instance_phase(instance)
             if phase is None:
                 continue
 
@@ -715,10 +713,19 @@ class FourDService:
         first_instance = series.instances[0] if series.instances else None
         if first_instance is None:
             return None
-        first_header = self._read_header(first_instance.path)
-        if first_header is None:
+        return self._instance_phase(first_instance)
+
+    def _instance_phase(self, instance: InstanceRecord) -> PhaseValue | None:
+        if instance.phase_checked and instance.registered_stamp is not None:
+            # Never borrow a phase from a replacement at the same path.
+            try:
+                if FileStamp.from_path(instance.path) == instance.registered_stamp:
+                    return instance.dataset_phase
+            except OSError:
+                pass
             return None
-        return self._extract_phase_from_dataset(first_header)
+        header = self._read_header(instance.path)
+        return self._extract_phase_from_dataset(header) if header is not None else None
 
     @staticmethod
     def _dedupe_phase_candidates(

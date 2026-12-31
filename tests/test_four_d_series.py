@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from pydicom import dcmread
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
@@ -81,6 +82,48 @@ def _create_test_dicom(
     pixels = np.full((6, 6), pixel_value + slice_index, dtype=np.uint16)
     dataset.PixelData = pixels.tobytes()
     dataset.save_as(str(path), write_like_original=False)
+
+
+@pytest.mark.parametrize(("tags", "expected"), [
+    ({}, None),
+    ({"NominalRespiratoryTriggerDelayTime": 45.5}, "45.5ms"),
+    ({"TriggerTime": 34.25, "NominalRespiratoryTriggerDelayTime": 20.0}, "34.25ms"),
+    ({"TemporalPositionIdentifier": 2, "TriggerTime": 34.25}, "2"),
+    ({"NominalPercentageOfRespiratoryPhase": 12.5, "TemporalPositionIdentifier": 2}, "12.5%"),
+])
+def test_publication_reuses_phase_evidence_from_the_registered_header(tmp_path, monkeypatch, tags, expected):
+    study_uid, series_uid = generate_uid(), generate_uid()
+    for i in range(3):
+        path = tmp_path / f"plane-{i}.dcm"
+        _create_test_dicom(path, study_uid=study_uid, series_uid=series_uid, series_description="Chest",
+                           instance_number=i + 1, slice_index=i, pixel_value=10)
+        ds = dcmread(path)
+        for key, value in tags.items():
+            setattr(ds, key, value)
+        ds.save_as(path, enforce_file_format=True)
+    reread = []
+    read = four_d_service._read_header
+
+    def count_reads(path):
+        reread.append(path)
+        return read(path)
+
+    monkeypatch.setattr(four_d_service, "_read_header", count_reads)
+    response = series_registry.load_folder(LoadFolderRequest(folderPath=str(tmp_path)))
+    series = series_registry.get(response.series_list[0].series_id)
+    phase = four_d_service._detect_series_phase(series)
+    assert (phase.label_value if phase else None) == expected
+    assert not reread
+    # A changed path must not supply either the old or the new phase until it is registered.
+    source = series.instances[0].path
+    ds = dcmread(source)
+    ds.NominalPercentageOfRespiratoryPhase = 81.0
+    ds.SeriesDescription = "Changed header"
+    ds.save_as(source, enforce_file_format=True)
+    assert four_d_service._detect_series_phase(series) is None
+    source.unlink()
+    assert four_d_service._detect_series_phase(series) is None
+    assert not reread
 
 
 def test_load_folder_marks_related_phase_series_as_four_d(tmp_path: Path) -> None:
