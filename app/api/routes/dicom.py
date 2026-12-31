@@ -74,12 +74,14 @@ class DicomUploadRoute(APIRoute):
             # to 1000 files/fields even when the upload service allows more.
             limit = max(1, int(get_settings().web_upload_max_files))
             try:
-                async with request.form(max_files=limit, max_fields=limit + 1) as form:
-                    # Reserve one field for the optional hint without raising the paths limit.
-                    hint = form.getlist("retainedSeriesIds")
-                    if hint and (len(hint) != 1 or not isinstance(hint[0], str) or not hint[0]):
-                        raise HTTPException(422, "Expected one retained series list.")
-                    if sum(isinstance(v, str) and k != "retainedSeriesIds"
+                hints = ("retainedSeriesIds", "uploadViewGroups")
+                async with request.form(max_files=limit, max_fields=limit + len(hints)) as form:
+                    # Reserve at most one field per hint without raising the paths limit.
+                    for key in hints:
+                        hint = form.getlist(key)
+                        if hint and (len(hint) != 1 or not isinstance(hint[0], str) or not hint[0]):
+                            raise HTTPException(422, "Expected one value per upload hint.")
+                    if sum(isinstance(v, str) and k not in hints
                            for k, v in form.multi_items()) > limit:
                         raise HTTPException(413, f"Upload exceeds the configured limit of {limit} files or paths")
                     return await handler(request)
@@ -245,11 +247,18 @@ async def upload_dicom_files(
         description="JSON array of up to 1024 visible series UUIDs (65536 UTF-8 bytes). "
                     "With a confirmed registration, keep a live upload when identical files are reselected.",
     ),
+    uploadViewGroups: str | None = Form(
+        default=None,
+        description="JSON array of open tabs {seriesIds, viewIds, hasLocalEdits}. "
+                    "Protect linked panes with drawings. Up to 128 groups, 2048 IDs and 131072 UTF-8 bytes.",
+    ),
     workspace_id: str = Depends(get_request_workspace_id),
     registration: RegistrationHeader = None,
 ) -> LoadFolderResponse:
     """Upload browser-selected files and register discovered DICOM series."""
-    request = RegistrationRequest.parse(registration, retained_series_ids=retainedSeriesIds)
+    request = RegistrationRequest.parse(
+        registration, retained_series_ids=retainedSeriesIds, upload_view_groups=uploadViewGroups,
+    )
     return await dicom_upload_service.upload_and_load(files, relativePaths, workspace_id=workspace_id,
                                                       registration=request)
 

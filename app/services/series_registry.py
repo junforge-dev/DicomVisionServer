@@ -2,6 +2,7 @@ import io
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
@@ -1329,7 +1330,7 @@ class SeriesRegistry:
                 raise HTTPException(422, "Incomplete or ambiguous DICOM patient ID qualifiers in a series.")
 
     @staticmethod
-    def _refresh_unclassified_slices(records: list[SeriesRecord]) -> None:
+    def _refresh_unclassified_slices(records: list[SeriesRecord], *, detached: bool = False) -> None:
         # Keep unknown modality files separate. Only use matching neighbours as
         # evidence of an unresolved position, never as pixels or metadata.
         def scope(series: SeriesRecord):
@@ -1350,8 +1351,12 @@ class SeriesRegistry:
                 continue
             siblings = unclassified.get(scope(record)) if unclassified else None
             blocked = bool(siblings and interleaved_unclassified_slice(record.instances, siblings))
-            for instance in record.instances:
-                instance.has_unclassified_slice = blocked
+            if detached:
+                if any(instance.has_unclassified_slice != blocked for instance in record.instances):
+                    record.instances = [replace(i, has_unclassified_slice=blocked) for i in record.instances]
+            else:
+                for instance in record.instances:
+                    instance.has_unclassified_slice = blocked
 
     @staticmethod
     def _rescans_conflicted_local_source(
@@ -1364,6 +1369,50 @@ class SeriesRegistry:
         if folder_scan:
             return all(i.path.is_relative_to(folder) for i in old.instances)
         return not {i.path for i in old.instances}.isdisjoint(i.path for i in incoming.instances)
+
+    def _guard_edited_upload_sources(
+        self, workspace_id: str, previous: list[SeriesRecord], incoming: Iterable[SeriesRecord],
+        registration: RegistrationRequest | None,
+    ) -> None:
+        """Detect uploads that would close the sole copy of a remote drawing."""
+        from app.services.view_registry import view_registry
+
+        groups = registration.upload_view_groups if registration else ()
+        before = self._display_states.get(workspace_id, {})
+        edited = view_registry.edited_series_ids(workspace_id, groups).intersection(before)
+        if not edited:
+            return
+        # Retiring a virtual phase also retires its parent tab. A sibling, a
+        # presentation state or a competing SOP can change an unchanged image.
+        for sid in tuple(edited):
+            source = self._series_by_id.get(sid)
+            if source and source.is_virtual and source.source_series_id:
+                edited.add(source.source_series_id)
+
+        # Resolve references on detached metadata before publishing uploads,
+        # invalidating masks or changing the live views. Reselecting a sibling can
+        # change the effective grid of images left in its original folder.
+        trial = SeriesRegistry()
+        for old in previous:
+            shadow = copy(old)
+            # Reference resolution can populate a missing content digest.
+            if any(i.content_digest is None for i in old.instances):
+                shadow.instances = [copy(i) if i.content_digest is None else i for i in old.instances]
+            trial._series_by_id[old.series_id] = shadow
+        added = [replace(s, instances=self._sort_instances(s.instances)) for s in incoming]
+        for series in added:
+            trial._publish_registration(series)
+        resolve_presentation_states(trial._series_by_id.values())
+        real = trial._list_real_series_records(workspace_id)
+        trial._refresh_unclassified_slices(real, detached=True)
+        four_d_service.refresh_source_conflicts(real)
+        virtual = trial._register_virtual_four_d_phase_series(real)
+        summaries = {s.series_id: trial._build_series_summary(s) for s in real if s.series_id in edited}
+        four_d_service.apply_four_d_metadata(list(summaries.values()), [*real, *virtual])
+        after = {s.series_id: display_state(s, summaries.get(s.series_id))
+                 for s in (*real, *virtual) if s.series_id in edited}
+        if any(before[sid] != after.get(sid) for sid in edited if sid in before):
+            raise HTTPException(409, {"code": "upload-source-conflict", "reason": "view-edits"})
 
     def _publish_folder(
         self,
@@ -1435,6 +1484,9 @@ class SeriesRegistry:
 
             # Folder reloads replace records and can span workspaces. Preserve
             # existing ownership before replacing the registry's references.
+            if grouped and previous and source_lease and source_lease.upload_kind:
+                self._guard_edited_upload_sources(normalized_workspace_id, previous, grouped.values(), registration)
+
             existing_leases = {
                 instance.path: instance.source_lease
                 for registered in self._series_by_id.values()

@@ -9,13 +9,18 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from pydicom import dcmread
+from pydicom.uid import generate_uid
 
 from app.api.routes import dicom
 from app.api.routes.dicom import dicom_upload_service
 from app.main import fastapi_app
+from app.models.measurement import MeasurementMetrics, MeasurementPoint, MeasurementRecord, MeasurementSliceContext
+from app.models.viewer import AnnotationRecord
+from app.schemas.view import ViewCreateRequest
 from app.services.segmentation import store as store_module
 from app.services.segmentation.source import capture_source
 from app.services.series_registry import series_registry
+from app.services.view_registry import view_registry
 from app.services.viewer_service import viewer_service
 from tests.support.dicom_phantoms import write_ct_series
 from tests.test_mpr_dicom_physical_e2e import _clear_viewer_state
@@ -217,6 +222,235 @@ def test_changed_sop_bytes_keep_the_conflict_and_never_reuse_a_subset(files):
     assert len(other.instances) == 1
     upload(files[-2:-1], retained=[sid], revision=revision, sequence=3, expected=409)
     assert uid in registered(sid).ambiguous_sop_instance_uids
+
+
+def _edited_stack(sid, drawing, owner="owner"):
+    created = view_registry.create(ViewCreateRequest(seriesId=sid, viewType="Stack"), owner)
+    view = view_registry.get(created.view_id, workspace_id=owner)
+    instance = registered(sid, owner).instances[0]
+    context = MeasurementSliceContext("stack", 0, instance.sop_instance_uid)
+    points = (MeasurementPoint(1, 1), MeasurementPoint(2, 1))
+    if drawing == "line":
+        view.measurements.append(MeasurementRecord(
+            "line", "line", points, context, MeasurementMetrics("mm", "mm2", length=1.), points[0],
+        ))
+    else:
+        view.annotations.append(AnnotationRecord("note", "arrow", points, context, text="test"))
+    return view
+
+
+@pytest.mark.parametrize("drawing", ["line", "arrow"])
+@pytest.mark.parametrize("kind", ["same-series", "other-series", "archive"])
+def test_upload_rejects_sop_collision_before_losing_live_drawings(files, tmp_path, drawing, kind):
+    sid, revision = initial(files)
+    original = registered(sid)
+    view = _edited_stack(sid, drawing)
+    before = (tuple(view.measurements), tuple(view.annotations))
+    dirs = set(dicom_upload_service._upload_root.iterdir())
+    # A different slice in the same series can retire the whole edited view.
+    incoming = dcmread(files[-1])
+    assert incoming.SOPInstanceUID != original.instances[0].sop_instance_uid
+    if kind == "other-series":
+        incoming.SeriesInstanceUID = generate_uid()
+    incoming.PixelData = bytes(b ^ 1 for b in incoming.PixelData)
+    incoming.save_as(files[-1], enforce_file_format=True)
+    selection = files[-1:]
+    if kind == "archive":
+        archive = tmp_path / "conflict.zip"
+        with ZipFile(archive, "w") as z:
+            z.write(files[-1], files[-1].name)
+        selection = [archive]
+    error = upload(selection, retained=[sid], revision=revision, sequence=2, expected=409)
+    assert error["detail"] == {"code": "upload-source-conflict", "reason": "view-edits"}
+    assert set(dicom_upload_service._upload_root.iterdir()) == dirs
+    assert registered(sid) is original and not original.ambiguous_sop_instance_uids
+    assert view_registry.get(view.view_id, workspace_id="owner") is view
+    assert (tuple(view.measurements), tuple(view.annotations)) == before
+    # The separate-tab flow gets an independent registration. Closing the original
+    # view then permits the normal two-source flow with the same prior revision.
+    upload(selection, workspace="separate")
+    view_registry.delete(view.view_id, workspace_id="owner")
+    other = upload(selection, retained=[sid], revision=revision, sequence=3)
+    assert other["seriesId"] != sid and sid in other["changedSeriesIds"]
+
+
+def test_upload_accepts_identical_reselection_and_unrelated_series_with_live_drawings(files, tmp_path):
+    sid, revision = initial(files)
+    view = _edited_stack(sid, "line")
+    other = write_ct_series(tmp_path / "other", np.ones((3, 8, 8)))
+    result = upload([*files[-1:], *other.paths], retained=[sid], revision=revision, sequence=2)
+    assert not result["changedSeriesIds"]
+    assert len(result["seriesList"]) == 2 and len(registered(sid).instances) == 3
+    assert view_registry.get(view.view_id, workspace_id="owner") is view and view.measurements
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_upload_keeps_edited_sibling_when_a_different_phase_conflicts(files, tmp_path, single):
+    if single:
+        create_cycle(tmp_path / "single", "", True, count=3)
+        files = sorted((tmp_path / "single").glob("*.dcm"))
+    first = upload(files)
+    summary = min(first["seriesList"], key=lambda row: row["seriesDescription"])
+    assert len(summary["fourDPhases"]) == 3
+    member = summary["fourDPhases"][0]["seriesId"]
+    active = _edited_stack(member, "arrow")
+    original = registered(member)
+    changed = dcmread(files[-1])
+    assert changed.SOPInstanceUID not in {i.sop_instance_uid for i in original.instances}
+    changed.PixelData = bytes(b ^ 1 for b in changed.PixelData)
+    changed.save_as(files[-1], enforce_file_format=True)
+    upload(files[-3:], revision=first["registrationRevision"], sequence=2, expected=409)
+    assert registered(member) is original and active.annotations
+    assert not any(s.phase_source_conflict or s.ambiguous_sop_instance_uids
+                   for s in series_registry.list_all("owner"))
+    view_registry.delete(active.view_id, "owner")
+    update = upload(files[-3:], revision=first["registrationRevision"], sequence=3)
+    assert member in update["changedSeriesIds"] + update["removedSeriesIds"]
+
+
+@pytest.mark.parametrize("already_attached", [False, True])
+def test_upload_preserves_drawings_before_attaching_or_invalidating_gsps(files, tmp_path, already_attached):
+    from tests.test_gsps_import import _create_gsps, _create_test_dicom
+
+    image, doc = tmp_path / "image.dcm", tmp_path / "state.dcm"
+    source = _create_test_dicom(image)
+    _create_gsps(doc, source)
+    sid, revision = initial([doc, image] if already_attached else [image])
+    registered_image = registered(sid)
+    previous = registered_image.presentation_states_by_sop_uid
+    assert bool(previous) == already_attached
+    active = _edited_stack(sid, "line")
+    if already_attached:
+        conflict = dcmread(doc)
+        conflict.GraphicAnnotationSequence[0].GraphicObjectSequence[0].GraphicData = [1., 2., 3., 4.]
+        doc = tmp_path / "other.dcm"
+        conflict.save_as(doc, enforce_file_format=True)
+    # An unrelated image in this request must not be committed either.
+    prior_ids = {s.series_id for s in series_registry.list_all("owner")}
+    upload([files[-1], doc], revision=revision, sequence=2, expected=409)
+    assert {s.series_id for s in series_registry.list_all("owner")} == prior_ids
+    assert registered(sid).presentation_states_by_sop_uid is previous and active.measurements
+    view_registry.delete(active.view_id, "owner")
+    result = upload([doc], revision=revision, sequence=3)
+    assert sid in result["changedSeriesIds"]
+
+
+def test_upload_cannot_change_edited_grid_by_moving_an_unclassified_sibling(files, tmp_path):
+    from tests.test_interleaved_unclassified import make_series, without_modality
+
+    paths = make_series(tmp_path / "mixed")
+    without_modality(paths[1])
+    result = upload(paths)
+    sid = next(row["seriesId"] for row in result["seriesList"] if row["modality"] == "CT")
+    revision = result["registrationRevision"]
+    view = _edited_stack(sid, "line")
+    original = registered(sid)
+    instances = list(original.instances)
+    assert all(i.has_unclassified_slice for i in instances)
+    # Replacing just the unclassified row moves it into another upload.
+    error = upload(paths[1:2], revision=revision, sequence=2, expected=409)
+    assert error["detail"]["reason"] == "view-edits"
+    assert registered(sid) is original
+    assert all(i.has_unclassified_slice for i in instances)
+    assert view_registry.get(view.view_id, workspace_id="owner").measurements
+    view_registry.delete(view.view_id, "owner")
+    accepted = upload(paths[1:2], revision=revision, sequence=3)
+    assert sid in accepted["changedSeriesIds"]
+
+
+def _view_groups(*groups):
+    return (("uploadViewGroups", (None, json.dumps(groups))),)
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("keep", [False, True])
+def test_upload_protects_companion_of_an_edited_pane(files, tmp_path, local, keep):
+    companion = write_ct_series(tmp_path / "other", np.ones((3, 8, 8)))
+    sid, revision = initial([*companion.paths, *files])
+    peer = next(r for r in series_registry.list_all("owner") if r.series_instance_uid == str(
+        dcmread(companion.paths[0]).SeriesInstanceUID
+    ))
+    pane_ids = [] if local else [_edited_stack(sid, "arrow").view_id]
+    group = {"seriesIds": [sid, peer.series_id], "viewIds": pane_ids, "hasLocalEdits": local}
+    # Replacing only the other side closes the whole compare or layout tab.
+    incoming = dcmread(companion.paths[-1])
+    incoming.PixelData = bytes(b ^ 1 for b in incoming.PixelData)
+    incoming.save_as(companion.paths[-1], enforce_file_format=True)
+    retained = [sid, peer.series_id] if keep else None
+    error = upload(companion.paths, sequence=2, revision=revision, expected=409, retained=retained,
+                   extra=_view_groups(group))
+    assert error["detail"] == {"code": "upload-source-conflict", "reason": "view-edits"}
+    assert registered(peer.series_id) is peer and not peer.ambiguous_sop_instance_uids
+    if pane_ids:
+        view = view_registry.get(pane_ids[0], workspace_id="owner")
+        assert view.annotations
+        view.annotations.clear()
+    group["hasLocalEdits"] = False
+    accepted = upload(companion.paths, sequence=3, revision=revision, retained=retained,
+                      extra=_view_groups(group))
+    assert peer.series_id in accepted["changedSeriesIds"] and sid not in accepted["changedSeriesIds"]
+
+
+def test_upload_protection_ignores_views_in_other_workspaces(files):
+    sid, revision = initial(files)
+    another, _ = initial(files, workspace="another")
+    pane = _edited_stack(another, "line", owner="another")
+    group = {"seriesIds": [sid], "viewIds": [pane.view_id], "hasLocalEdits": False}
+    incoming = dcmread(files[-1])
+    incoming.PixelData = bytes(b ^ 1 for b in incoming.PixelData)
+    incoming.save_as(files[-1], enforce_file_format=True)
+    accepted = upload(files[-1:], sequence=2, revision=revision, extra=_view_groups(group))
+    assert sid in accepted["changedSeriesIds"]
+    assert view_registry.get(pane.view_id, workspace_id="another").measurements
+
+
+def test_web_only_annotation_blocks_replacement_but_allows_unrelated_import(files, tmp_path):
+    sid, revision = initial(files)
+    group = {"seriesIds": [sid], "viewIds": [], "hasLocalEdits": True}
+    other = write_ct_series(tmp_path / "other", np.ones((3, 8, 8)))
+    result = upload(other.paths, sequence=2, revision=revision, extra=_view_groups(group))
+    assert not result["changedSeriesIds"]
+    err = upload(files[-1:], sequence=3, revision=result["registrationRevision"], expected=409,
+                 extra=_view_groups(group))
+    assert err["detail"]["reason"] == "view-edits"
+    assert len(registered(sid).instances) == 3
+
+
+@pytest.mark.parametrize("bad", [
+    "", "invalid", "null", "[{}]",
+    json.dumps([{"seriesIds": ["invalid"], "viewIds": [], "hasLocalEdits": True}]),
+    json.dumps([{"seriesIds": [str(uuid4())], "viewIds": ["wrong"], "hasLocalEdits": False}]),
+    json.dumps([{"seriesIds": [str(uuid4())], "viewIds": [], "hasLocalEdits": "false"}]),
+    json.dumps([{"seriesIds": [str(uuid4())], "viewIds": [], "hasLocalEdits": True}] * 129),
+    json.dumps([{"seriesIds": [str(uuid4())] * 2048, "viewIds": [str(uuid4())], "hasLocalEdits": True}]),
+    " " * 131072 + "[]",
+])
+def test_upload_rejects_invalid_tab_groups_before_publication(files, bad):
+    response = upload(files[-1:], extra=(("uploadViewGroups", (None, bad)),), expected=422)
+    assert "wrong" not in str(response) and not series_registry.list_all("owner")
+
+
+def test_upload_reserves_only_one_group_field_alongside_retention(files, monkeypatch):
+    sid, revision = initial(files)
+    group = {"seriesIds": [sid, f"{sid}::phase::0"], "viewIds": [], "hasLocalEdits": True}
+    upload(files[-1:], extra=_view_groups(group) * 2, expected=422)
+    upload(files[-1:], revision=None, extra=_view_groups(group), expected=409)
+    monkeypatch.setattr(dicom, "get_settings", lambda: SimpleNamespace(web_upload_max_files=1))
+    upload(files[-1:], sequence=2, revision=revision, retained=[sid], expected=413,
+           extra=(*_view_groups(group), ("relativePaths", (None, "extra.dcm"))))
+    result = upload(files[-1:], revision=revision, sequence=2, retained=[sid], extra=_view_groups(group))
+    assert not result["changedSeriesIds"]
+
+
+def test_upload_ignores_drawings_on_a_retired_pinned_view(files):
+    sid, revision = initial(files)
+    view = _edited_stack(sid, "line")
+    view.pin_source = True
+    view.source_revision = 1
+    changed = dcmread(files[-1])
+    changed.PixelData = bytes(b ^ 1 for b in changed.PixelData)
+    changed.save_as(files[-1], enforce_file_format=True)
+    assert sid in upload(files[-1:], revision=revision, sequence=2)["changedSeriesIds"]
 
 
 def test_removed_then_reuploaded_file_cannot_be_promoted_by_late_hint(files):

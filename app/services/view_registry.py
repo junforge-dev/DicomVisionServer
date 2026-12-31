@@ -19,6 +19,7 @@ from app.core.workspace import DEFAULT_WORKSPACE_ID, normalize_workspace_id
 from app.models.viewer import SeriesRecord, ViewRecord
 from app.schemas.view import ViewCreateRequest, ViewCreateResponse
 from app.services.dicom_compatibility import get_series_volume_compatibility
+from app.services.registration_recovery import UploadViewGroup
 from app.services.four_d_service import four_d_service, require_phase_source
 from app.services.legacy_export_frames import ExportFrame, ExportFrameCache
 from app.services.series_references import require_compatible_fusion_sources
@@ -289,6 +290,17 @@ class ViewRegistry:
                 for view in self._view_by_id.values()
                 if normalized_workspace_id is None or view.workspace_id == normalized_workspace_id
             ]
+
+    def edited_series_ids(self, workspace_id: str, groups: tuple[UploadViewGroup, ...] = ()) -> set[str]:
+        """A changed companion pane can close a whole compare or layout tab."""
+        edited = [view for view in self.list_all(workspace_id)
+                  if not _source_changed(view) and (view.measurements or view.annotations)]
+        ids = {sid for view in edited for sid in (view.series_id, view.secondary_series_id) if sid}
+        edited_views = {view.view_id for view in edited}
+        for group in groups:
+            if group.has_local_edits or not group.view_ids.isdisjoint(edited_views):
+                ids.update(group.series_ids)
+        return ids
 
     def list_view_group(self, group_id: str, workspace_id: str | None = None) -> list[ViewRecord]:
         with self._lock:
